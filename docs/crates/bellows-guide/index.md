@@ -8,7 +8,7 @@ permalink: /crates/bellows-guide/
 
 `bellows-guide` (crate `bellows_guide`) is the structured-output (guided decoding) core: a JSON schema, "any JSON", "any JSON object" or a fixed list of strings is compiled into a [`Grammar`](api.md#grammar), and a [`Matcher`](api.md#matcher) follows the generated **bytes** and says which continuations are still possible. It plays the role xgrammar / outlines play in vLLM. It knows nothing about tokens or models: [bellows-server](../bellows-server/index.md) wraps a `Matcher` into a token-level constraint for [bellows-engine](../bellows-engine/index.md) (see [Internals: masking logits](internals.md#how-the-matcher-masks-logits)).
 
-* Version: `0.1.0`. Edition 2024. MSRV (`rust-version`) 1.90. License MIT.
+* Version: `0.2.0`. Edition 2024. MSRV (`rust-version`) 1.90. License MIT.
 * No Cargo features. Workspace lints: `unsafe_code = "forbid"`, `missing_debug_implementations = "deny"`; no `unsafe`.
 * No I/O, no threads, no global state. `Grammar` is immutable and shared through `Arc`; `Matcher` is a cheap, cloneable cursor.
 * Strict generation, as xgrammar's default in vLLM: object properties in schema order, optional ones may be left out, undeclared keys refused unless `additionalProperties` allows them; whitespace between tokens in runs of at most [`MAX_WS`](api.md#max_ws) = 32 bytes, none before or after the top-level value.

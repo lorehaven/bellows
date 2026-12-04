@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "bellows"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bellows-chat",
  "bellows-core",
@@ -20,7 +20,7 @@ dependencies = [
 
 [[package]]
 name = "bellows-chat"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bellows-tokenizer",
  "quench-serde",
@@ -29,11 +29,11 @@ dependencies = [
 
 [[package]]
 name = "bellows-core"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "bellows-engine"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bellows-core",
  "bellows-model",
@@ -41,14 +41,14 @@ dependencies = [
 
 [[package]]
 name = "bellows-guide"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "quench-serde",
 ]
 
 [[package]]
 name = "bellows-kernels"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bellows-core",
  "bellows-vk",
@@ -56,7 +56,7 @@ dependencies = [
 
 [[package]]
 name = "bellows-model"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bellows-core",
  "bellows-kernels",
@@ -68,7 +68,7 @@ dependencies = [
 
 [[package]]
 name = "bellows-server"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bellows-chat",
  "bellows-core",
@@ -84,14 +84,14 @@ dependencies = [
 
 [[package]]
 name = "bellows-tokenizer"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "quench-serde",
 ]
 
 [[package]]
 name = "bellows-vk"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "bytes"

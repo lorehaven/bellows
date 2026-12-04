@@ -4,7 +4,7 @@ parent: HTTP API
 nav_order: 1
 ---
 
-Every route of `bellows serve` 0.1.0, following [openapi.yaml](openapi.yaml) (OpenAPI 3.1). Requests and responses are JSON unless noted. The examples are real responses captured on lorien: generation from `bellows serve Qwen/Qwen2.5-0.5B-Instruct --served-model-name qwen-small --enable-auto-tool-choice --tool-call-parser hermes`, embeddings and classification from the servers named in their sections.
+Every route of `bellows serve` 0.2.0, following [openapi.yaml](openapi.yaml) (OpenAPI 3.1). Requests and responses are JSON unless noted. The examples are real responses captured on lorien: generation from `bellows serve Qwen/Qwen2.5-0.5B-Instruct --served-model-name qwen-small --enable-auto-tool-choice --tool-call-parser hermes`, embeddings and classification from the servers named in their sections.
 
 ## Errors
 
@@ -33,7 +33,7 @@ Liveness and readiness. `200` with an empty body while the engine runs; `503` (`
 ### GET /version
 
 ```json
-{"version":"0.1.0"}
+{"version":"0.2.0"}
 ```
 
 The `bellows-server` crate version.

@@ -5,7 +5,7 @@ grand_parent: Command-line tool
 nav_order: 1
 ---
 
-Every command of `bellows` 0.1.0 with every flag, taken from `crates/bellows/src/main.rs` and checked against the built binary's `--help`. Where `--help` says something the code does not do, the code is described and the difference is listed in the gap report.
+Every command of `bellows` 0.2.0 with every flag, taken from `crates/bellows/src/main.rs` and checked against the built binary's `--help`. Where `--help` says something the code does not do, the code is described and the difference is listed in the gap report.
 
 ## bellows devices
 

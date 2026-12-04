@@ -16,10 +16,10 @@ The `Dockerfile` at the workspace root builds a two-stage image:
 The runtime follows Alpine edge for a current Mesa, because RADV's shader compiler sets the kernels' speed. Measured on lorien with the 9B GGUF: Mesa 25.1 (alpine:3.22) 86 tok/s decode and 1055 tok/s prefill; Mesa 26.3 (edge) 107 and 2500, the same as the native binary. Pin a stable Alpine once one carries Mesa 26.
 
 ```bash
-docker build -t bellows:0.1.0 .
+docker build -t bellows:0.2.0 .
 docker run --rm --device /dev/dri --group-add "$(stat -c %g /dev/dri/renderD128)" \
   -v ~/.cache/huggingface:/models -e HF_HOME=/models -p 8000:8000 \
-  bellows:0.1.0 serve Qwen/Qwen3-1.7B --port 8000
+  bellows:0.2.0 serve Qwen/Qwen3-1.7B --port 8000
 ```
 
 The image is about 283 MB.

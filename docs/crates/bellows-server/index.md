@@ -10,7 +10,7 @@ permalink: /crates/bellows-server/
 
 This section documents the **Rust API**. The HTTP API itself (every route, request and response JSON, the OpenAPI document) is in the [HTTP API reference](../../server/index.md).
 
-* Version: `0.1.0`. Edition 2024. MSRV (`rust-version`) 1.90. License MIT.
+* Version: `0.2.0`. Edition 2024. MSRV (`rust-version`) 1.90. License MIT.
 * No Cargo features. Workspace lints: `unsafe_code = "forbid"`, `missing_debug_implementations = "deny"`; no `unsafe`.
 * Public items: `Task`, `ServerOptions`, `GenerationDefaults`, `Server`, `router`, `serve`, `serve_on`. Everything else (request parsing, errors, structured output glue, handlers) is private.
 * Reads no environment variables; reads `generation_config.json` only through `GenerationDefaults::from_model_dir`.

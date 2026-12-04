@@ -8,7 +8,7 @@ permalink: /crates/bellows-kernels/
 
 `bellows-kernels` (crate `bellows_kernels`) holds every GPU compute kernel of Bellows as GLSL source, the SPIR-V compiled from it, and one typed launcher per kernel. A launcher checks sizes, packs the push constants and records one dispatch (two for split attention) into a [bellows-vk](../bellows-vk/index.md) `Recorder`. The model code in [bellows-model](../bellows-model/index.md) calls these launchers; it never touches a shader directly. The crate replaces the ROCm/HIP kernels of vLLM and llama.cpp for the paths Bellows runs.
 
-* Version: `0.1.0`. Edition 2024. `rust-version = "1.90"`. License MIT. No features.
+* Version: `0.2.0`. Edition 2024. `rust-version = "1.90"`. License MIT. No features.
 * Workspace lints: `unsafe_code = "forbid"` (no `unsafe` in this crate; all FFI is in `bellows-vk`), `missing_debug_implementations = "deny"`.
 * 34 shaders (`glsl/*.comp`, sharing `glsl/*.glsl` includes), compiled ahead of time into `spv/*.spv` and embedded with `include_bytes!`. Building the crate needs no shader compiler.
 * Activations and outputs are f32. Weights: bf16, float8 e4m3 with f32 block scales, unsigned 4-bit with per-group scale/zero, and 12 llama.cpp GGUF block types. KV cache: f16 or float8 e4m3.
