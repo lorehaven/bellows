@@ -1,0 +1,31 @@
+[install]
+# Installed on this machine when released, like forge's command-line tools.
+packages = ["bellows"]
+
+[release]
+registry = "ennor"
+packages = [
+    "bellows",
+    "bellows-chat",
+    "bellows-core",
+    "bellows-engine",
+    "bellows-guide",
+    "bellows-kernels",
+    "bellows-model",
+    "bellows-server",
+    "bellows-tokenizer",
+    "bellows-vk",
+]
+
+[docs]
+out = "target/docs"
+warehouse_url = "https://ennor.ddns.net/warehouse"
+storage = "docs"
+
+[docs.books.bellows]
+dir = "docs"
+title = "Bellows"
+
+# Cargo never prunes target/: after `anvil build|test|nextest|lint` it is trimmed to this many GiB (`anvil clean --max-size`).
+[build]
+max_target_gb = 30

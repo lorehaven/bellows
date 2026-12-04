@@ -1,0 +1,810 @@
+//! `bellows`: the command line.
+//!
+//! * `bellows serve MODEL [vLLM flags]`: the OpenAI-compatible server. The flags forge passes to
+//!   `vllm serve` are accepted with the same meaning; the ones bellows cannot honour fail loudly
+//!   (`--quantization`, `--tensor-parallel-size` > 1) and the ones that do not apply are accepted
+//!   and ignored (`--trust-remote-code`, ...).
+//! * `bellows embed`, `bellows generate`: one-off runs through the same engine.
+//! * `bellows devices`: Vulkan devices.
+
+use std::io::Write;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::{Arc, mpsc};
+use std::time::Instant;
+
+use bellows_chat::detok::Detokenizer;
+use bellows_chat::template::ChatTemplate;
+use bellows_core::ops;
+use bellows_engine::{Engine, EngineHandle, Event, HandleOptions, Request, RequestKind, SamplingParams};
+use bellows_model::config::ModelConfig;
+use bellows_model::dense::{DenseModel, KvFormat, ModelOptions};
+use bellows_server::{GenerationDefaults, Server, ServerOptions, Task};
+use bellows_tokenizer::Tokenizer;
+use bellows_vk::{Context, ContextOptions, Priority};
+use quench_args::{Parser, Subcommand};
+
+#[derive(Parser, Debug)]
+#[command(name = "bellows", version)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand, Debug)]
+#[allow(clippy::large_enum_variant)] // parsed once at startup
+enum Cmd {
+    /// List Vulkan devices
+    Devices,
+    /// Serve a model over the OpenAI API (vLLM-compatible flags)
+    Serve(ServeArgs),
+    /// Embed texts (last-token pooling, L2-normalised), as JSON lines
+    Embed {
+        /// Model directory or Hub id in the HF cache
+        model: String,
+        /// Prefix for every text (e.g. the Qwen3-Embedding query instruction)
+        #[arg(long, default_value = "")]
+        prefix: String,
+        #[arg(long, default_value_t = 2048)]
+        max_model_len: u32,
+        /// Vulkan device index (see `bellows devices`)
+        #[arg(long)]
+        device: Option<String>,
+        texts: Vec<String>,
+    },
+    /// Measure prefill and decode throughput (and, with --profile, GPU time per kernel)
+    Bench {
+        /// Model directory or Hub id in the HF cache
+        model: String,
+        /// Prompt tokens per request in the prefill measurement
+        #[arg(long, default_value_t = 512)]
+        prompt_len: usize,
+        /// Tokens generated per request in the decode measurement
+        #[arg(long = "gen", default_value_t = 128)]
+        gen_len: usize,
+        /// Prompt tokens per request in the decode measurement (its prefill time is subtracted)
+        #[arg(long, default_value_t = 16)]
+        context: usize,
+        /// Concurrent requests, comma separated
+        #[arg(long, default_value = "1,8,32")]
+        batch: String,
+        #[arg(long, default_value_t = 2048)]
+        max_batch_tokens: u32,
+        #[arg(long, default_value_t = 4096)]
+        max_model_len: u32,
+        #[arg(long, default_value_t = 0.8)]
+        gpu_memory_utilization: f32,
+        /// KV cache element type: auto (f16) or fp8
+        #[arg(long)]
+        kv_cache_dtype: Option<String>,
+        /// Print GPU time per kernel for each decode run
+        #[arg(long)]
+        profile: bool,
+        #[arg(long)]
+        device: Option<String>,
+    },
+    /// Generate from a prompt (`--chat` wraps it in the model's chat template)
+    Generate {
+        /// Model directory or Hub id in the HF cache
+        model: String,
+        prompt: String,
+        #[arg(long)]
+        chat: bool,
+        #[arg(long, default_value_t = 256)]
+        max_tokens: usize,
+        /// Default: the model's generation_config.json
+        #[arg(long)]
+        temperature: Option<f32>,
+        #[arg(long)]
+        top_p: Option<f32>,
+        #[arg(long)]
+        top_k: Option<usize>,
+        #[arg(long)]
+        seed: Option<u64>,
+        #[arg(long, default_value_t = 4096)]
+        max_model_len: u32,
+        /// KV cache element type: auto (f16) or fp8
+        #[arg(long)]
+        kv_cache_dtype: Option<String>,
+        #[arg(long)]
+        device: Option<String>,
+    },
+}
+
+/// `vllm serve` flags. Defaults follow vLLM.
+// Some flags are only parsed, so that vLLM command lines run unchanged.
+#[allow(dead_code)]
+#[derive(quench_args::Args, Debug)]
+struct ServeArgs {
+    /// Model directory or Hub id in the HF cache
+    model_tag: Option<String>,
+    /// Same as the positional model
+    #[arg(long)]
+    model: Option<String>,
+    #[arg(long, default_value = "0.0.0.0")]
+    host: String,
+    #[arg(long, default_value_t = 8000)]
+    port: u16,
+    /// Name in the API (default: the model as given)
+    #[arg(long)]
+    served_model_name: Option<String>,
+    /// Longest prompt + output (default: the model's max_position_embeddings)
+    #[arg(long)]
+    max_model_len: Option<u32>,
+    #[arg(long, default_value_t = 0.9)]
+    gpu_memory_utilization: f32,
+    /// GiB of device memory always left free for other processes (the desktop, other models),
+    /// measured against what the driver reports they hold
+    #[arg(long, default_value_t = 1.0)]
+    gpu_memory_reserve: f32,
+    /// GPU scheduling priority against other programs: low (the desktop goes first), medium,
+    /// high (needs privileges; falls back to the default)
+    #[arg(long, default_value = "low")]
+    gpu_priority: String,
+    /// Seconds one GPU submission may take before the GPU counts as hung and the server exits
+    #[arg(long, default_value_t = 60)]
+    gpu_timeout: u64,
+    /// Most requests queued or running at once; more get 503 (0: no limit)
+    #[arg(long, default_value_t = 1024)]
+    max_pending_requests: usize,
+    #[arg(long, default_value_t = 256)]
+    max_num_seqs: u32,
+    #[arg(long, default_value_t = 2048)]
+    max_num_batched_tokens: u32,
+    #[arg(long, default_value_t = 16)]
+    block_size: u32,
+    /// Exact number of KV blocks (instead of deriving it from --gpu-memory-utilization)
+    #[arg(long)]
+    num_gpu_blocks_override: Option<u32>,
+    /// auto, bfloat16 (weights stay bf16, compute is f32)
+    #[arg(long, default_value = "auto")]
+    dtype: String,
+    /// Not supported yet (M2): refused when given
+    #[arg(long)]
+    quantization: Option<String>,
+    #[arg(long, default_value_t = 1)]
+    tensor_parallel_size: u32,
+    /// generate, embed (vLLM's older flag)
+    #[arg(long)]
+    task: Option<String>,
+    /// generate, pooling, auto
+    #[arg(long)]
+    runner: Option<String>,
+    /// embed (with --runner pooling)
+    #[arg(long)]
+    convert: Option<String>,
+    #[arg(long)]
+    enable_auto_tool_choice: bool,
+    /// hermes, qwen3_coder, qwen3_xml (one parser reads both forms in `<tool_call>` blocks)
+    #[arg(long)]
+    tool_call_parser: Option<String>,
+    /// qwen3, deepseek_r1: `<think>` goes to reasoning_content
+    #[arg(long)]
+    reasoning_parser: Option<String>,
+    /// Vulkan device index, or vLLM's `auto`/`cuda`/`rocm`/`gpu` for the default GPU
+    #[arg(long)]
+    device: Option<String>,
+    /// `auto` reads generation_config.json for sampling defaults; `vllm` ignores it
+    #[arg(long, default_value = "auto")]
+    generation_config: String,
+    /// Images per prompt: `{"image": N}` or `image=N`; 0 skips loading the vision encoder
+    #[arg(long)]
+    limit_mm_per_prompt: Option<String>,
+    /// Reuse the KV blocks of shared prompt prefixes (on by default, as in vLLM)
+    #[arg(long)]
+    enable_prefix_caching: bool,
+    /// Turn the prefix cache off
+    #[arg(long)]
+    no_enable_prefix_caching: bool,
+    /// Accepted for compatibility (no remote code is ever run)
+    #[arg(long)]
+    trust_remote_code: bool,
+    #[arg(long)]
+    disable_log_requests: bool,
+    #[arg(long)]
+    enforce_eager: bool,
+    #[arg(long)]
+    kv_cache_dtype: Option<String>,
+    #[arg(long)]
+    swap_space: Option<String>,
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match run(cli) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("bellows: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+type BoxError = Box<dyn std::error::Error>;
+
+/// `--device`: a Vulkan index, or a vLLM backend name meaning "the default GPU".
+fn device(spec: Option<&str>) -> Result<Option<usize>, BoxError> {
+    match spec {
+        None | Some("auto" | "cuda" | "rocm" | "gpu" | "vulkan") => Ok(None),
+        Some("cpu") => Err("bellows runs on a GPU (Vulkan); --device cpu is not supported".into()),
+        Some(n) => Ok(Some(n.parse().map_err(|_| format!("--device {n}: expected a device index"))?)),
+    }
+}
+
+struct Loaded {
+    ctx: Context,
+    dir: PathBuf,
+    model: DenseModel,
+    tokenizer: Tokenizer,
+    eos: Vec<u32>,
+    defaults: GenerationDefaults,
+}
+
+/// Device options of the bench and one-shot commands: the defaults on the given device.
+fn plain_device(spec: Option<&str>) -> Result<ContextOptions, BoxError> {
+    Ok(ContextOptions { device: device(spec)?, ..ContextOptions::default() })
+}
+
+/// Device options of `serve`.
+fn serve_device(a: &ServeArgs) -> Result<ContextOptions, BoxError> {
+    let priority = match a.gpu_priority.as_str() {
+        "low" => Priority::Low,
+        "medium" | "default" => Priority::Medium,
+        "high" => Priority::High,
+        p => return Err(format!("--gpu-priority {p}: expected low, medium or high").into()),
+    };
+    if a.gpu_timeout == 0 {
+        return Err("--gpu-timeout must be at least 1 second".into());
+    }
+    Ok(ContextOptions {
+        device: device(a.device.as_deref())?,
+        priority,
+        timeout: std::time::Duration::from_secs(a.gpu_timeout),
+        queue: bellows_vk::QueueKind::Compute,
+    })
+}
+
+/// Engine thread options of `serve`: the request cap, and exit (for a restart) when the GPU
+/// hangs or is lost, since nothing on the device works afterwards.
+fn serve_handle(a: &ServeArgs) -> HandleOptions {
+    HandleOptions {
+        max_pending: a.max_pending_requests,
+        on_fatal: Some(Box::new(|why| {
+            eprintln!("bellows: exiting: {why}");
+            std::process::exit(70);
+        })),
+    }
+}
+
+fn reserve_bytes(a: &ServeArgs) -> Result<u64, BoxError> {
+    if !(a.gpu_memory_reserve >= 0.0 && a.gpu_memory_reserve.is_finite()) {
+        return Err("--gpu-memory-reserve must be a non-negative number of GiB".into());
+    }
+    Ok((f64::from(a.gpu_memory_reserve) * f64::from(1u32 << 30)) as u64)
+}
+
+/// The tokenizer of a model directory (`tokenizer.json`) or GGUF file (its metadata).
+fn load_tokenizer(path: &std::path::Path) -> Result<Tokenizer, BoxError> {
+    if bellows_model::gguf_model::is_gguf(path) {
+        return Ok(bellows_model::gguf_model::tokenizer(&bellows_model::gguf::Gguf::open(path)?)?);
+    }
+    Ok(Tokenizer::from_file(&path.join("tokenizer.json"))?)
+}
+
+/// The chat template of a model directory or GGUF file (`tokenizer.chat_template`).
+fn load_template(path: &std::path::Path) -> Result<Option<ChatTemplate>, BoxError> {
+    if bellows_model::gguf_model::is_gguf(path) {
+        let g = bellows_model::gguf::Gguf::open(path)?;
+        return match bellows_model::gguf_model::chat_template(&g) {
+            Some((source, bos, eos)) => Ok(Some(ChatTemplate::new(&source, &bos, &eos)?)),
+            None => Ok(None),
+        };
+    }
+    Ok(ChatTemplate::from_model_dir(path)?)
+}
+
+fn load(device: ContextOptions, model: &str, options: ModelOptions, generation_config: bool) -> Result<Loaded, BoxError> {
+    let dir = bellows_model::resolve(model)?;
+    let ctx = Context::with_options(device)?;
+    let started = Instant::now();
+    let tokenizer = load_tokenizer(&dir)?;
+    let model = DenseModel::load(&ctx, &dir, options)?;
+    let defaults = if generation_config { GenerationDefaults::from_model_dir(&dir) } else { GenerationDefaults::default() };
+    let mut eos = model.config.eos_tokens.clone();
+    for t in &defaults.eos {
+        if !eos.contains(t) {
+            eos.push(*t);
+        }
+    }
+    eprintln!(
+        "bellows: loaded {} ({} layers) on {} in {:.1}s: {} KV blocks of {} tokens, {:.2} GiB on the device",
+        dir.display(),
+        model.config.layers,
+        ctx.info().name,
+        started.elapsed().as_secs_f32(),
+        model.num_blocks(),
+        model.block_size(),
+        model.device_bytes() as f64 / f64::from(1u32 << 30),
+    );
+    Ok(Loaded { ctx, dir, model, tokenizer, eos, defaults })
+}
+
+fn run(cli: Cli) -> Result<(), BoxError> {
+    match cli.cmd {
+        Cmd::Devices => {
+            for d in bellows_vk::devices()? {
+                println!(
+                    "{}: {} ({}, Vulkan {}, {:.1} GiB, {} KiB shared, push descriptors: {}, f16: {}, int8: {}, 16/8-bit storage: {}/{}, f16 matrix shapes: {:?}, bf16: {}, int dot: {})",
+                    d.index,
+                    d.name,
+                    if d.discrete { "discrete" } else { "other" },
+                    d.api_version,
+                    d.device_local_bytes as f64 / f64::from(1u32 << 30),
+                    d.max_shared_memory / 1024,
+                    d.push_descriptor,
+                    d.float16,
+                    d.int8,
+                    d.storage16,
+                    d.storage8,
+                    d.coop_f16,
+                    d.bfloat16,
+                    d.integer_dot
+                );
+            }
+            Ok(())
+        }
+        Cmd::Serve(args) => serve(args),
+        Cmd::Bench {
+            model,
+            prompt_len,
+            gen_len,
+            context,
+            batch,
+            max_batch_tokens,
+            max_model_len,
+            gpu_memory_utilization,
+            kv_cache_dtype,
+            profile,
+            device,
+        } => {
+            let batches: Vec<usize> = batch
+                .split(',')
+                .map(|b| b.trim().parse().map_err(|_| format!("--batch: bad number `{b}`")))
+                .collect::<Result<_, _>>()?;
+            let max_seqs = batches.iter().copied().max().unwrap_or(1) as u32;
+            let options = ModelOptions {
+                max_model_len,
+                max_batch_tokens,
+                max_seqs,
+                gpu_memory_utilization,
+                kv: kv_format(kv_cache_dtype.as_deref())?,
+                ..ModelOptions::default()
+            };
+            let loaded = load(plain_device(device.as_deref())?, &model, options, false)?;
+            bench(loaded, BenchShape { prompt_len, gen_len, context }, &batches, profile)
+        }
+        Cmd::Embed { model, prefix, max_model_len, device, texts } => {
+            let options = ModelOptions { max_model_len, max_batch_tokens: max_model_len, max_seqs: 64, ..ModelOptions::default() };
+            let loaded = load(plain_device(device.as_deref())?, &model, options, false)?;
+            let mut engine = Engine::new(loaded.model, loaded.eos);
+            let (tx, rx) = mpsc::channel();
+            for (i, text) in texts.iter().enumerate() {
+                let tx = tx.clone();
+                let prompt = loaded.tokenizer.encode(&format!("{prefix}{text}"), true);
+                engine.add(Request { prompt, kind: RequestKind::Embed, constraint: None, images: Vec::new(), sink: Box::new(move |e| tx.send((i, e)).is_ok()) });
+            }
+            drop(tx);
+            let started = Instant::now();
+            while engine.has_work() {
+                engine.step();
+            }
+            let mut out: Vec<Option<Vec<f32>>> = vec![None; texts.len()];
+            for (i, e) in rx {
+                match e {
+                    Event::Embedding(mut v) => {
+                        ops::l2_normalize(&mut v);
+                        out[i] = Some(v);
+                    }
+                    Event::Error(_, e) => return Err(e.into()),
+                    _ => {}
+                }
+            }
+            eprintln!("{} texts in {:.0} ms", texts.len(), started.elapsed().as_secs_f64() * 1000.0);
+            for (text, v) in texts.iter().zip(out) {
+                let nums: Vec<String> = v.unwrap_or_default().iter().map(|x| format!("{x:.6}")).collect();
+                println!("{{\"text\":{},\"embedding\":[{}]}}", quench_serde::json::to_string(text), nums.join(","));
+            }
+            Ok(())
+        }
+        Cmd::Generate { model, prompt, chat, max_tokens, temperature, top_p, top_k, seed, max_model_len, kv_cache_dtype, device } => {
+            let options = ModelOptions { max_model_len, max_seqs: 1, kv: kv_format(kv_cache_dtype.as_deref())?, ..ModelOptions::default() };
+            let loaded = load(plain_device(device.as_deref())?, &model, options, true)?;
+            let text = if chat {
+                let template = load_template(&loaded.dir)?.ok_or("this model has no chat template")?;
+                let messages = quench_serde::json!([{"role": "user", "content": prompt}]);
+                template.render(&messages, None, true, None)?
+            } else {
+                prompt.clone()
+            };
+            let ids = loaded.tokenizer.encode(&text, !chat);
+            let mut params: SamplingParams = loaded.defaults.params.clone();
+            params.temperature = temperature.unwrap_or(params.temperature);
+            params.top_p = top_p.unwrap_or(params.top_p);
+            params.top_k = top_k.unwrap_or(params.top_k);
+            params.seed = seed;
+            let prompt_len = ids.len();
+            let mut engine = Engine::new(loaded.model, loaded.eos);
+            let (tx, rx) = mpsc::channel();
+            let kind = RequestKind::Generate { params, max_tokens, min_tokens: 0, stop_tokens: vec![], ignore_eos: false, logprobs: None };
+            engine.add(Request { prompt: ids, kind, constraint: None, images: Vec::new(), sink: Box::new(move |e| tx.send(e).is_ok()) });
+            let started = Instant::now();
+            let mut first = None;
+            let mut generated = 0usize;
+            let mut detok = Detokenizer::new(true);
+            let mut out = std::io::stdout().lock();
+            if !chat {
+                write!(out, "{prompt}")?;
+            }
+            while engine.has_work() {
+                engine.step();
+                for e in rx.try_iter() {
+                    match e {
+                        Event::Token(t) => {
+                            first.get_or_insert_with(|| started.elapsed());
+                            generated += 1;
+                            write!(out, "{}", detok.push(&loaded.tokenizer, t))?;
+                            out.flush()?;
+                        }
+                        Event::Error(_, e) => return Err(e.into()),
+                        _ => {}
+                    }
+                }
+            }
+            writeln!(out, "{}", detok.finish())?;
+            let first = first.unwrap_or_default();
+            let decode = started.elapsed().saturating_sub(first).as_secs_f64();
+            eprintln!(
+                "prompt {prompt_len} tokens in {:.0} ms; {generated} tokens at {:.1} tok/s",
+                first.as_secs_f64() * 1000.0,
+                generated.saturating_sub(1) as f64 / decode.max(1e-9)
+            );
+            Ok(())
+        }
+    }
+}
+
+/// Runs `n` requests of `prompt_len` random tokens generating `gen_len` tokens each; returns the
+/// wall time and the tokens generated.
+fn bench_run(
+    engine: &mut Engine<DenseModel>,
+    vocab: u32,
+    n: usize,
+    prompt_len: usize,
+    gen_len: usize,
+    seed: u64,
+) -> Result<(f64, usize), BoxError> {
+    let (tx, rx) = mpsc::channel();
+    let mut state = seed;
+    for _ in 0..n {
+        let prompt: Vec<u32> = (0..prompt_len)
+            .map(|_| {
+                state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                ((state >> 33) % u64::from(vocab.min(100_000))) as u32
+            })
+            .collect();
+        let tx = tx.clone();
+        let kind = RequestKind::Generate {
+            params: SamplingParams::greedy(),
+            max_tokens: gen_len,
+            min_tokens: gen_len,
+            stop_tokens: vec![],
+            ignore_eos: true,
+            logprobs: None,
+        };
+        engine.add(Request { prompt, kind, constraint: None, images: Vec::new(), sink: Box::new(move |e| tx.send(e).is_ok()) });
+    }
+    drop(tx);
+    let started = Instant::now();
+    while engine.has_work() {
+        engine.step();
+    }
+    let secs = started.elapsed().as_secs_f64();
+    let mut tokens = 0;
+    for e in rx {
+        match e {
+            Event::Token(_) => tokens += 1,
+            Event::Error(_, e) => return Err(e.into()),
+            _ => {}
+        }
+    }
+    Ok((secs, tokens))
+}
+
+/// Request sizes of `bellows bench`.
+struct BenchShape {
+    prompt_len: usize,
+    gen_len: usize,
+    context: usize,
+}
+
+fn bench(loaded: Loaded, shape: BenchShape, batches: &[usize], profile: bool) -> Result<(), BoxError> {
+    let BenchShape { prompt_len, gen_len, context } = shape;
+    let ctx = loaded.ctx.clone();
+    let vocab = loaded.model.vocab_size() as u32;
+    let mut engine = Engine::new(loaded.model, loaded.eos);
+    // Warm-up: first submits compile pipelines in the driver.
+    bench_run(&mut engine, vocab, 1, 16, 4, 1)?;
+    println!(
+        "| batch | prefill tok/s ({prompt_len}-token prompts) | decode tok/s ({gen_len} tokens after {context}) | per request |"
+    );
+    println!("| ---: | ---: | ---: | ---: |");
+    for &n in batches {
+        let (secs, _) = bench_run(&mut engine, vocab, n, prompt_len, 1, 7)?;
+        let prefill = (n * prompt_len) as f64 / secs;
+        if profile {
+            ctx.set_profiling(true)?;
+            let _ = ctx.take_profile();
+        }
+        // The decode run's own prefill, measured alone and subtracted.
+        let (pre, _) = bench_run(&mut engine, vocab, n, context, 1, 13)?;
+        if profile {
+            let _ = ctx.take_profile();
+        }
+        let (secs, tokens) = bench_run(&mut engine, vocab, n, context, gen_len, 11)?;
+        let secs = secs - pre;
+        let decode = (tokens - n) as f64 / secs;
+        println!("| {n} | {prefill:.0} | {decode:.0} | {:.1} |", decode / n as f64);
+        if profile {
+            ctx.set_profiling(false)?;
+            let kernels = ctx.take_profile();
+            let gpu: f64 = kernels.iter().map(|k| k.total.as_secs_f64()).sum();
+            eprintln!("  decode, batch {n}: wall {secs:.2}s, GPU busy {gpu:.2}s ({:.0}%)", 100.0 * gpu / secs);
+            for k in kernels.iter().take(12) {
+                eprintln!(
+                    "    {:<18} {:>8.1} ms {:>5.1}%  {:>7} calls {:>8.1} us/call",
+                    k.name,
+                    k.total.as_secs_f64() * 1e3,
+                    100.0 * k.total.as_secs_f64() / gpu.max(1e-12),
+                    k.count,
+                    k.total.as_secs_f64() * 1e6 / k.count as f64
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `--kv-cache-dtype`: `auto` keeps f16; `fp8` / `fp8_e4m3` stores e4m3 (scale 1, as vLLM
+/// without calibrated scales).
+fn kv_format(dtype: Option<&str>) -> Result<KvFormat, BoxError> {
+    match dtype {
+        None | Some("auto" | "float16" | "half" | "bfloat16") => Ok(KvFormat::F16),
+        Some("fp8" | "fp8_e4m3") => Ok(KvFormat::Fp8),
+        Some(other) => Err(format!("--kv-cache-dtype {other} is not supported (auto, fp8, fp8_e4m3)").into()),
+    }
+}
+
+fn serve(a: ServeArgs) -> Result<(), BoxError> {
+    let model = a.model.clone().or(a.model_tag.clone()).ok_or("serve needs a model (positional or --model)")?;
+    // The checkpoint's tensors say how weights are stored; the flag only has to agree.
+    if let Some(q) = &a.quantization
+        && !matches!(q.as_str(), "fp8" | "compressed-tensors" | "awq" | "awq_marlin")
+    {
+        return Err(format!("--quantization {q} is not supported (bf16, float8, compressed-tensors int4 and AWQ checkpoints load as they are)").into());
+    }
+    if a.tensor_parallel_size != 1 {
+        return Err("bellows runs on one GPU: --tensor-parallel-size must be 1".into());
+    }
+    if !matches!(a.dtype.as_str(), "auto" | "bfloat16" | "bf16") {
+        eprintln!("bellows: --dtype {} ignored: weights stay bf16, compute is f32", a.dtype);
+    }
+    let kv = kv_format(a.kv_cache_dtype.as_deref())?;
+    let dir = bellows_model::resolve(&model)?;
+    let encoder = bellows_model::encoder::is_encoder(&dir);
+    let task = match (a.task.as_deref(), a.runner.as_deref(), a.convert.as_deref()) {
+        (Some("classify" | "score" | "rerank"), _, _) | (_, _, Some("classify" | "score")) => Task::Classify,
+        (None, None | Some("pooling" | "auto"), None | Some("auto")) if encoder => Task::Classify,
+        (Some("embed" | "embedding"), _, _) | (_, Some("pooling"), None | Some("embed")) => Task::Embed,
+        (_, _, Some(c)) if c != "embed" && c != "none" && c != "auto" => {
+            return Err(format!("--convert {c} is not supported (embed, classify)").into());
+        }
+        (Some(t), _, _) if !matches!(t, "generate" | "auto") => return Err(format!("--task {t} is not supported").into()),
+        (_, Some(r), _) if !matches!(r, "generate" | "auto" | "pooling") => {
+            return Err(format!("--runner {r} is not supported").into());
+        }
+        _ => Task::Generate,
+    };
+    let tool_parser = match (a.enable_auto_tool_choice, a.tool_call_parser.as_deref()) {
+        (false, _) => false,
+        (true, Some("hermes" | "qwen3_xml" | "qwen3_coder" | "qwen")) => true,
+        (true, Some(p)) => return Err(format!("--tool-call-parser {p} is not supported (hermes, qwen3_coder and qwen3_xml are)").into()),
+        (true, None) => return Err("--enable-auto-tool-choice needs --tool-call-parser".into()),
+    };
+    let reasoning_parser = match a.reasoning_parser.as_deref() {
+        None => None,
+        Some("qwen3") => Some(false),
+        Some("deepseek_r1") => Some(true),
+        Some(p) => return Err(format!("--reasoning-parser {p} is not supported (qwen3, deepseek_r1)").into()),
+    };
+    if task == Task::Classify {
+        return serve_encoder(&a, &model, &dir);
+    }
+    if encoder {
+        return Err(format!("{model} is an encoder: serve it with --runner pooling --convert classify").into());
+    }
+    let config = ModelConfig::from_dir(&dir)?;
+    let max_model_len = a.max_model_len.unwrap_or(config.max_positions as u32);
+    let max_images = image_limit(a.limit_mm_per_prompt.as_deref())?;
+    let options = ModelOptions {
+        max_model_len,
+        max_batch_tokens: if task == Task::Embed { a.max_num_batched_tokens.max(max_model_len) } else { a.max_num_batched_tokens },
+        max_seqs: a.max_num_seqs,
+        block_size: a.block_size,
+        gpu_memory_utilization: a.gpu_memory_utilization,
+        kv_blocks: a.num_gpu_blocks_override,
+        kv,
+        vision: max_images != Some(0),
+        reserve_bytes: reserve_bytes(&a)?,
+    };
+    let loaded = load(serve_device(&a)?, dir.to_str().ok_or("model path is not UTF-8")?, options, a.generation_config == "auto")?;
+    let template = if task == Task::Generate { load_template(&loaded.dir)? } else { None };
+    if task == Task::Generate && template.is_none() {
+        eprintln!("bellows: the model has no chat template; /v1/chat/completions will refuse requests");
+    }
+    if task == Task::Generate && a.generation_config == "auto" {
+        let p = &loaded.defaults.params;
+        eprintln!(
+            "bellows: sampling defaults from generation_config.json: temperature {}, top_p {}, top_k {}, min_p {}",
+            p.temperature, p.top_p, p.top_k, p.min_p
+        );
+    }
+    let vision_config = loaded.model.vision_config().cloned();
+    if let Some(v) = &vision_config {
+        eprintln!("bellows: vision encoder loaded ({} blocks); image_url parts are accepted", v.depth);
+    }
+    let engine =
+        EngineHandle::spawn_with(Engine::with_prefix_caching(loaded.model, loaded.eos.clone(), !a.no_enable_prefix_caching), serve_handle(&a));
+    let options = ServerOptions {
+        served_model_name: a.served_model_name.clone().unwrap_or_else(|| model.clone()),
+        root: display_root(&model, &loaded.dir),
+        task,
+        tool_parser,
+        reasoning_parser,
+        max_model_len,
+        eos: loaded.eos.clone(),
+        vision: vision_config,
+        max_images,
+    };
+    let server = Arc::new(Server::new(engine, loaded.tokenizer, template, loaded.defaults, options));
+    let addr: SocketAddr = format!("{}:{}", bracket_host(&a.host), a.port).parse().map_err(|e| format!("--host/--port: {e}"))?;
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    runtime.block_on(async move {
+        let listener = tokio::net::TcpListener::bind(addr).await?;
+        // The first line is what Switchboard (and uvicorn-watching tools) wait for.
+        eprintln!("INFO:     Started server process [{}]", std::process::id());
+        eprintln!("bellows: serving {model} ({task:?}) on http://{addr}");
+        eprintln!("INFO:     Application startup complete.");
+        bellows_server::serve_on(server, listener, shutdown_signal()).await
+    })?;
+    eprintln!("bellows: stopped");
+    Ok(())
+}
+
+/// `serve` for a cross-encoder (`/rerank`, `/score`).
+fn serve_encoder(a: &ServeArgs, model: &str, dir: &std::path::Path) -> Result<(), BoxError> {
+    let config = bellows_model::encoder::EncoderConfig::from_dir(dir)?;
+    let max_model_len = a.max_model_len.unwrap_or(config.max_len() as u32).min(config.max_len() as u32);
+    let options = ModelOptions {
+        max_model_len,
+        max_batch_tokens: a.max_num_batched_tokens.max(max_model_len),
+        max_seqs: a.max_num_seqs,
+        block_size: a.block_size,
+        gpu_memory_utilization: a.gpu_memory_utilization,
+        kv_blocks: a.num_gpu_blocks_override,
+        kv: KvFormat::F16,
+        vision: false,
+        reserve_bytes: reserve_bytes(a)?,
+    };
+    let ctx = Context::with_options(serve_device(a)?)?;
+    let started = Instant::now();
+    let tokenizer = load_tokenizer(dir)?;
+    let encoder = bellows_model::encoder::EncoderModel::load(&ctx, dir, options)?;
+    eprintln!(
+        "bellows: loaded {} ({} layers, {} label(s)) on {} in {:.1}s, {:.2} GiB on the device",
+        dir.display(),
+        encoder.config.layers,
+        encoder.labels(),
+        ctx.info().name,
+        started.elapsed().as_secs_f32(),
+        encoder.device_bytes() as f64 / f64::from(1u32 << 30),
+    );
+    let max_model_len = encoder.options.max_model_len;
+    let engine = EngineHandle::spawn_with(Engine::new(encoder, Vec::new()), serve_handle(a));
+    let options = ServerOptions {
+        served_model_name: a.served_model_name.clone().unwrap_or_else(|| model.to_string()),
+        root: display_root(model, dir),
+        task: Task::Classify,
+        tool_parser: false,
+        reasoning_parser: None,
+        max_model_len,
+        eos: Vec::new(),
+        vision: None,
+        max_images: None,
+    };
+    let server = Arc::new(Server::new(engine, tokenizer, None, GenerationDefaults::default(), options));
+    let addr: SocketAddr = format!("{}:{}", bracket_host(&a.host), a.port).parse().map_err(|e| format!("--host/--port: {e}"))?;
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    runtime.block_on(async move {
+        let listener = tokio::net::TcpListener::bind(addr).await?;
+        eprintln!("INFO:     Started server process [{}]", std::process::id());
+        eprintln!("bellows: serving {model} (Classify) on http://{addr}");
+        eprintln!("INFO:     Application startup complete.");
+        bellows_server::serve_on(server, listener, shutdown_signal()).await
+    })?;
+    eprintln!("bellows: stopped");
+    Ok(())
+}
+
+/// SIGTERM (Kubernetes, Switchboard's stop) or SIGINT.
+async fn shutdown_signal() {
+    use tokio::signal::unix::{SignalKind, signal};
+    let term = async {
+        match signal(SignalKind::terminate()) {
+            Ok(mut s) => {
+                s.recv().await;
+            }
+            Err(_) => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        () = term => {}
+    }
+}
+
+fn bracket_host(host: &str) -> String {
+    if host.contains(':') && !host.starts_with('[') { format!("[{host}]") } else { host.to_string() }
+}
+
+fn display_root(model: &str, dir: &Path) -> String {
+    if Path::new(model).exists() { dir.display().to_string() } else { model.to_string() }
+}
+
+/// Images allowed per prompt from `--limit-mm-per-prompt`: vLLM's JSON (`{"image": 4}`) or the
+/// older `image=4`. None when not given (no limit); 0 turns the vision encoder off.
+fn image_limit(arg: Option<&str>) -> Result<Option<usize>, BoxError> {
+    let Some(arg) = arg.map(str::trim).filter(|a| !a.is_empty()) else { return Ok(None) };
+    let bad = || -> BoxError { format!("--limit-mm-per-prompt {arg}: expected {{\"image\": N}} or image=N").into() };
+    if arg.starts_with('{') {
+        let v = quench_serde::json::parse(arg).map_err(|_| bad())?;
+        let obj = v.as_object().ok_or_else(bad)?;
+        return match obj.get("image") {
+            None => Ok(Some(0)),
+            Some(n) => Ok(Some(n.as_u64().ok_or_else(bad)? as usize)),
+        };
+    }
+    for part in arg.split(',') {
+        let (k, v) = part.split_once('=').ok_or_else(bad)?;
+        if k.trim() == "image" {
+            return Ok(Some(v.trim().parse().map_err(|_| bad())?));
+        }
+    }
+    Ok(Some(0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::image_limit;
+
+    #[test]
+    fn limit_mm_per_prompt_forms() {
+        assert_eq!(image_limit(None).unwrap(), None);
+        assert_eq!(image_limit(Some(r#"{"image": 4}"#)).unwrap(), Some(4));
+        assert_eq!(image_limit(Some(r#"{"image": 0, "video": 0}"#)).unwrap(), Some(0));
+        assert_eq!(image_limit(Some(r#"{"video": 1}"#)).unwrap(), Some(0));
+        assert_eq!(image_limit(Some("image=2,video=0")).unwrap(), Some(2));
+        assert!(image_limit(Some("image=lots")).is_err());
+        assert!(image_limit(Some(r#"{"image": "x"}"#)).is_err());
+    }
+}

@@ -1,0 +1,5 @@
+#version 450
+// q/k norm, RoPE and the KV store after the QKV projection, float8 e4m3 cache (body in
+// qkv_rope_store.glsl).
+#define KV_FP8
+#include "qkv_rope_store.glsl"

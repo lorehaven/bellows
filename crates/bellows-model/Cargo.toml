@@ -1,0 +1,24 @@
+[package]
+name = "bellows-model"
+description = "Bellows - model loading (safetensors, GGUF, config) and architectures"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+license.workspace = true
+readme.workspace = true
+
+[dependencies]
+bellows-core = { workspace = true }
+bellows-kernels = { workspace = true }
+bellows-tokenizer = { workspace = true }
+bellows-vk = { workspace = true }
+quench-serde = { workspace = true }
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+quench-image = { workspace = true }

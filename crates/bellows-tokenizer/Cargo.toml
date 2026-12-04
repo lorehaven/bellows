@@ -1,0 +1,20 @@
+[package]
+name = "bellows-tokenizer"
+description = "Bellows - tokenizers from tokenizer.json or GGUF (byte-level BPE, SentencePiece BPE, Unigram)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+license.workspace = true
+readme.workspace = true
+
+[dependencies]
+quench-serde = { workspace = true }
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+quench-serde = { workspace = true }

@@ -1,0 +1,93 @@
+#version 450
+// Gated delta rule (Qwen3.5's linear attention), token by token, with the gated RMS norm of
+// the output fused in. One workgroup per (value head, sequence); thread j owns column j of the
+// head's state S [DK, DV] (f32, in registers) and per token does
+//   S *= exp(g);  delta_j = (v_j - S[:, j] . k) * beta;  S[:, j] += k * delta_j;
+//   o_j = S[:, j] . q;  out_j = o_j / rms(o) * w_j * silu(z_j)
+// with q, k L2-normalised (q also / sqrt(DK)), beta = sigmoid(b), and
+// g = -exp(A_log) * softplus(a + dt_bias). Value head h reads key head h / (nv / nk), or with
+// `tiled` (llama.cpp's GGUF order of the value heads) h % nk.
+// conv f32 [rows, channels] = (q [nk, DK], k [nk, DK], v [nv, DV]) after conv1d; proj f32 rows
+// of `pstride` floats holding z [nv, DV], b [nv] and a [nv] at z_off, b_off, a_off;
+// state f32 [slots, nv, DK, DV]; seqs uint [n, 4] = (first row, rows, state slot, first
+// position), rows consecutive; a sequence starting at position 0 starts from S = 0.
+// out f32 [rows, nv, DV]. DK == DV == workgroup size. Grid: x = nv, y = sequences.
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(constant_id = 0) const uint D = 128;
+layout(local_size_x_id = 0) in;
+layout(std430, binding = 0) readonly buffer Conv { float conv[]; };
+layout(std430, binding = 1) readonly buffer Proj { float proj[]; };
+layout(std430, binding = 2) readonly buffer Alog { float a_log[]; };
+layout(std430, binding = 3) readonly buffer Dt { float dt_bias[]; };
+layout(std430, binding = 4) readonly buffer NormW { float norm_w[]; };
+layout(std430, binding = 5) buffer State { float state[]; };
+layout(std430, binding = 6) readonly buffer Seqs { uint seqs[]; };
+layout(std430, binding = 7) writeonly buffer Out { float y[]; };
+layout(push_constant) uniform P {
+    uint nk; uint nv; uint channels; uint pstride; uint z_off; uint b_off; uint a_off; float eps; uint tiled;
+} p;
+shared float qs[D];
+shared float ks[D];
+shared vec2 red[32];
+
+// Sum over the workgroup (both components); ends with a barrier, so `red` may be reused.
+vec2 group_sum(vec2 v) {
+    v = subgroupAdd(v);
+    if (subgroupElect()) red[gl_SubgroupID] = v;
+    barrier();
+    vec2 s = vec2(0.0);
+    for (uint i = 0; i < gl_NumSubgroups; i++) s += red[i];
+    barrier();
+    return s;
+}
+
+float softplus(float x) {
+    return x > 20.0 ? x : log(1.0 + exp(x));
+}
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint s = gl_WorkGroupID.y;
+    uint j = gl_LocalInvocationID.x;
+    uint first = seqs[4 * s];
+    uint n = seqs[4 * s + 1];
+    uint slot = seqs[4 * s + 2];
+    uint p0 = seqs[4 * s + 3];
+    uint kh = p.tiled != 0u ? h % p.nk : h / (p.nv / p.nk);
+    uint base = (slot * p.nv + h) * D * D;
+    float S[D];
+    for (uint i = 0; i < D; i++) S[i] = p0 == 0u ? 0.0 : state[base + i * D + j];
+    float neg_a = -exp(a_log[h]);
+    float dtb = dt_bias[h];
+    float w = norm_w[j];
+    float qscale = inversesqrt(float(D));
+    for (uint t = 0; t < n; t++) {
+        uint r = first + t;
+        uint cb = r * p.channels;
+        float qv = conv[cb + kh * D + j];
+        float kv = conv[cb + p.nk * D + kh * D + j];
+        float vv = conv[cb + 2 * p.nk * D + h * D + j];
+        vec2 sq = group_sum(vec2(qv * qv, kv * kv));
+        qs[j] = qv * inversesqrt(sq.x + 1e-6) * qscale;
+        ks[j] = kv * inversesqrt(sq.y + 1e-6);
+        uint pb = r * p.pstride;
+        float beta = 1.0 / (1.0 + exp(-proj[pb + p.b_off + h]));
+        float decay = exp(neg_a * softplus(proj[pb + p.a_off + h] + dtb));
+        barrier();
+        float mem = 0.0;
+        for (uint i = 0; i < D; i++) {
+            S[i] *= decay;
+            mem += S[i] * ks[i];
+        }
+        float delta = (vv - mem) * beta;
+        float o = 0.0;
+        for (uint i = 0; i < D; i++) {
+            S[i] += ks[i] * delta;
+            o += S[i] * qs[i];
+        }
+        float ss = group_sum(vec2(o * o, 0.0)).x;
+        float z = proj[pb + p.z_off + h * D + j];
+        y[(r * p.nv + h) * D + j] = o * inversesqrt(ss / float(D) + p.eps) * w * (z / (1.0 + exp(-z)));
+    }
+    for (uint i = 0; i < D; i++) state[base + i * D + j] = S[i];
+}

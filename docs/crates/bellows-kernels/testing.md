@@ -1,0 +1,65 @@
+---
+title: Testing
+parent: bellows-kernels
+grand_parent: Crates
+nav_order: 9
+---
+
+## The crate's tests
+
+`tests/kernels.rs` (default test harness) runs each kernel on the real device and compares it with the CPU reference in [bellows-core](../bellows-core/index.md) (`ops::matmul_t`, `ops::rope_table`, dtype conversions). Run:
+
+```bash
+cargo test --release -p bellows-kernels
+```
+
+* Every GPU test opens `Context::new(None)` and `Kernels::new`. With `BELLOWS_SKIP_GPU` set (any value) they return immediately and pass; without a usable device they panic in `Context::new(None).unwrap()`.
+* Inputs are deterministic pseudo-random values in [-1, 1) (xorshift); weights are rounded through bf16 (or fp8/int4) first, so the reference sees exactly the weights the GPU sees.
+* On the dev box (Radeon 7900 XTX) all 14 tests pass in about 65 s in release mode; `paged_attention_and_kv_store_match_reference` takes most of it.
+
+| Test | What it checks |
+|---|---|
+| `spv_matches_sources` | every entry of `SPIRV` recompiles (`glslc --target-env=vulkan1.2 -O -I glsl`) to exactly the committed bytes; skipped when `glslc` cannot be started. Message on failure: `spv/<name>.spv is stale: run scripts/shaders.sh`. Byte equality assumes the shaderc that built `spv/` (2026.4 on lorien): another `glslc` may emit different, equally valid SPIR-V and fail the test; regenerate with `scripts/shaders.sh` then. The test does not run `spirv-val`; the script does |
+| `matmul_matches_reference` | `matmul` (Auto) with accumulation on 4 shapes, including `k = 2` (the Basic kernel) |
+| `every_matmul_kernel_matches_reference` | `Basic`, `Matvec`, `Auto` and (with device support) `Coop` on 9 shapes covering 1-8 rows, row blocks past 8, GEMM tile edges in M and N; tolerance `1e-3` (f32 kernels) or `1e-3 + 2e-3 * sqrt(k) * magnitude` (f16 GEMM) |
+| `fp8_matmul_matches_reference` | fp8 weights with per-tensor, per-channel and 128 x 128 block scales through `Matvec`, `Auto`, `Coop` |
+| `int4_matmul_matches_reference` | int4 weights with groups, scale and zero, same kinds |
+| `matmul_bias_matches_reference` | a bias is added once per output, with and without accumulation, by every build |
+| `embed_rmsnorm_silu_match_reference` | `embed`, `rmsnorm` and `silu_mul` |
+| `layernorm_gelu_embed_add_match_reference` | `layernorm` in place, `gelu`, `tanh`, `embed_add` |
+| `rope_matches_reference` | `rope` against `bellows-core`'s rotary embedding |
+| `qkv_rope_store_matches_reference` | `qkv_rope_store` with and without norms, head sizes 64/128/256, f16 and fp8 caches |
+| `paged_attention_and_kv_store_match_reference` | GQA groups 4, 16 and 1 with head sizes 128, 64, 256; modes: plain paged, split across workgroups (scratch), and mixed (`attention_plan` -> `flash_attention` + mapped `paged_attention`); f16 and fp8 caches; shuffled block tables; also `kv_store` and `gather_rows` |
+| `bidirectional_flash_attention_matches_reference` | `flash_attention_bidirectional` for three sequences of 300, 5 and 77 rows with interleaved block ids (skipped without a build) |
+| `launchers_reject_bad_sizes` | undersized buffers make `matmul`, `paged_attention` and `kv_store` (odd width) return errors; `paged_attention` with `hq = 0`, `moe_matmul` with zero fp8 blocks or int4 group, `kv_store` on `KvFormat::Fp8`, KV pools that are not whole blocks and an embedding table that is not whole rows are errors; so are a rope table, block tables, a `gather_rows` source, conv and delta state that are not whole units, a too-small `moe_matmul` `counts`, `top_k > experts`, and a too-small `moe_combine` `weights`; `attention_plan(.., Some(0))` maps every row |
+
+`matmul_strided_writes_column_ranges`: two bf16 weights writing side by side into one output at 1, 5 and 40 rows (matvec and the prefill path), against `ops::matmul_t`.
+
+Kernels not tested in this crate, and the [bellows-model](../bellows-model/testing.md) tests that run them on the GPU against a CPU reference checked with HF transformers (all need their model in the HF cache):
+
+| Kernels | Covered by |
+|---|---|
+| GGUF weights (`prepare_gguf`, GGUF matvec and coop) | `tests/gguf.rs` `gpu_kernels_decode_every_type`: all 12 types including IQ4_NL, 6 row counts, `Matvec`, and `Coop` where the device has cooperative matrices (no model needed) |
+| `conv1d`, `conv_state`, `gated_delta`, `gate_mul`, `rmsnorm_offset`, `qkv_rope_store_with` with `rot < dim` | `tests/qwen35.rs` `gpu_hybrid_matches_reference` (Qwen/Qwen3.5-0.8B) |
+| `moe_route`, `moe_matmul`, `moe_combine` (bf16) | `tests/moe.rs` `gpu_moe_matches_reference` (yujiepan/qwen3-moe-tiny-random) |
+| `gelu_tanh` | `tests/vision.rs` `vision_matches_transformers` (Qwen/Qwen3.5-0.8B's vision tower) |
+
+The MoE matvec for FP8, int4 and GGUF experts, both row variants, and the `DeltaNet` kernels' tiled value-head order are covered by bellows-model's `tests/tiny.rs` (`moe_experts_in_every_format_match_the_reference`, `moe_gguf_experts_match_their_twin`, `tiled_value_heads_are_a_permutation`). That test shows tiled order is the HF order with the value heads permuted; that llama.cpp writes Qwen3.5 GGUF files in this order rests on the 9B and 27B GGUF files giving llama.cpp's greedy output.
+
+Not covered by any automated test: grids above the device's y/z workgroup limit.
+
+## Examples
+
+`crates/bellows-kernels/examples/`; they need a device and print GPU timestamps (`Context::set_profiling`):
+
+| Example | Command | What it does |
+|---|---|---|
+| `matmul_bench` | `cargo run --release -p bellows-kernels --example matmul_bench [kind]` | Times `Matvec` and `Coop` (or only the `kind` given, case-insensitive) on Qwen3-1.7B/8B weight shapes for 1 to 1024 rows; prints µs, GB/s and TFLOP/s. Uses enough weight copies to defeat a 96 MiB last-level cache. Matvec is skipped above 64 rows. |
+| `attention_bench` | `cargo run --release -p bellows-kernels --example attention_bench [rows] [keys]` | Times `paged_attention` with scratch (key splits) for 16 q heads, 8 KV heads, dim 128, block size 16, for f16 and fp8 caches; defaults 8 rows, 2048 keys; prints µs and GB/s per pipeline. |
+| `subgroup_size` | `cargo run --release -p bellows-kernels --example subgroup_size -- <shader.spv>` | Loads a user-supplied SPIR-V (`sgsize.spv`, one binding, spec constant 0 = coop flag) and prints the subgroup size and count the driver uses, with and without cooperative matrices. The shader is not in the repository. |
+
+## Testing code that uses the kernels
+
+* Compare against `bellows-core`'s `ops` on the CPU, as the tests do: round inputs through the storage type first, then allow `1e-3` for f32 kernels and a `sqrt(k)`-scaled tolerance where the GEMM or flash attention computes in f16.
+* Use `MatmulKind` via `matmul_with` to force each kernel, and `has_coop()`/`flash_block_rows()` to skip what the device lacks.
+* Set `BELLOWS_SKIP_GPU=1` in CI without a GPU and follow the same skip convention in your own tests.

@@ -1,0 +1,4 @@
+#version 450
+// Prefill attention over a float8 e4m3 KV cache (body in flash_attention.glsl).
+#define KV_FP8
+#include "flash_attention.glsl"

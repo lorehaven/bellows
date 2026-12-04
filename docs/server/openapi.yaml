@@ -1,0 +1,762 @@
+openapi: 3.1.0
+info:
+  title: Bellows
+  version: 0.1.0
+  description: >-
+    The OpenAI-compatible HTTP API of `bellows serve`, shaped like vLLM's so clients written for
+    vLLM need no change. One model per server. There is no authentication: the server is meant
+    to sit behind a gateway or on a private network. Request bodies are JSON objects of at most
+    64 MiB (a larger body gets 413). Errors use OpenAI's shape (ErrorResponse). Which routes answer depends on the task the
+    server was started for: Generate (chat, completions, tokenize), Embed (embeddings) or
+    Classify (rerank, score).
+servers:
+- url: 'http://{host}:{port}'
+  variables:
+    host:
+      default: localhost
+    port:
+      default: '8000'
+      description: '`--port` of `bellows serve`.'
+tags:
+- name: info
+  description: Liveness, version, the served model, metrics.
+- name: generate
+  description: Chat and text completions (task Generate).
+- name: tokens
+  description: vLLM's tokenizer helpers.
+- name: embed
+  description: Embeddings (task Embed).
+- name: classify
+  description: Cross-encoder rerank and score (task Classify).
+paths:
+  /health:
+    get:
+      tags: [info]
+      operationId: health
+      summary: Liveness and readiness
+      description: 200 with an empty body while the engine runs; 503 once it has stopped after a GPU hang or device loss (the process then exits with code 70).
+      responses:
+        '200':
+          description: The engine is running.
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /ping:
+    get:
+      tags: [info]
+      operationId: ping
+      summary: Same as /health
+      responses:
+        '200':
+          description: The engine is running.
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /version:
+    get:
+      tags: [info]
+      operationId: version
+      summary: The bellows-server crate version
+      responses:
+        '200':
+          description: The version.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [version]
+                properties:
+                  version: {type: string, examples: ['0.1.0']}
+  /v1/models:
+    get:
+      tags: [info]
+      operationId: listModels
+      summary: The served model
+      responses:
+        '200':
+          description: A list of exactly one model.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ModelList'}
+  /metrics:
+    get:
+      tags: [info]
+      operationId: metrics
+      summary: Prometheus metrics with vLLM's names
+      description: >-
+        Text exposition format 0.0.4, every sample labelled `model_name="<served model name>"`.
+        Gauges: vllm:num_requests_running, vllm:num_requests_waiting, vllm:gpu_cache_usage_perc,
+        vllm:kv_cache_usage_perc (both the fraction of KV blocks in use), bellows:kv_blocks_total.
+        Counters: vllm:prompt_tokens_total, vllm:generation_tokens_total,
+        vllm:num_preemptions_total, vllm:prefix_cache_queries_total, vllm:prefix_cache_hits_total,
+        vllm:request_success_total, bellows:engine_steps_total.
+      responses:
+        '200':
+          description: The metrics.
+          content:
+            text/plain:
+              schema: {type: string}
+              example: |
+                # HELP vllm:num_requests_running Requests being computed.
+                # TYPE vllm:num_requests_running gauge
+                vllm:num_requests_running{model_name="qwen3-8b"} 0
+  /v1/chat/completions:
+    post:
+      tags: [generate]
+      operationId: createChatCompletion
+      summary: Chat completion, optionally streamed
+      description: >-
+        Renders `messages` (and `tools`) with the model's chat template, generates `n` choices
+        and returns them, or streams them as server-sent events with `stream: true`. Task
+        Generate only; a model without a chat template refuses with 400.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ChatRequest'}
+            example:
+              model: qwen3-8b
+              messages:
+              - {role: user, content: Hello}
+              max_tokens: 64
+      responses:
+        '200':
+          description: 'The completion (JSON), or with `stream` an SSE stream of ChatChunk objects ending with `data: [DONE]`.'
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ChatResponse'}
+            text/event-stream:
+              schema:
+                type: string
+                description: '`data: <ChatChunk JSON>` events, then `data: [DONE]`. An engine error mid-stream is sent as `data: {"error": {...}}`, followed by the usage chunk (when asked for) and `data: [DONE]`.'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /v1/completions:
+    post:
+      tags: [generate]
+      operationId: createCompletion
+      summary: Text completion of a raw prompt, optionally streamed
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CompletionRequest'}
+            example:
+              model: qwen3-8b
+              prompt: The capital of France is
+              max_tokens: 8
+              temperature: 0
+      responses:
+        '200':
+          description: 'The completion (JSON), or with `stream` an SSE stream of CompletionResponse-shaped chunks (`object` text_completion, one choice each) ending with `data: [DONE]`.'
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CompletionResponse'}
+            text/event-stream:
+              schema: {type: string}
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /tokenize:
+    post:
+      tags: [tokens]
+      operationId: tokenize
+      summary: Token ids of a prompt or of rendered chat messages
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/TokenizeRequest'}
+      responses:
+        '200':
+          description: The tokens.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [count, max_model_len, tokens]
+                properties:
+                  count: {type: integer}
+                  max_model_len: {type: integer}
+                  tokens: {type: array, items: {type: integer}}
+        '400':
+          $ref: '#/components/responses/BadRequest'
+  /detokenize:
+    post:
+      tags: [tokens]
+      operationId: detokenize
+      summary: Text of token ids (special tokens kept)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [tokens]
+              properties:
+                tokens: {type: array, items: {type: integer, minimum: 0}}
+      responses:
+        '200':
+          description: The text.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [prompt]
+                properties:
+                  prompt: {type: string}
+        '400':
+          $ref: '#/components/responses/BadRequest'
+  /v1/embeddings:
+    post:
+      tags: [embed]
+      operationId: createEmbeddings
+      summary: Embeddings (last-token pooling, L2-normalised)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/EmbeddingRequest'}
+            example:
+              model: qwen3-embedding
+              input: [first text, second text]
+      responses:
+        '200':
+          description: One vector per input, in order.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/EmbeddingResponse'}
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /rerank:
+    post:
+      tags: [classify]
+      operationId: rerank
+      summary: Documents ordered by relevance to a query (vLLM, Jina and Cohere shape)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RerankRequest'}
+            example:
+              query: what is bellows?
+              documents: [Bellows is an inference engine., Bellows blow air into a forge.]
+              top_n: 1
+      responses:
+        '200':
+          description: Results by descending relevance (ties by input order).
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RerankResponse'}
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /v1/rerank:
+    post:
+      tags: [classify]
+      operationId: rerankV1
+      summary: Same as /rerank
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RerankRequest'}
+      responses:
+        '200':
+          description: As /rerank.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RerankResponse'}
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /v2/rerank:
+    post:
+      tags: [classify]
+      operationId: rerankV2
+      summary: Same as /rerank (Cohere v2 path)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RerankRequest'}
+      responses:
+        '200':
+          description: As /rerank.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RerankResponse'}
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /score:
+    post:
+      tags: [classify]
+      operationId: score
+      summary: Relevance of text pairs (vLLM)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ScoreRequest'}
+            example:
+              text_1: what is bellows?
+              text_2: [Bellows is an inference engine., Bellows blow air into a forge.]
+      responses:
+        '200':
+          description: One score per pair, in order.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ScoreResponse'}
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /v1/score:
+    post:
+      tags: [classify]
+      operationId: scoreV1
+      summary: Same as /score
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ScoreRequest'}
+      responses:
+        '200':
+          description: As /score.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ScoreResponse'}
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+components:
+  responses:
+    BadRequest:
+      description: A malformed or unsupported request, a request too long for max_model_len, a route the served task does not offer, or a request the engine refuses.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ErrorResponse'}
+    NotFound:
+      description: '`model` names neither the served model name nor its root ("The model `x` does not exist.").'
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ErrorResponse'}
+    Internal:
+      description: The engine thread is gone or did not take the request, or a forward pass failed (the engine keeps running).
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ErrorResponse'}
+    Unavailable:
+      description: The engine has stopped after a GPU error (also for requests running when it happened), or more than --max-pending-requests requests are pending; retry later.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ErrorResponse'}
+  schemas:
+    ErrorResponse:
+      type: object
+      description: OpenAI's error object, with vLLM's top-level copies of its fields.
+      required: [error, object, message, type, code]
+      properties:
+        error:
+          type: object
+          required: [message, type, param, code]
+          properties:
+            message: {type: string}
+            type: {type: string, enum: [BadRequestError, NotFoundError, ServiceUnavailableError, InternalServerError]}
+            param: {type: 'null'}
+            code: {type: integer}
+        object: {const: error}
+        message: {type: string}
+        type: {type: string}
+        code: {type: integer}
+    ModelList:
+      type: object
+      required: [object, data]
+      properties:
+        object: {const: list}
+        data:
+          type: array
+          minItems: 1
+          maxItems: 1
+          items:
+            type: object
+            required: [id, object, created, owned_by, root, parent, max_model_len, permission]
+            properties:
+              id: {type: string, description: --served-model-name (default the model argument).}
+              object: {const: model}
+              created: {type: integer, description: Unix time the server started.}
+              owned_by: {const: bellows}
+              root: {type: string, description: The model directory or file when the argument was a path, else the Hub id.}
+              parent: {type: 'null'}
+              max_model_len: {type: integer}
+              permission: {type: array, maxItems: 0}
+    Sampling:
+      type: object
+      description: Sampling and stopping fields shared by chat and completions. Omitted fields take the defaults from generation_config.json (with --generation-config auto) or neutral defaults.
+      properties:
+        model: {type: string, description: 'Optional; when given it must be the served model name or root, else 404.'}
+        temperature: {type: number, minimum: 0}
+        top_p: {type: number, exclusiveMinimum: 0, maximum: 1}
+        top_k: {type: integer, description: '-1 (or any negative) turns it off.'}
+        min_p: {type: number, minimum: 0, maximum: 1}
+        repetition_penalty: {type: number, exclusiveMinimum: 0}
+        presence_penalty: {type: number}
+        frequency_penalty: {type: number}
+        seed: {type: integer, description: 'Choice i samples with seed + i.'}
+        max_tokens: {type: integer, minimum: 1, description: 'Default: the room left in max_model_len. More than that room is a 400.'}
+        max_completion_tokens: {type: integer, minimum: 1, description: Wins over max_tokens.}
+        min_tokens: {type: integer, minimum: 0, default: 0, description: 'Until this many tokens are out, end tokens are not sampled and stop strings are not looked for (vLLM). Not applied to the end of structured output.'}
+        stop:
+          oneOf:
+          - {type: string}
+          - {type: array, items: {type: string}}
+          description: Stop strings; the output ends before the matched string.
+        stop_token_ids: {type: array, items: {type: integer}}
+        ignore_eos: {type: boolean, default: false}
+        skip_special_tokens: {type: boolean, default: true}
+        n: {type: integer, minimum: 1, maximum: 16, default: 1}
+        stream: {type: boolean, default: false}
+        stream_options:
+          type: object
+          properties:
+            include_usage: {type: boolean, default: false, description: A last chunk with empty choices and usage.}
+        response_format:
+          type: object
+          description: 'Structured output. type text (no constraint), json_object (any JSON object) or json_schema (json_schema.schema). Other types are a 400.'
+          properties:
+            type: {type: string, enum: [text, json_object, json_schema]}
+            json_schema:
+              type: object
+              properties:
+                schema: {type: object}
+        guided_json:
+          description: vLLM's structured output, a JSON schema (object or its JSON text).
+        guided_choice: {type: array, items: {type: string}}
+        guided_regex: {description: 'Refused (400): not supported.'}
+        guided_grammar: {description: 'Refused (400): not supported.'}
+        structured_outputs:
+          type: object
+          description: vLLM's newer form; json and choice as guided_json and guided_choice, regex and grammar refused.
+          properties:
+            json: {}
+            choice: {type: array, items: {type: string}}
+    Message:
+      type: object
+      required: [role]
+      properties:
+        role: {type: string}
+        content:
+          description: 'A string, or a list of parts. Text parts are joined with newlines. Image parts (type image_url with image_url.url, or type image with image) are accepted only when the vision encoder is loaded, and only as base64 data: URLs; other part types are a 400.'
+          oneOf:
+          - {type: string}
+          - {type: 'null'}
+          - type: array
+            items:
+              type: object
+              required: [type]
+              properties:
+                type: {type: string, enum: [text, image_url, image]}
+                text: {type: string}
+                image_url:
+                  oneOf:
+                  - {type: string}
+                  - {type: object, properties: {url: {type: string}}}
+                image: {type: string}
+      additionalProperties: true
+    ChatRequest:
+      allOf:
+      - {$ref: '#/components/schemas/Sampling'}
+      - type: object
+        required: [messages]
+        properties:
+          messages: {type: array, minItems: 1, items: {$ref: '#/components/schemas/Message'}}
+          tools: {type: array, items: {type: object}, description: OpenAI function tools, passed to the chat template.}
+          tool_choice:
+            description: 'auto (default; needs --enable-auto-tool-choice and a parser when tools are given), none, required (the output is forced to a list of calls), or {"type": "function", "function": {"name": ...}} (the output is forced to that tool''s arguments).'
+            oneOf:
+            - {type: string, enum: [auto, none, required]}
+            - {type: object}
+          logprobs: {type: boolean, default: false}
+          top_logprobs: {type: integer, minimum: 0, maximum: 20, description: Needs logprobs true.}
+          add_generation_prompt: {type: boolean, description: 'Default: true, unless continue_final_message.'}
+          continue_final_message: {type: boolean, default: false, description: Continue the last message instead of starting a new one; not together with add_generation_prompt true.}
+          chat_template_kwargs: {type: object, description: Extra template variables (e.g. enable_thinking).}
+    ChatResponse:
+      type: object
+      required: [id, object, created, model, choices, usage]
+      properties:
+        id: {type: string, examples: [chatcmpl-6751b2c0000000]}
+        object: {const: chat.completion}
+        created: {type: integer}
+        model: {type: string}
+        choices:
+          type: array
+          items:
+            type: object
+            required: [index, message, logprobs, finish_reason, stop_reason]
+            properties:
+              index: {type: integer}
+              message:
+                type: object
+                required: [role, content, tool_calls]
+                properties:
+                  role: {const: assistant}
+                  content: {type: [string, 'null'], description: null when the answer is only tool calls.}
+                  reasoning_content: {type: [string, 'null'], description: Present when the server runs a reasoning parser.}
+                  tool_calls: {type: array, items: {$ref: '#/components/schemas/ToolCall'}}
+              logprobs: {oneOf: [{type: 'null'}, {$ref: '#/components/schemas/ChatLogprobs'}]}
+              finish_reason: {type: string, enum: [stop, length, tool_calls]}
+              stop_reason: {type: 'null'}
+        usage: {$ref: '#/components/schemas/Usage'}
+    ChatChunk:
+      type: object
+      description: 'One streamed event. The first chunk per choice carries delta {role: assistant, content: ""}; tool calls arrive in one delta with index fields; the last chunk per choice has finish_reason. With include_usage a final chunk has choices [] and usage.'
+      required: [id, object, created, model, choices]
+      properties:
+        id: {type: string}
+        object: {const: chat.completion.chunk}
+        created: {type: integer}
+        model: {type: string}
+        choices:
+          type: array
+          items:
+            type: object
+            properties:
+              index: {type: integer}
+              delta:
+                type: object
+                properties:
+                  role: {const: assistant}
+                  content: {type: string}
+                  reasoning_content: {type: string}
+                  tool_calls: {type: array, items: {$ref: '#/components/schemas/ToolCall'}}
+              logprobs: {oneOf: [{type: 'null'}, {$ref: '#/components/schemas/ChatLogprobs'}]}
+              finish_reason: {type: [string, 'null'], enum: [stop, length, tool_calls, null]}
+        usage: {$ref: '#/components/schemas/Usage'}
+    ToolCall:
+      type: object
+      required: [id, type, function]
+      properties:
+        index: {type: integer, description: Only in streamed deltas.}
+        id: {type: string, examples: [chatcmpl-tool-6751b2c0000001]}
+        type: {const: function}
+        function:
+          type: object
+          required: [name, arguments]
+          properties:
+            name: {type: string}
+            arguments: {type: string, description: The arguments as JSON text.}
+    ChatLogprobs:
+      type: object
+      required: [content]
+      properties:
+        content:
+          type: array
+          items:
+            type: object
+            required: [token, logprob, bytes, top_logprobs]
+            properties:
+              token: {type: string}
+              logprob: {type: number, minimum: -9999, description: -inf is clamped to -9999.}
+              bytes: {type: array, items: {type: integer}}
+              top_logprobs:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    token: {type: string}
+                    logprob: {type: number}
+                    bytes: {type: array, items: {type: integer}}
+    CompletionRequest:
+      allOf:
+      - {$ref: '#/components/schemas/Sampling'}
+      - type: object
+        required: [prompt]
+        properties:
+          prompt:
+            description: A string, a list holding one string, or a list of token ids.
+            oneOf:
+            - {type: string}
+            - {type: array, items: {type: string}, minItems: 1, maxItems: 1}
+            - {type: array, items: {type: integer}}
+          echo: {type: boolean, default: false, description: Prepend the prompt text to the output; not together with logprobs.}
+          logprobs: {type: integer, minimum: 0, maximum: 20, description: Alternatives per token.}
+          add_special_tokens: {type: boolean, default: true}
+    CompletionResponse:
+      type: object
+      required: [id, object, created, model, choices]
+      properties:
+        id: {type: string, examples: [cmpl-6751b2c0000001]}
+        object: {const: text_completion}
+        created: {type: integer}
+        model: {type: string}
+        choices:
+          type: array
+          items:
+            type: object
+            required: [index, text, logprobs, finish_reason]
+            properties:
+              index: {type: integer}
+              text: {type: string}
+              logprobs:
+                oneOf:
+                - {type: 'null'}
+                - type: object
+                  properties:
+                    tokens: {type: array, items: {type: string}}
+                    token_logprobs: {type: array, items: {type: number}}
+                    top_logprobs: {type: array, items: {type: object, additionalProperties: {type: number}}}
+                    text_offset: {type: array, items: {type: integer}}
+              finish_reason: {type: [string, 'null'], enum: [stop, length, null]}
+              stop_reason: {type: 'null'}
+        usage: {$ref: '#/components/schemas/Usage'}
+    TokenizeRequest:
+      type: object
+      description: Either prompt or messages.
+      properties:
+        prompt: {type: string}
+        messages: {type: array, items: {$ref: '#/components/schemas/Message'}}
+        add_generation_prompt: {type: boolean, default: true, description: With messages.}
+        add_special_tokens: {type: boolean, description: 'Default: true with prompt, false with messages.'}
+        chat_template_kwargs: {type: object}
+    EmbeddingRequest:
+      type: object
+      required: [input]
+      properties:
+        model: {type: string}
+        input:
+          description: A string, a non-empty list of strings, a list of token ids, or a list of token-id lists. Every input must have 1 to max_model_len tokens.
+          oneOf:
+          - {type: string}
+          - {type: array, items: {type: string}, minItems: 1}
+          - {type: array, items: {type: integer}, minItems: 1}
+          - {type: array, items: {type: array, items: {type: integer}}, minItems: 1}
+        encoding_format: {type: string, enum: [float, base64], default: float, description: base64 is little-endian f32 bytes.}
+        dimensions: {type: integer, minimum: 1, description: Keep the first N values (then re-normalise).}
+    EmbeddingResponse:
+      type: object
+      required: [id, object, created, model, data, usage]
+      properties:
+        id: {type: string, examples: [embd-6751b2c0000002]}
+        object: {const: list}
+        created: {type: integer}
+        model: {type: string}
+        data:
+          type: array
+          items:
+            type: object
+            required: [object, index, embedding]
+            properties:
+              object: {const: embedding}
+              index: {type: integer}
+              embedding:
+                oneOf:
+                - {type: array, items: {type: number}}
+                - {type: string, description: base64}
+        usage: {$ref: '#/components/schemas/Usage'}
+    RerankRequest:
+      type: object
+      required: [query, documents]
+      properties:
+        model: {type: string}
+        query: {type: string}
+        documents:
+          description: 'Strings or {"text": ...} objects (a single one is also accepted).'
+          oneOf:
+          - {type: array, items: {oneOf: [{type: string}, {type: object, properties: {text: {type: string}}}]}}
+          - {type: string}
+          - {type: object, properties: {text: {type: string}}}
+        top_n: {type: integer, minimum: 0, description: 0 or absent returns all.}
+        return_documents: {type: boolean, default: true}
+        truncate_prompt_tokens: {type: integer, minimum: 0, description: Cut each query/document pair to this many tokens (the end of the document goes, the closing token stays).}
+    RerankResponse:
+      type: object
+      required: [id, model, usage, results]
+      properties:
+        id: {type: string}
+        model: {type: string}
+        usage:
+          type: object
+          properties:
+            total_tokens: {type: integer}
+        results:
+          type: array
+          items:
+            type: object
+            required: [index, relevance_score]
+            properties:
+              index: {type: integer}
+              relevance_score: {type: number, description: Sigmoid of the classifier logit, 0 to 1.}
+              document:
+                type: object
+                properties:
+                  text: {type: string}
+    ScoreRequest:
+      type: object
+      required: [text_1, text_2]
+      properties:
+        model: {type: string}
+        text_1:
+          description: One text scored against every text_2, or a list as long as text_2 (pairwise).
+          oneOf:
+          - {type: string}
+          - {type: array, items: {type: string}}
+        text_2:
+          oneOf:
+          - {type: string}
+          - {type: array, items: {type: string}}
+        truncate_prompt_tokens: {type: integer, minimum: 0}
+    ScoreResponse:
+      type: object
+      required: [id, object, created, model, data, usage]
+      properties:
+        id: {type: string}
+        object: {const: list}
+        created: {type: integer}
+        model: {type: string}
+        data:
+          type: array
+          items:
+            type: object
+            required: [index, object, score]
+            properties:
+              index: {type: integer}
+              object: {const: score}
+              score: {type: number}
+        usage: {$ref: '#/components/schemas/Usage'}
+    Usage:
+      type: object
+      required: [prompt_tokens, completion_tokens, total_tokens]
+      properties:
+        prompt_tokens: {type: integer}
+        completion_tokens: {type: integer}
+        total_tokens: {type: integer}

@@ -1,0 +1,51 @@
+#version 450
+// y[m, n] (+)= sum_k x[m, k] * W[n, k]     x f32 [M, K], W bf16 [N, K] (HF Linear layout), y f32 [M, N]
+// Workgroup: 4 output columns (one per 64-thread row of the group) x TM input rows.
+// Grid: x*y covers ceil(N / 4) column blocks, z covers ceil(M / TM) row blocks.
+#include "common.glsl"
+layout(local_size_x = 64, local_size_y = 4) in;
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) readonly buffer W { uint w[]; };
+layout(std430, binding = 2) buffer Y { float y[]; };
+layout(push_constant) uniform P { uint m; uint n; uint k; uint accumulate; } p;
+const uint TM = 8;
+shared float red[4][TM][64];
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint g = gl_LocalInvocationID.y;
+    uint block = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    uint n = block * 4 + g;
+    uint m0 = gl_WorkGroupID.z * TM;
+    float acc[TM];
+    for (uint i = 0; i < TM; i++) acc[i] = 0.0;
+    if (n < p.n) {
+        uint k2 = p.k / 2;
+        for (uint j = lane; j < k2; j += 64) {
+            uint packed = w[n * k2 + j];
+            float w0 = bf16_lo(packed);
+            float w1 = bf16_hi(packed);
+            for (uint i = 0; i < TM; i++) {
+                uint m = m0 + i;
+                if (m < p.m) {
+                    uint xi = m * p.k + 2 * j;
+                    acc[i] += x[xi] * w0 + x[xi + 1] * w1;
+                }
+            }
+        }
+    }
+    for (uint i = 0; i < TM; i++) red[g][i][lane] = acc[i];
+    barrier();
+    for (uint s = 32; s > 0; s >>= 1) {
+        if (lane < s) for (uint i = 0; i < TM; i++) red[g][i][lane] += red[g][i][lane + s];
+        barrier();
+    }
+    if (lane < TM && n < p.n) {
+        uint m = m0 + lane;
+        if (m < p.m) {
+            uint yi = m * p.n + n;
+            float v = red[g][lane][0];
+            y[yi] = p.accumulate != 0u ? y[yi] + v : v;
+        }
+    }
+}

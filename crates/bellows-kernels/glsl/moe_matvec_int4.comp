@@ -1,0 +1,4 @@
+#version 450
+// Mixture-of-experts matmul with int4 weights (body in moe_matvec.glsl).
+#define W_INT4
+#include "moe_matvec.glsl"

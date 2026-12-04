@@ -1,0 +1,4 @@
+#version 450
+// Cooperative-matrix GEMM with bf16 weights (body in matmul_coop.glsl).
+#define W_BF16
+#include "matmul_coop.glsl"

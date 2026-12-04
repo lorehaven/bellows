@@ -1,0 +1,29 @@
+[package]
+name = "bellows-server"
+description = "Bellows - OpenAI-compatible HTTP server (the vLLM API surface forge uses)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+license.workspace = true
+readme.workspace = true
+
+[dependencies]
+bellows-chat = { workspace = true }
+bellows-core = { workspace = true }
+bellows-engine = { workspace = true }
+bellows-guide = { workspace = true }
+bellows-model = { workspace = true }
+bellows-tokenizer = { workspace = true }
+quench-image = { workspace = true }
+quench-http = { workspace = true }
+quench-serde = { workspace = true }
+tokio = { workspace = true }
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+quench-serde = { workspace = true }

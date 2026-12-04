@@ -1,0 +1,17 @@
+[package]
+name = "bellows-core"
+description = "Bellows - number formats (bf16, f16, FP8) and CPU reference ops"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+license.workspace = true
+readme.workspace = true
+
+[dependencies]
+
+
+[lints]
+workspace = true

@@ -1,0 +1,3 @@
+#version 450
+// q/k norm, RoPE and the KV store after the QKV projection, f16 cache (body in qkv_rope_store.glsl).
+#include "qkv_rope_store.glsl"

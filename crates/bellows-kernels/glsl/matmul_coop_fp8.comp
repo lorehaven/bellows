@@ -1,0 +1,4 @@
+#version 450
+// Cooperative-matrix GEMM with float8 e4m3 weights and f32 scales (body in matmul_coop.glsl).
+#define W_FP8
+#include "matmul_coop.glsl"

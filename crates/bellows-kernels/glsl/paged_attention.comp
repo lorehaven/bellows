@@ -1,0 +1,3 @@
+#version 450
+// Decode attention over an f16 KV cache (body in paged_attention.glsl).
+#include "paged_attention.glsl"

@@ -1,0 +1,3 @@
+#version 450
+// Prefill attention over an f16 KV cache (body in flash_attention.glsl).
+#include "flash_attention.glsl"

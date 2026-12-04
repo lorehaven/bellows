@@ -1,0 +1,4 @@
+#version 450
+// Matrix-vector product for decode with float8 e4m3 weights and f32 scales (body in matvec.glsl).
+#define W_FP8
+#include "matvec.glsl"

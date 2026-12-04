@@ -1,0 +1,6 @@
+#version 450
+// Cooperative-matrix GEMM with GGUF block weights, the ggml type in specialization constant 5 (body in
+// matmul_coop.glsl).
+#define W_GGUF
+#define GGML_TYPE_ID 5
+#include "matmul_coop.glsl"

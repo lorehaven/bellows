@@ -1,0 +1,4 @@
+#version 450
+// Mixture-of-experts matmul with fp8 weights (body in moe_matvec.glsl).
+#define W_FP8
+#include "moe_matvec.glsl"

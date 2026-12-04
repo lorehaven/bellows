@@ -1,0 +1,21 @@
+#version 450
+// y[row, :] (+)= table[ids[row], :]  (bf16 table -> f32 rows)
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer Ids { uint ids[]; };
+layout(std430, binding = 1) readonly buffer Table { uint table[]; };
+layout(std430, binding = 2) buffer Out { float y[]; };
+layout(push_constant) uniform P { uint rows; uint dim; uint accumulate; } p;
+
+void main() {
+    uint row = gl_WorkGroupID.y;
+    uint j = gl_GlobalInvocationID.x;
+    uint pairs = p.dim / 2;
+    if (row >= p.rows || j >= pairs) return;
+    uint packed = table[ids[row] * pairs + j];
+    uint o = row * p.dim + 2 * j;
+    vec2 v = vec2(bf16_lo(packed), bf16_hi(packed));
+    if (p.accumulate != 0u) v += vec2(y[o], y[o + 1]);
+    y[o] = v.x;
+    y[o + 1] = v.y;
+}

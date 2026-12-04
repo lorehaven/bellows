@@ -1,0 +1,19 @@
+[package]
+name = "bellows-engine"
+description = "Bellows - sampling, scheduling and KV cache management"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+license.workspace = true
+readme.workspace = true
+
+[dependencies]
+bellows-core = { workspace = true }
+bellows-model = { workspace = true }
+
+
+[lints]
+workspace = true

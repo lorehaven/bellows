@@ -1,0 +1,17 @@
+#version 450
+// Writes new K or V rows into the paged cache as f16 pairs: pool[slots[r], :] = half(src[r, :]).
+// src f32 [rows, width]; pool uint [slots, width/2]; slot = block * block_size + offset in block.
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer Src { float src[]; };
+layout(std430, binding = 1) readonly buffer Slots { uint slots[]; };
+layout(std430, binding = 2) writeonly buffer Pool { uint pool[]; };
+layout(push_constant) uniform P { uint rows; uint width; } p;
+
+void main() {
+    uint j = gl_GlobalInvocationID.x;
+    uint row = gl_WorkGroupID.y;
+    uint pairs = p.width / 2;
+    if (j >= pairs || row >= p.rows) return;
+    uint s = row * p.width + 2 * j;
+    pool[slots[row] * pairs + j] = packHalf2x16(vec2(src[s], src[s + 1]));
+}

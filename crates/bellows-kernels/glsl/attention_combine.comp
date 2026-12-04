@@ -1,0 +1,62 @@
+#version 450
+// Merges the per-split softmax states of paged_attention.comp (flash decoding).
+// part f32 [listed rows, hq, splits, dim + 2] as (max, sum, acc[dim]) in base 2;
+// out f32 [rows, hq, dim]. A split past the row's keys has sum 0 and adds nothing.
+// With `mapped` the output row of listed row y is rowmap[y].
+// Grid: x = hq, y = listed rows.
+layout(local_size_x = 128) in;
+layout(std430, binding = 0) readonly buffer Part { float part[]; };
+layout(std430, binding = 1) writeonly buffer O { float o[]; };
+layout(std430, binding = 2) readonly buffer RowMap { uint rowmap[]; };
+layout(push_constant) uniform P { uint rows; uint hq; uint dim; uint splits; uint mapped; } p;
+const uint MAXS = 256;
+shared float wt[MAXS];   // weight of each split: exp2(max_s - max) / total
+shared float red[128];
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint listed = gl_WorkGroupID.y;
+    uint row = p.mapped != 0u ? rowmap[listed] : listed;
+    uint t = gl_LocalInvocationID.x;
+    uint stride = p.dim + 2;
+    uint base = (listed * p.hq + h) * p.splits * stride;
+    // Every thread reads its splits' (max, sum) in parallel.
+    float mx = -1.0e30;
+    for (uint s = t; s < p.splits; s += 128) {
+        if (part[base + s * stride + 1] > 0.0) mx = max(mx, part[base + s * stride]);
+    }
+    red[t] = mx;
+    barrier();
+    for (uint k = 64; k > 0; k >>= 1) {
+        if (t < k) red[t] = max(red[t], red[t + k]);
+        barrier();
+    }
+    mx = red[0];
+    barrier();
+    float sum = 0.0;
+    for (uint s = t; s < p.splits; s += 128) {
+        float l = part[base + s * stride + 1];
+        float c = l > 0.0 ? exp2(part[base + s * stride] - mx) : 0.0;
+        wt[s] = c;
+        sum += l * c;
+    }
+    red[t] = sum;
+    barrier();
+    for (uint k = 64; k > 0; k >>= 1) {
+        if (t < k) red[t] += red[t + k];
+        barrier();
+    }
+    float inv = 1.0 / red[0];
+    for (uint d = t; d < p.dim; d += 128) {
+        // Four independent loads in flight.
+        vec4 a = vec4(0.0);
+        uint s = 0;
+        for (; s + 4 <= p.splits; s += 4) {
+            uint b = base + s * stride + 2 + d;
+            a += vec4(part[b], part[b + stride], part[b + 2 * stride], part[b + 3 * stride]) *
+                 vec4(wt[s], wt[s + 1], wt[s + 2], wt[s + 3]);
+        }
+        for (; s < p.splits; s++) a.x += part[base + s * stride + 2 + d] * wt[s];
+        o[(row * p.hq + h) * p.dim + d] = (a.x + a.y + a.z + a.w) * inv;
+    }
+}

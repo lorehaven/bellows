@@ -1,0 +1,64 @@
+[workspace]
+resolver = "3"
+members = [
+  "crates/bellows",
+  "crates/bellows-chat",
+  "crates/bellows-core",
+  "crates/bellows-engine",
+  "crates/bellows-guide",
+  "crates/bellows-kernels",
+  "crates/bellows-model",
+  "crates/bellows-server",
+  "crates/bellows-tokenizer",
+  "crates/bellows-vk",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+authors = ["Paweł Walus <pawel.walus@protonmail.com>"]
+homepage = "https://github.com/lorehaven/bellows"
+repository = "https://github.com/lorehaven/bellows"
+license = "MIT"
+readme = "README.md"
+
+[workspace.dependencies]
+bellows-chat = { path = "crates/bellows-chat", registry = "ennor", version = "0.1.0" }
+bellows-core = { path = "crates/bellows-core", registry = "ennor", version = "0.1.0" }
+bellows-engine = { path = "crates/bellows-engine", registry = "ennor", version = "0.1.0" }
+bellows-guide = { path = "crates/bellows-guide", registry = "ennor", version = "0.1.0" }
+bellows-kernels = { path = "crates/bellows-kernels", registry = "ennor", version = "0.1.0" }
+bellows-model = { path = "crates/bellows-model", registry = "ennor", version = "0.1.0" }
+bellows-server = { path = "crates/bellows-server", registry = "ennor", version = "0.1.0" }
+bellows-tokenizer = { path = "crates/bellows-tokenizer", registry = "ennor", version = "0.1.0" }
+bellows-vk = { path = "crates/bellows-vk", registry = "ennor", version = "0.1.0" }
+quench-args = { registry = "ennor", version = "0.1.5" }
+quench-serde = { registry = "ennor", version = "0.1.10" }
+quench-template = { registry = "ennor", version = "0.1.7" }
+quench-http = { registry = "ennor", version = "0.1.19", default-features = false }
+quench-image = { registry = "ennor", version = "0.1.4" }
+# Only for the HTTP server (quench-http runs on it).
+tokio = { version = "1.53", default-features = false, features = ["rt-multi-thread", "sync", "net", "signal", "time", "macros"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "deny"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+cast_possible_truncation = "allow"
+cast_precision_loss = "allow"
+cast_sign_loss = "allow"
+cast_possible_wrap = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+similar_names = "allow"
+must_use_candidate = "allow"
+many_single_char_names = "allow"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+

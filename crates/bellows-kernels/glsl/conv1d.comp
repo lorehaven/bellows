@@ -1,0 +1,37 @@
+#version 450
+// Causal depthwise convolution of a batch's rows, then SiLU (gated DeltaNet's short conv).
+// x f32 rows of `stride` floats, the first `channels` convolved; w f32 [channels, K];
+// state f32 [slots, K - 1, channels]: a sequence's inputs at positions p0 - (K - 1) .. p0 - 1
+// (oldest first), p0 being its first position in this batch; nothing before position 0.
+// info uint [rows, 3] = (state slot, first row of the sequence in this batch, p0); a sequence's
+// rows are consecutive positions. out f32 [rows, channels]. Grid: x = channels / 256, y = rows.
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint K = 4;
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) readonly buffer W { float w[]; };
+layout(std430, binding = 2) readonly buffer State { float state[]; };
+layout(std430, binding = 3) readonly buffer Info { uint info[]; };
+layout(std430, binding = 4) readonly buffer Pos { uint positions[]; };
+layout(std430, binding = 5) writeonly buffer Out { float y[]; };
+layout(push_constant) uniform P { uint rows; uint channels; uint stride; } p;
+
+void main() {
+    uint ch = gl_GlobalInvocationID.x;
+    uint r = gl_WorkGroupID.y;
+    if (ch >= p.channels || r >= p.rows) return;
+    uint slot = info[3 * r];
+    uint r0 = info[3 * r + 1];
+    uint p0 = info[3 * r + 2];
+    uint pos = positions[r];
+    float s = 0.0;
+    for (uint j = 0; j < K; j++) {
+        uint lag = K - 1 - j;
+        if (pos < lag) continue;
+        uint q = pos - lag;
+        float v = q >= p0
+            ? x[(r0 + q - p0) * p.stride + ch]
+            : state[(slot * (K - 1) + q + K - 1 - p0) * p.channels + ch];
+        s += w[ch * K + j] * v;
+    }
+    y[r * p.channels + ch] = s / (1.0 + exp(-s));
+}

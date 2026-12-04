@@ -1,0 +1,17 @@
+[package]
+name = "bellows-guide"
+description = "Bellows - structured output: JSON schemas compiled to a byte-level matcher for guided decoding"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+license.workspace = true
+readme.workspace = true
+
+[dependencies]
+quench-serde = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,0 +1,4 @@
+#version 450
+// Matrix-vector product for decode with bf16 weights (body in matvec.glsl).
+#define W_BF16
+#include "matvec.glsl"

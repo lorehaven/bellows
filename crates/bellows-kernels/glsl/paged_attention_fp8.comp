@@ -1,0 +1,4 @@
+#version 450
+// Decode attention over a float8 e4m3 KV cache (body in paged_attention.glsl).
+#define KV_FP8
+#include "paged_attention.glsl"

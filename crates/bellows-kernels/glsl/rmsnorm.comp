@@ -1,0 +1,28 @@
+#version 450
+// y[row] = x[row] / sqrt(mean(x[row]^2) + eps) * (w + offset)
+// (w bf16, one workgroup per row; y may alias x; offset 1 for Qwen3.5's `1 + w` norms)
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) readonly buffer W { uint w[]; };
+layout(std430, binding = 2) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform P { uint rows; uint dim; float eps; float offset; } p;
+shared float red[256];
+
+void main() {
+    uint row = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    if (row >= p.rows) return;
+    uint t = gl_LocalInvocationID.x;
+    uint base = row * p.dim;
+    float s = 0.0;
+    for (uint i = t; i < p.dim; i += 256) { float v = x[base + i]; s += v * v; }
+    red[t] = s;
+    barrier();
+    for (uint k = 128; k > 0; k >>= 1) { if (t < k) red[t] += red[t + k]; barrier(); }
+    float scale = inversesqrt(red[0] / float(p.dim) + p.eps);
+    for (uint i = t; i < p.dim; i += 256) {
+        uint packed = w[i >> 1];
+        float wv = (i & 1u) == 0u ? bf16_lo(packed) : bf16_hi(packed);
+        y[base + i] = x[base + i] * scale * (wv + p.offset);
+    }
+}

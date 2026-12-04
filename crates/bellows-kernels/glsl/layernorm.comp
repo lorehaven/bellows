@@ -1,0 +1,34 @@
+#version 450
+// y[row] = (x[row] - mean) / sqrt(var + eps) * w + b   (w, b f32 [dim]; one workgroup per row;
+// y may alias x)
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) readonly buffer W { float w[]; };
+layout(std430, binding = 2) readonly buffer B { float b[]; };
+layout(std430, binding = 3) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform P { uint rows; uint dim; float eps; } p;
+shared float red[256];
+
+float sum_all(float v) {
+    uint t = gl_LocalInvocationID.x;
+    red[t] = v;
+    barrier();
+    for (uint k = 128; k > 0; k >>= 1) { if (t < k) red[t] += red[t + k]; barrier(); }
+    float s = red[0];
+    barrier();
+    return s;
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    if (row >= p.rows) return;
+    uint t = gl_LocalInvocationID.x;
+    uint base = row * p.dim;
+    float s = 0.0;
+    for (uint i = t; i < p.dim; i += 256) s += x[base + i];
+    float mean = sum_all(s) / float(p.dim);
+    float v = 0.0;
+    for (uint i = t; i < p.dim; i += 256) { float d = x[base + i] - mean; v += d * d; }
+    float scale = inversesqrt(sum_all(v) / float(p.dim) + p.eps);
+    for (uint i = t; i < p.dim; i += 256) y[base + i] = (x[base + i] - mean) * scale * w[i] + b[i];
+}

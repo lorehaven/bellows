@@ -1,0 +1,172 @@
+---
+title: Shaders
+parent: bellows-kernels
+grand_parent: Crates
+nav_order: 7
+---
+
+One entry per `glsl/*.comp` (34), grouped by family, with the include files they share. "Bindings" are storage buffers of set 0 in binding order; "push" lists the push-constant fields in order (all 4 bytes); "spec" lists specialization constants by id. "Grid" is the dispatch the launcher records. Types: f32 unless stated; u32 for ids and indices.
+
+## Shared includes
+
+| File | Content |
+|---|---|
+| `common.glsl` | `bf16_lo`/`bf16_hi` (bf16 pair from a u32, element `2i` low); `fp8x4_raw`/`fp8x4` (four e4m3 bytes to floats exactly, via f16 bit placement; `_raw` omits the 2^8 factor); `fp8_byte`/`pack_fp8x4` (f32 to e4m3, clamped to +-448, round to nearest even through f16); the KV-word macros: `KV_N` (2 for f16, 4 with `KV_FP8`), `KVEC`, `kv_unpack`, `kv_unpack_raw`, `KV_RAW_SCALE` (1 or 256), `KV_GATHER`, `KV_SCATTER` |
+| `weights.glsl` | the weight-format abstraction (see [Internals](internals.md#the-weight-format-abstraction) and [Weight formats](weight-formats.md)) |
+| `matvec.glsl`, `matmul_coop.glsl`, `moe_matvec.glsl` | matmul bodies, included after a `W_*` define |
+| `paged_attention.glsl`, `flash_attention.glsl`, `qkv_rope_store.glsl` | attention bodies, included with or without `KV_FP8` |
+
+## Matmul
+
+### `matvec_bf16`, `matvec_fp8`, `matvec_int4`, `matvec_gguf` (body `matvec.glsl`)
+
+`y[m, n] (+)= sum_k x[m, k] * W[n, k] (+ bias[n])` for few rows. Every weight is read once for all `NR` rows of the workgroup.
+
+* Bindings: 0 `x` (as `vec4`), 1 `W`, 2 `y`, 3 scales / GGUF tables (bf16: the weight slice again, unused), 4 `bias` (or `y`, unused).
+* Push: `m, n, k, accumulate, bn, bk, kblocks, has_bias, ystride`.
+* Spec: 0 `NR` (rows per workgroup: 1, 2, 4, 8); GGUF: 1 `GGML_TYPE` (default 8).
+* Workgroup 64 x 4: 4 output columns (`COLS`), 64 threads each; a thread loads 8 weights per step, with `UNROLL` = 4, 2, 1 independent loads in flight for `NR` < 4, < 8, = 8. Partial sums reduce with `subgroupAdd`, then across the subgroups of a column in shared memory. Rows past `m` re-read the last row and are not written.
+* Grid: x·y = `ceil(n / 4)` column blocks (spread), z = `ceil(m / NR)`.
+* Requires `k % 8 == 0`.
+
+### `matmul_coop`, `matmul_coop_fp8`, `matmul_coop_int4`, `matmul_coop_gguf` (body `matmul_coop.glsl`)
+
+The same product with `VK_KHR_cooperative_matrix`: f16 inputs, f32 accumulation, 16x16 fragments.
+
+* Bindings and push as the matvec.
+* Spec: 0 `WM`, 1 `WN`, 2 `SGM`, 3 `SGN`, 4 `BK`; GGUF: 5 `GGML_TYPE`. Tile `BM = SGM·WM·16` by `BN = SGN·WN·16`; see [GEMM builds](internals.md#gemm-builds-coopshape).
+* Workgroup 256 threads. Shared memory: x slice `[BM][BK]` and W slice `[BN][BK]` as `f16vec4` with a row pitch of `BK / 4 + 2` (padding against bank conflicts), plus one 16x16 f32 staging tile per subgroup for edge tiles. The next K slice is loaded into registers while the current one is multiplied.
+* Output: whole 16x16 tiles are stored directly (bias added by loading a stride-0 row tile, old `y` by loading the tile when accumulating); edge tiles go through shared memory and `y_out` per element.
+* Grid: x·y = `ceil(n / BN)` (spread), z = `ceil(m / BM)`. Requires `k % BK == 0`.
+
+### `matmul_bf16`
+
+The first, simple kernel (`MatmulKind::Basic`): bf16 weights only, no bias, no stride.
+
+* Bindings: 0 `x` (f32), 1 `W` (bf16 pairs), 2 `y`. Push: `m, n, k, accumulate` (16 bytes).
+* Workgroup 64 x 4: 4 columns x `TM = 8` rows; each thread walks bf16 pairs along k; shared-memory tree reduction.
+* Grid: x·y = `ceil(n / 4)`, z = `ceil(m / 8)`. Requires even `k`.
+
+## Mixture of experts
+
+### `moe_route`
+
+Routing, one thread per token row: softmax of `logits [rows, E]` (max-subtracted), top `k` by repeated arg-max over the logits (ties to the lower index; a 1024-bit `taken` mask), weights `exp(logit - max) / sum`, renormalised by their sum when `renorm`. Appends `row * k + slot` to `lists[expert * cap + atomicAdd(counts[expert], 1)]`.
+
+* Bindings: 0 `logits`, 1 `weights [rows, k]`, 2 `lists [E, cap]`, 3 `counts [E]` (zeroed by the launcher with a fill).
+* Push: `rows, experts, k, cap, renorm` (20 bytes). Workgroup 64. Grid `[ceil(rows / 64), 1, 1]`.
+* Limits: 1024 experts (`taken[32]`), top 16 (`chosen[16]`, `w[16]`).
+
+### `moe_matvec_bf16`, `moe_matvec_fp8`, `moe_matvec_int4`, `moe_matvec_gguf` (body `moe_matvec.glsl`)
+
+The experts' matmuls: weights of all experts stacked as `[E * N, K]`; expert `e` processes the pair ids `lists[e * cap ..][.. counts[e]]`; `y[pair, :] (+)= W_e . x[pair / xdiv, :]`. As `matvec.glsl` otherwise (4 columns of 64 threads, `NR` pairs per workgroup sharing each weight load). No bias.
+
+* Bindings: 0 `x`, 1 `W`, 2 `y`, 3 scales / tables, 4 (unused; the launcher binds `y`), 5 `lists`, 6 `counts`.
+* Push: the 9 matmul fields plus `cap, xdiv` (44 bytes). Spec: 0 `NR` (1 or 8); GGUF: 1 `GGML_TYPE`.
+* Grid: x = `ceil(N / 4)`, y = `E`, z = `ceil(rows / NR)` (blocks past an expert's count exit). Output row index is `pair * n` (no stride).
+
+### `moe_combine`
+
+`h[r, i] += sum_s weights[r, s] * y[r * K + s, i]`. Bindings: 0 `h` (in/out), 1 `y`, 2 `weights`. Push: `rows, dim, k`. Workgroup 256. Grid `[ceil(dim / 256), rows, 1]`.
+
+## Attention
+
+### `paged_attention`, `paged_attention_fp8` (body `paged_attention.glsl`)
+
+Causal GQA attention over a paged KV cache for a batch that mixes prefill chunks and decodes. Row `r` belongs to sequence `info[2r]` at position `info[2r + 1]` and attends keys `0 ..= position` through the block table.
+
+* Bindings: 0 `q`, 1 `kpool`, 2 `vpool`, 3 `o`, 4 `info`, 5 `tables`, 6 `part` (split scratch), 7 `rowmap`.
+* Push: `rows, hq, hkv, dim, block_size, max_blocks, scale, splits, chunk, mapped` (40 bytes). Spec: 0 `KPI` (keys per subgroup step: 1, 2, 4).
+* Workgroup 128 threads; one listed row x one KV head x up to `MAXG = 8` query heads. The lanes of a subgroup hold the head's KV words (`MAXE = 4` words per lane at most), read a key row in one coalesced load and reduce the dot product with `subgroupAdd` (or `subgroupClusteredAdd` over 8/16/32 lanes when `KPI > 1`). Two keys per lane group per step; online softmax in base 2 per lane group, merged in shared memory (`s_acc` with a compile-time stride `256 / KPI`; the source notes a runtime stride made the kernel 2.4x slower on RADV).
+* With `splits > 1`: keys `[split * chunk, min(keys, (split + 1) * chunk))` per z index; writes `(max, sum, acc[dim])` to `part[((listed * hq + h) * splits + split) * (dim + 2)]`.
+* Grid: x = `hkv * ceil((hq / hkv) / 8)`, y = listed rows, z = splits. `dim <= 256`, a multiple of `KV_N`.
+
+### `attention_combine`
+
+Merges the per-split softmax states of `paged_attention` (flash decoding): max over splits with a non-zero sum, weights `exp2(max_s - max)`, output `sum_s acc_s * w_s / sum_s sum_s * w_s`. A split past the row's keys has sum 0 and adds nothing.
+
+* Bindings: 0 `part`, 1 `o`, 2 `rowmap`. Push: `rows, hq, dim, splits, mapped` (20 bytes).
+* Workgroup 128; `MAXS = 256` splits. Grid `[hq, listed rows, 1]`.
+
+### `flash_attention`, `flash_attention_fp8` (body `flash_attention.glsl`)
+
+Prefill attention: a block of up to `BQ = 16 * NSG` consecutive query rows of one sequence shares every K/V tile; `S = Q K^T` and `O += P V` run on cooperative matrices (f16 in, f32 out). Each subgroup owns 16 query rows and their online softmax; scores in base 2 (Q pre-scaled by `scale * log2(e)`). `CAUSAL = 0` (encoders): every row sees all keys of its sequence, and the fourth `blocks` value is the key count.
+
+* Bindings: 0 `q`, 1 `kpool`, 2 `vpool`, 3 `o`, 4 `tables`, 5 `blocks [n, 4]` = (first row, rows, sequence, position of the first row).
+* Push: `rows, hq, hkv, block_size, max_blocks, scale` (24 bytes). Spec: 0 `D` (64/128/256), 1 `NSG`, 2 `CAUSAL`.
+* Workgroup 256 threads; K/V tiles of `BKV = 32` keys staged as f16 (fp8 caches decoded on load) in shared memory; 4 lanes per score row with `subgroupShuffleXor` reductions. Partial 16-row strips are written through shared staging.
+* Grid `[hq, n, 1]`.
+
+### `qkv_rope_store`, `qkv_rope_store_fp8` (body `qkv_rope_store.glsl`)
+
+After the fused QKV projection, one workgroup per (head slot, row): query heads get the optional per-head RMS norm (bf16 weights `+ norm_offset`) and the rotary embedding ("rotate half" within the first `rot` dims) and go to `q`; key heads the same, then into the paged K cache; value heads straight into the V cache (f16 pairs, or four e4m3 bytes).
+
+* Bindings: 0 `qkv`, 1 `positions`, 2 `cs` (rope table, `rot / 2` pairs per position), 3 `slots`, 4 `qn`, 5 `kn` (norm weights), 6 `q`, 7 `kpool`, 8 `vpool`.
+* Push: `rows, hq, hkv, dim, eps, norm, rot, stride, norm_offset` (36 bytes).
+* Workgroup 128 threads (each handles elements `t` and `t + 128`). Grid `[hq + 2 hkv, rows, 1]`. `dim <= 256`, a multiple of 4.
+
+### `rope`
+
+Rotary embedding in place on `x [rows, heads, dim]`, "rotate half" (NeoX/HF) layout; `cs[(pos * dim / 2 + i) * 2 + {0, 1}]` = cos/sin, computed on the CPU in f64. Bindings: 0 `x`, 1 `positions`, 2 `cs`. Push: `rows, heads, dim`. Workgroup 64. Grid `[ceil(dim / 2 / 64), heads, rows]`.
+
+### `kv_store`
+
+`pool[slots[r] * width / 2 + j] = packHalf2x16(src[r, 2j], src[r, 2j + 1])`. Bindings: 0 `src`, 1 `slots`, 2 `pool`. Push: `rows, width`. Workgroup 256. Grid `[ceil(width / 2 / 256), rows, 1]`.
+
+## Linear attention (gated DeltaNet)
+
+### `conv1d`
+
+Causal depthwise convolution of a batch's rows, then SiLU (gated DeltaNet's short convolution): `y[r, c] = silu(sum_{j < K} w[c * K + j] * input(pos - (K - 1 - j)))`, where `input(q)` is batch row `r0 + q - p0` for `q >= p0`, else `state[(slot * (K - 1) + q + K - 1 - p0) * channels + c]`, and 0 for `q < 0`.
+
+* Bindings: 0 `x` (rows of `stride`), 1 `w [channels, K]`, 2 `state [slots, K - 1, channels]`, 3 `info [rows, 3]` = (slot, `r0`, `p0`), 4 `positions`, 5 `y [rows, channels]`.
+* Push: `rows, channels, stride`. Spec: 0 `K` (4). Workgroup 256. Grid `[ceil(channels / 256), rows, 1]`.
+
+### `conv_state`
+
+After `conv1d`: each sequence's state becomes its last `K - 1` inputs, updated in place (entry `j` reads entry `rows + j` of the old state or a batch row, so ascending `j` never reads a rewritten entry). Bindings: 0 `x`, 1 `state`, 2 `seqs [n, 4]` = (first row, rows, slot, first position). Push: `seqs, channels, stride`. Spec: 0 `K`. Grid `[ceil(channels / 256), n, 1]`.
+
+### `gated_delta`
+
+The gated delta rule (Qwen3.5 linear attention), token by token, gated RMS norm fused. One workgroup per (value head, sequence); thread `j` owns column `j` of the head's state `S [DK, DV]` in registers:
+
+```text
+S *= exp(g);  delta_j = (v_j - S[:, j] . k) * beta;  S[:, j] += k * delta_j;
+o_j = S[:, j] . q;  out_j = o_j / rms(o) * w_j * silu(z_j)
+```
+
+with q, k L2-normalised (q also divided by `sqrt(DK)`), `beta = sigmoid(b)`, `g = -exp(A_log) * softplus(a + dt_bias)` (softplus returns `x` above 20). Value head `h` reads key head `h / (nv / nk)`, or `h % nk` with `tiled`.
+
+* Bindings: 0 `conv`, 1 `proj`, 2 `a_log`, 3 `dt_bias`, 4 `norm_w`, 5 `state [slots, nv, DK, DV]`, 6 `seqs [n, 4]`, 7 `out [rows, nv, DV]`.
+* Push: `nk, nv, channels, pstride, z_off, b_off, a_off, eps, tiled` (36 bytes). Spec: 0 `D` (128; also the workgroup size, `DK == DV == D`).
+* A sequence whose first position is 0 starts from `S = 0`; the state is written back after its last token. Grid `[nv, n, 1]`.
+
+## Elementwise and normalisation
+
+### `embed`
+
+`y[row, :] (+)= table[ids[row], :]`, bf16 table to f32 rows. Bindings: 0 `ids`, 1 `table`, 2 `y`. Push: `rows, dim, accumulate`. Workgroup 256 (one bf16 pair per thread). Grid `[ceil(dim / 2 / 256), rows, 1]`.
+
+### `rmsnorm`
+
+`y[row] = x[row] / sqrt(mean(x[row]^2) + eps) * (w + offset)`, `w` bf16; one workgroup per row; `y` may alias `x`. Bindings: 0 `x`, 1 `w`, 2 `y`. Push: `rows, dim, eps, offset`. Workgroup 256, shared-memory tree reduction. Grid: rows spread over x/y.
+
+### `layernorm`
+
+`y[row] = (x[row] - mean) / sqrt(var + eps) * w + b`, `w`, `b` f32 `[dim]`; one workgroup per row; `y` may alias `x`. Bindings: 0 `x`, 1 `w`, 2 `b`, 3 `y`. Push: `rows, dim, eps`. Workgroup 256. Grid: rows spread.
+
+### `gelu`
+
+In place: `op = 0` exact GELU (`x * 0.5 * (1 + erf(x / sqrt 2))`, erf by Abramowitz & Stegun 7.1.26), `op = 1` `tanh`, `op = 2` the tanh approximation (`gelu_pytorch_tanh`, argument clamped to +-15). Binding 0 `x`. Push: `n, op`. Workgroup 256. Grid: `ceil(n / 256)` spread over x/y.
+
+### `silu_mul`
+
+`out[row, i] = silu(gu[row, i]) * gu[row, inter + i]`. Bindings: 0 `gu`, 1 `out`. Push: `rows, inter`. Grid `[ceil(inter / 256), rows, 1]`.
+
+### `gate_mul`
+
+`x[r, i] *= sigmoid(g[r * gstride + goff + i])` for `i < width` (attention output gate). Bindings: 0 `x`, 1 `g`. Push: `rows, width, gstride, goff`. Grid `[ceil(width / 256), rows, 1]`.
+
+### `gather_rows`
+
+`out[i, :] = x[idx[i], :]`. Bindings: 0 `x`, 1 `idx`, 2 `out`. Push: `rows, width`. Grid `[ceil(width / 256), rows, 1]`.

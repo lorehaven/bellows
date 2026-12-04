@@ -1,0 +1,20 @@
+[package]
+name = "bellows-kernels"
+description = "Bellows - GLSL compute kernels (precompiled SPIR-V) and their launchers"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+license.workspace = true
+readme.workspace = true
+
+[dependencies]
+bellows-vk = { workspace = true }
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+bellows-core = { workspace = true }

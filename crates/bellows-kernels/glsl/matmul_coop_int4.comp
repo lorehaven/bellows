@@ -1,0 +1,4 @@
+#version 450
+// Cooperative-matrix GEMM with 4-bit weights, per-group scale and zero (body in matmul_coop.glsl).
+#define W_INT4
+#include "matmul_coop.glsl"

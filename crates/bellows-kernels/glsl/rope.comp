@@ -1,0 +1,24 @@
+#version 450
+// Rotary embedding, "rotate half" (NeoX/HF) layout, in place on x [rows, heads, dim].
+// cs holds cos/sin pairs per position: cs[(pos * dim/2 + i) * 2 + {0,1}], computed on the CPU in f64.
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer X { float x[]; };
+layout(std430, binding = 1) readonly buffer Pos { uint positions[]; };
+layout(std430, binding = 2) readonly buffer CS { float cs[]; };
+layout(push_constant) uniform P { uint rows; uint heads; uint dim; } p;
+
+void main() {
+    uint half_dim = p.dim / 2;
+    uint i = gl_GlobalInvocationID.x;
+    uint head = gl_WorkGroupID.y;
+    uint row = gl_WorkGroupID.z;
+    if (i >= half_dim || head >= p.heads || row >= p.rows) return;
+    uint c = (positions[row] * half_dim + i) * 2;
+    float cosv = cs[c];
+    float sinv = cs[c + 1];
+    uint base = (row * p.heads + head) * p.dim;
+    float x0 = x[base + i];
+    float x1 = x[base + i + half_dim];
+    x[base + i] = x0 * cosv - x1 * sinv;
+    x[base + i + half_dim] = x1 * cosv + x0 * sinv;
+}

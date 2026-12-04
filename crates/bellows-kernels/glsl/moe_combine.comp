@@ -1,0 +1,16 @@
+#version 450
+// h[r, i] += sum_s weights[r, s] * y[r * K + s, i]: the experts' outputs mixed into the residual.
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) buffer H { float h[]; };
+layout(std430, binding = 1) readonly buffer Y { float y[]; };
+layout(std430, binding = 2) readonly buffer Wt { float weights[]; };
+layout(push_constant) uniform P { uint rows; uint dim; uint k; } p;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint r = gl_WorkGroupID.y;
+    if (i >= p.dim || r >= p.rows) return;
+    float s = 0.0;
+    for (uint j = 0; j < p.k; j++) s += weights[r * p.k + j] * y[(r * p.k + j) * p.dim + i];
+    h[r * p.dim + i] += s;
+}

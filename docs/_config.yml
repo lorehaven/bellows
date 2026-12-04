@@ -1,0 +1,23 @@
+title: Bellows
+description: An LLM inference engine on Vulkan - guides, crates, command-line tool and HTTP API
+exclude:
+  - _reports/
+  - plan.md
+defaults:
+  - scope:
+      path: ""
+    values:
+      layout: default
+  - scope:
+      path: "crates"
+    values:
+      render_with_liquid: false
+  - scope:
+      path: "guides"
+    values:
+      render_with_liquid: false
+  - scope:
+      path: "server"
+    values:
+      render_with_liquid: false
+# chat templates use `{{` and `{%`: in these pages they are text, so Liquid is off

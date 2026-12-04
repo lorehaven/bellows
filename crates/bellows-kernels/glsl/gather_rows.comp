@@ -1,0 +1,14 @@
+#version 450
+// out[i, :] = x[idx[i], :]
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) readonly buffer Idx { uint idx[]; };
+layout(std430, binding = 2) writeonly buffer Out { float y[]; };
+layout(push_constant) uniform P { uint rows; uint width; } p;
+
+void main() {
+    uint j = gl_GlobalInvocationID.x;
+    uint row = gl_WorkGroupID.y;
+    if (j >= p.width || row >= p.rows) return;
+    y[row * p.width + j] = x[idx[row] * p.width + j];
+}
