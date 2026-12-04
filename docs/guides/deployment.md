@@ -24,6 +24,8 @@ docker run --rm --device /dev/dri --group-add "$(stat -c %g /dev/dri/renderD128)
 
 The image is about 283 MB.
 
+**Released images**: `anvil release` publishes the `bellows` crate and then builds and pushes the image (`[docker]` in `.anvil.toml`, `publish_crate = true`), tagged `ossiriand.arda:8080/bellows/bellows/bellows:<version>` and `ennor.ddns.net/bellows/bellows/bellows:<version>`. For a version already released as a crate, `anvil docker release -p bellows` builds, tags and pushes only the image.
+
 ## GPU access
 
 The container needs the host's render node and permission to open it:

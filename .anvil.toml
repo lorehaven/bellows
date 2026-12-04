@@ -17,6 +17,24 @@ packages = [
     "bellows-vk",
 ]
 
+# The `bellows` binary also ships as an image (Dockerfile at the root: musl build, RADV runtime).
+# Tags are <registry>/<module>/<image>:<version>, e.g. ossiriand.arda:8080/bellows/bellows/bellows:0.1.0.
+[docker]
+registry = "ennor.ddns.net/bellows"
+# Forwarded as CARGO_REGISTRIES_ENNOR_INDEX/_TOKEN build args: the build resolves quench from it.
+cargo_registry = "ennor"
+
+[docker.modules.bellows]
+dockerfile = "Dockerfile"
+packages = ["bellows"]
+
+[docker.modules.bellows.bellows]
+image_name = "bellows"
+registries = ["ossiriand.arda:8080/bellows", "ennor.ddns.net/bellows"]
+# `anvil release` publishes the crate (and installs it here, see [install]) and then the image.
+# Needs anvil with `publish_crate` (forge, 2026-12-04).
+publish_crate = true
+
 [docs]
 out = "target/docs"
 warehouse_url = "https://ennor.ddns.net/warehouse"
