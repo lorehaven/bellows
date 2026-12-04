@@ -50,7 +50,14 @@ impl Error {
     /// Whether the device is gone (lost or hung): every later call fails too, so the process
     /// should exit and be restarted.
     pub fn is_fatal(&self) -> bool {
-        matches!(self, Self::Timeout(_) | Self::Vk { code: ffi::ERROR_DEVICE_LOST, .. })
+        matches!(
+            self,
+            Self::Timeout(_)
+                | Self::Vk {
+                    code: ffi::ERROR_DEVICE_LOST,
+                    ..
+                }
+        )
     }
 }
 
@@ -104,7 +111,12 @@ pub enum QueueKind {
 
 impl Default for ContextOptions {
     fn default() -> Self {
-        Self { device: None, priority: Priority::Low, timeout: std::time::Duration::from_secs(60), queue: QueueKind::Compute }
+        Self {
+            device: None,
+            priority: Priority::Low,
+            timeout: std::time::Duration::from_secs(60),
+            queue: QueueKind::Compute,
+        }
     }
 }
 
@@ -132,7 +144,10 @@ impl fmt::Display for Error {
         match self {
             Self::Library(m) => write!(f, "cannot open the Vulkan library: {m}"),
             Self::Missing(name) => write!(f, "the Vulkan driver has no {name}"),
-            Self::Vk { call, code: ffi::ERROR_DEVICE_LOST } => write!(f, "{call}: the GPU device was lost"),
+            Self::Vk {
+                call,
+                code: ffi::ERROR_DEVICE_LOST,
+            } => write!(f, "{call}: the GPU device was lost"),
             Self::Vk { call, code } => write!(f, "{call} failed with VkResult {code}"),
             Self::Timeout(d) => write!(f, "the GPU did not finish a submission within {d:?}"),
             Self::NoDevice(m) => write!(f, "no usable Vulkan device: {m}"),
@@ -146,21 +161,29 @@ impl std::error::Error for Error {}
 pub type Result<T> = std::result::Result<T, Error>;
 
 fn check(call: &'static str, code: ffi::Result) -> Result<()> {
-    if code == ffi::SUCCESS { Ok(()) } else { Err(Error::Vk { call, code }) }
+    if code == ffi::SUCCESS {
+        Ok(())
+    } else {
+        Err(Error::Vk { call, code })
+    }
 }
 
 /// Optional device features bellows enables when present.
 #[derive(Debug, Clone, Copy)]
+#[allow(clippy::struct_excessive_bools)] // one flag per Vulkan feature
 struct Features {
     float16: bool,
     int8: bool,
     storage16: bool,
     storage8: bool,
     coop: bool,
+    /// `VK_EXT_shader_float8` with float8 cooperative matrices.
+    float8_coop: bool,
 }
 
 /// What a device is and what it allows, read once when the context is created.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)] // one flag per optional extension or feature
 pub struct DeviceInfo {
     pub index: usize,
     pub name: String,
@@ -205,6 +228,10 @@ pub struct DeviceInfo {
     /// Subgroup-scope matrix shapes with f16 inputs and f32 accumulation, as `[m, n, k]`
     /// (empty without `VK_KHR_cooperative_matrix`).
     pub coop_f16: Vec<[u32; 3]>,
+    /// Subgroup-scope matrix shapes with float8 e4m3 inputs and f32 accumulation (empty
+    /// without `VK_EXT_shader_float8` and its cooperative-matrix feature, which are then
+    /// enabled on the device). RDNA4 has them.
+    pub coop_fp8: Vec<[u32; 3]>,
 }
 
 /// Where a buffer lives.
@@ -232,7 +259,9 @@ fn open_library() -> Result<Library> {
     names.push("libvulkan.so.1".into());
     names.push("libvulkan.so".into());
     for name in &names {
-        let Ok(cname) = std::ffi::CString::new(name.as_str()) else { continue };
+        let Ok(cname) = std::ffi::CString::new(name.as_str()) else {
+            continue;
+        };
         // SAFETY: `cname` is a valid NUL-terminated string; dlopen has no other preconditions.
         let handle = unsafe { ffi::dlopen(cname.as_ptr(), ffi::RTLD_NOW) };
         if handle.is_null() {
@@ -247,7 +276,9 @@ fn open_library() -> Result<Library> {
         let get_instance_proc_addr =
             unsafe { std::mem::transmute::<*mut c_void, ffi::GetInstanceProcAddr>(sym) };
         // The library stays loaded for the life of the process (never dlclose'd).
-        return Ok(Library { get_instance_proc_addr });
+        return Ok(Library {
+            get_instance_proc_addr,
+        });
     }
     Err(Error::Library(format!("tried {}", names.join(", "))))
 }
@@ -300,7 +331,9 @@ impl InstanceHandle {
         };
         let mut raw: ffi::Instance = ptr::null_mut();
         // SAFETY: `info` and `app` outlive the call; `raw` is a valid out-pointer.
-        check("vkCreateInstance", unsafe { create(&raw const info, ptr::null(), &raw mut raw) })?;
+        check("vkCreateInstance", unsafe {
+            create(&raw const info, ptr::null(), &raw mut raw)
+        })?;
         let destroy_instance = load!(gipa, raw, "vkDestroyInstance");
         let fns = (|| -> Result<ffi::InstanceFns> {
             Ok(ffi::InstanceFns {
@@ -334,8 +367,11 @@ impl InstanceHandle {
                 // SAFETY: `raw` is live and the name is NUL-terminated; a missing entry point is
                 // None. The transmute target is the spec's signature for this name.
                 get_cooperative_matrix_properties: unsafe {
-                    gipa(raw, c"vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR".as_ptr())
-                        .map(|f| std::mem::transmute::<unsafe extern "system" fn(), _>(f))
+                    gipa(
+                        raw,
+                        c"vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR".as_ptr(),
+                    )
+                    .map(|f| std::mem::transmute::<unsafe extern "system" fn(), _>(f))
                 },
             })
         })();
@@ -426,7 +462,10 @@ impl InstanceHandle {
             )
         })?;
         let mut props: Vec<ffi::ExtensionProperties> = (0..count)
-            .map(|_| ffi::ExtensionProperties { extension_name: [0; 256], spec_version: 0 })
+            .map(|_| ffi::ExtensionProperties {
+                extension_name: [0; 256],
+                spec_version: 0,
+            })
             .collect();
         // SAFETY: `props` has room for `count` entries.
         let code = unsafe {
@@ -440,7 +479,10 @@ impl InstanceHandle {
         if code != ffi::INCOMPLETE {
             check("vkEnumerateDeviceExtensionProperties", code)?;
         }
-        Ok(props.iter().take(count as usize).any(|p| c_name(&p.extension_name) == wanted.to_str().unwrap_or("")))
+        Ok(props
+            .iter()
+            .take(count as usize)
+            .any(|p| c_name(&p.extension_name) == wanted.to_str().unwrap_or("")))
     }
 
     /// Optional features, each true only if the device supports it (and, for the cooperative
@@ -453,9 +495,23 @@ impl InstanceHandle {
             robust_buffer_access: 0,
         };
         let has_coop = self.has_extension(pd, ffi::COOPERATIVE_MATRIX_EXTENSION)?;
+        let has_float8 = has_coop && self.has_extension(pd, ffi::FLOAT8_EXTENSION)?;
+        let mut f8 = ffi::Float8Features {
+            s_type: ffi::ST_SHADER_FLOAT8_FEATURES,
+            p_next: ptr::null_mut(),
+            shader_float8: 0,
+            shader_float8_cooperative_matrix: 0,
+        };
+        if has_float8 {
+            coop.p_next = (&raw mut f8).cast();
+        }
         let mut s8 = ffi::Storage8Features {
             s_type: ffi::ST_8BIT_STORAGE_FEATURES,
-            p_next: if has_coop { (&raw mut coop).cast() } else { ptr::null_mut() },
+            p_next: if has_coop {
+                (&raw mut coop).cast()
+            } else {
+                ptr::null_mut()
+            },
             storage_buffer: 0,
             uniform_and_storage_buffer: 0,
             push_constant: 0,
@@ -488,6 +544,9 @@ impl InstanceHandle {
             storage16: s16.storage_buffer != 0,
             storage8: s8.storage_buffer != 0,
             coop: has_coop && coop.cooperative_matrix != 0,
+            float8_coop: has_float8
+                && f8.shader_float8 != 0
+                && f8.shader_float8_cooperative_matrix != 0,
         })
     }
 
@@ -511,8 +570,11 @@ impl InstanceHandle {
         sub.subgroup_size
     }
 
-    fn coop_f16_shapes(&self, pd: ffi::PhysicalDevice) -> Vec<[u32; 3]> {
-        let Some(get) = self.fns.get_cooperative_matrix_properties else { return Vec::new() };
+    /// Subgroup-scope matrix shapes with both inputs of `input` type and f32 accumulation.
+    fn coop_shapes(&self, pd: ffi::PhysicalDevice, input: u32) -> Vec<[u32; 3]> {
+        let Some(get) = self.fns.get_cooperative_matrix_properties else {
+            return Vec::new();
+        };
         let mut count = 0u32;
         // SAFETY: null array pointer: count only.
         if unsafe { get(pd, &raw mut count, ptr::null_mut()) } != 0 {
@@ -542,8 +604,8 @@ impl InstanceHandle {
             .iter()
             .filter(|p| {
                 p.scope == ffi::SCOPE_SUBGROUP
-                    && p.a_type == ffi::COMPONENT_FLOAT16
-                    && p.b_type == ffi::COMPONENT_FLOAT16
+                    && p.a_type == input
+                    && p.b_type == input
                     && p.c_type == ffi::COMPONENT_FLOAT32
                     && p.result_type == ffi::COMPONENT_FLOAT32
             })
@@ -593,7 +655,16 @@ impl InstanceHandle {
             int8: feat.int8,
             storage16: feat.storage16,
             storage8: feat.storage8,
-            coop_f16: if feat.coop { self.coop_f16_shapes(pd) } else { Vec::new() },
+            coop_f16: if feat.coop {
+                self.coop_shapes(pd, ffi::COMPONENT_FLOAT16)
+            } else {
+                Vec::new()
+            },
+            coop_fp8: if feat.coop && feat.float8_coop {
+                self.coop_shapes(pd, ffi::COMPONENT_FLOAT8_E4M3)
+            } else {
+                Vec::new()
+            },
             subgroup_size: self.subgroup_size(pd),
         })
     }
@@ -608,7 +679,11 @@ impl Drop for InstanceHandle {
 }
 
 fn c_name(raw: &[c_char]) -> String {
-    let bytes: Vec<u8> = raw.iter().take_while(|&&c| c != 0).map(|&c| c as u8).collect();
+    let bytes: Vec<u8> = raw
+        .iter()
+        .take_while(|&&c| c != 0)
+        .map(|&c| c.cast_unsigned())
+        .collect();
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
@@ -644,7 +719,7 @@ struct Shared {
     timeout: std::time::Duration,
     physical: ffi::PhysicalDevice,
     // Dropped last: the device must go before the instance. `None` only while being leaked.
-    _instance: Option<InstanceHandle>,
+    instance_handle: Option<InstanceHandle>,
 }
 
 // SAFETY: Vulkan handles may be used from any thread. The one object that needs external
@@ -677,7 +752,7 @@ impl Drop for Shared {
         if self.is_lost() {
             // A hung or lost device may never go idle, and work may still be queued on it:
             // leak the device and the instance rather than wait or free under the GPU.
-            std::mem::forget(self._instance.take());
+            std::mem::forget(self.instance_handle.take());
             return;
         }
         // SAFETY: buffers, kernels and recorders hold an `Arc<Shared>` or borrow the context, so
@@ -693,9 +768,9 @@ impl Shared {
     fn memory_type(&self, bits: u32, kind: MemoryKind) -> Result<u32> {
         let wanted: &[u32] = match kind {
             MemoryKind::Device => &[ffi::MEMORY_PROPERTY_DEVICE_LOCAL],
-            MemoryKind::Upload => &[
-                ffi::MEMORY_PROPERTY_HOST_VISIBLE | ffi::MEMORY_PROPERTY_HOST_COHERENT,
-            ],
+            MemoryKind::Upload => {
+                &[ffi::MEMORY_PROPERTY_HOST_VISIBLE | ffi::MEMORY_PROPERTY_HOST_COHERENT]
+            }
             MemoryKind::Readback => &[
                 ffi::MEMORY_PROPERTY_HOST_VISIBLE
                     | ffi::MEMORY_PROPERTY_HOST_COHERENT
@@ -736,7 +811,9 @@ pub struct Context {
 
 impl fmt::Debug for Context {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Context").field("device", &self.shared.info.name).finish()
+        f.debug_struct("Context")
+            .field("device", &self.shared.info.name)
+            .finish()
     }
 }
 
@@ -747,10 +824,14 @@ impl Context {
     /// Each call creates its own Vulkan instance and device: buffers of two contexts cannot be
     /// mixed, even on the same GPU. Clone a context to share it (clones share the device).
     pub fn new(index: Option<usize>) -> Result<Self> {
-        Self::with_options(ContextOptions { device: index, ..ContextOptions::default() })
+        Self::with_options(ContextOptions {
+            device: index,
+            ..ContextOptions::default()
+        })
     }
 
     /// Opens a device as [`Context::new`], with a queue priority and a hang timeout.
+    #[allow(clippy::too_many_lines)]
     pub fn with_options(options: ContextOptions) -> Result<Self> {
         let index = options.device;
         let instance = InstanceHandle::create()?;
@@ -758,7 +839,9 @@ impl Context {
         if pds.is_empty() {
             return Err(Error::NoDevice("the driver lists no devices".into()));
         }
-        let from_env = std::env::var("BELLOWS_DEVICE").ok().and_then(|v| v.parse().ok());
+        let from_env = std::env::var("BELLOWS_DEVICE")
+            .ok()
+            .and_then(|v| v.parse().ok());
         let chosen = match index.or(from_env) {
             Some(i) if i < pds.len() => i,
             Some(i) => return Err(Error::NoDevice(format!("device {i} of {}", pds.len()))),
@@ -775,14 +858,20 @@ impl Context {
         let pd = pds[chosen];
         let mut info = instance.describe(chosen, pd)?;
         if !info.push_descriptor {
-            return Err(Error::NoDevice(format!("{} lacks VK_KHR_push_descriptor", info.name)));
+            return Err(Error::NoDevice(format!(
+                "{} lacks VK_KHR_push_descriptor",
+                info.name
+            )));
         }
         let families = instance.queue_families(pd);
         // A compute-only family first (AMD's async compute queues), so the graphics queue stays
         // the desktop's; measured on RADV (7900 XTX): the same throughput as the graphics
         // family. Else the first family with compute.
-        let compute = |q: &ffi::QueueFamilyProperties| q.queue_flags & ffi::QUEUE_COMPUTE_BIT != 0 && q.queue_count > 0;
-        let graphics = |q: &ffi::QueueFamilyProperties| q.queue_flags & ffi::QUEUE_GRAPHICS_BIT != 0;
+        let compute = |q: &ffi::QueueFamilyProperties| {
+            q.queue_flags & ffi::QUEUE_COMPUTE_BIT != 0 && q.queue_count > 0
+        };
+        let graphics =
+            |q: &ffi::QueueFamilyProperties| q.queue_flags & ffi::QUEUE_GRAPHICS_BIT != 0;
         let kind = match std::env::var("BELLOWS_QUEUE").ok().as_deref() {
             Some("graphics") => QueueKind::Graphics,
             Some("compute") => QueueKind::Compute,
@@ -801,13 +890,14 @@ impl Context {
         let timestamp_bits = families[queue_family as usize].timestamp_valid_bits;
         let timestamp_period = f32::from_bits(instance.properties(pd).limits.tail[22]);
         let priority = 1.0f32;
-        let global_priority_ext = if instance.has_extension(pd, ffi::GLOBAL_PRIORITY_KHR_EXTENSION)? {
-            Some(ffi::GLOBAL_PRIORITY_KHR_EXTENSION)
-        } else if instance.has_extension(pd, ffi::GLOBAL_PRIORITY_EXT_EXTENSION)? {
-            Some(ffi::GLOBAL_PRIORITY_EXT_EXTENSION)
-        } else {
-            None
-        };
+        let global_priority_ext =
+            if instance.has_extension(pd, ffi::GLOBAL_PRIORITY_KHR_EXTENSION)? {
+                Some(ffi::GLOBAL_PRIORITY_KHR_EXTENSION)
+            } else if instance.has_extension(pd, ffi::GLOBAL_PRIORITY_EXT_EXTENSION)? {
+                Some(ffi::GLOBAL_PRIORITY_EXT_EXTENSION)
+            } else {
+                None
+            };
         let global_priority = ffi::QueueGlobalPriorityCreateInfo {
             s_type: ffi::ST_QUEUE_GLOBAL_PRIORITY_CREATE_INFO,
             p_next: ptr::null(),
@@ -840,8 +930,18 @@ impl Context {
             uniform_and_storage_buffer: 0,
             push_constant: 0,
         };
+        let mut f8 = ffi::Float8Features {
+            s_type: ffi::ST_SHADER_FLOAT8_FEATURES,
+            p_next: ptr::null_mut(),
+            shader_float8: 1,
+            shader_float8_cooperative_matrix: 1,
+        };
         if feat.coop {
             extensions.push(ffi::COOPERATIVE_MATRIX_EXTENSION.as_ptr());
+            if !info.coop_fp8.is_empty() {
+                extensions.push(ffi::FLOAT8_EXTENSION.as_ptr());
+                coop.p_next = (&raw mut f8).cast();
+            }
             s8.p_next = (&raw mut coop).cast();
         }
         let mut s16 = ffi::Storage16Features {
@@ -881,7 +981,14 @@ impl Context {
             device_info.enabled_extension_count = extensions.len() as u32;
             device_info.enabled_extension_names = extensions.as_ptr();
             // SAFETY: all pointers in `device_info` point at locals that outlive the call.
-            let code = unsafe { (instance.fns.create_device)(pd, &raw const device_info, ptr::null(), &raw mut device) };
+            let code = unsafe {
+                (instance.fns.create_device)(
+                    pd,
+                    &raw const device_info,
+                    ptr::null(),
+                    &raw mut device,
+                )
+            };
             // Any refusal (NOT_PERMITTED without privileges; some drivers answer
             // INITIALIZATION_FAILED for a priority the queue family lacks) falls back to a device
             // without a priority below, which reports a real error if there is one.
@@ -897,7 +1004,12 @@ impl Context {
             device_info.enabled_extension_names = extensions.as_ptr();
             // SAFETY: as above.
             check("vkCreateDevice", unsafe {
-                (instance.fns.create_device)(pd, &raw const device_info, ptr::null(), &raw mut device)
+                (instance.fns.create_device)(
+                    pd,
+                    &raw const device_info,
+                    ptr::null(),
+                    &raw mut device,
+                )
             })?;
         }
         let fns = match load_device_fns(instance.fns.get_device_proc_addr, device) {
@@ -929,7 +1041,7 @@ impl Context {
                 profile: Mutex::new(Profile::default()),
                 timeout: options.timeout,
                 physical: pd,
-                _instance: Some(instance),
+                instance_handle: Some(instance),
             }),
         })
     }
@@ -962,24 +1074,40 @@ impl Context {
             memory_properties: self.shared.memory,
         };
         // The instance is only taken while the context is dropped.
-        let instance = self.shared._instance.as_ref()?;
+        let instance = self.shared.instance_handle.as_ref()?;
         // SAFETY: the physical device belongs to the live instance; both structs are valid
         // out-parameters chained as the spec describes and outlive the call.
-        unsafe { (instance.fns.get_physical_device_memory_properties2)(self.shared.physical, &raw mut props) };
+        unsafe {
+            (instance.fns.get_physical_device_memory_properties2)(
+                self.shared.physical,
+                &raw mut props,
+            );
+        };
         let m = &props.memory_properties;
         (0..m.memory_heap_count as usize)
             .filter(|&i| m.memory_heaps[i].flags & 1 != 0)
             .max_by_key(|&i| m.memory_heaps[i].size)
-            .map(|i| MemoryBudget { heap: m.memory_heaps[i].size, budget: budget.heap_budget[i], usage: budget.heap_usage[i] })
+            .map(|i| MemoryBudget {
+                heap: m.memory_heaps[i].size,
+                budget: budget.heap_budget[i],
+                usage: budget.heap_usage[i],
+            })
     }
 
     /// Turns GPU timing of recorded commands on or off (off by default; it costs a query pool
     /// per command buffer). Fails if the queue has no timestamps.
     pub fn set_profiling(&self, on: bool) -> Result<()> {
         if on && self.shared.timestamp_bits == 0 {
-            return Err(Error::Usage(format!("{} has no queue timestamps", self.shared.info.name)));
+            return Err(Error::Usage(format!(
+                "{} has no queue timestamps",
+                self.shared.info.name
+            )));
         }
-        self.shared.profile.lock().unwrap_or_else(PoisonError::into_inner).enabled = on;
+        self.shared
+            .profile
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .enabled = on;
         Ok(())
     }
 
@@ -990,10 +1118,18 @@ impl Context {
     /// of a submission also counts the time since the submission's start stamp. Good for
     /// ranking kernels, not for exact per-kernel latency.
     pub fn take_profile(&self) -> Vec<KernelTime> {
-        let mut p = self.shared.profile.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut p = self
+            .shared
+            .profile
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let mut out: Vec<KernelTime> = std::mem::take(&mut p.totals)
             .into_iter()
-            .map(|(name, (ns, count))| KernelTime { name, total: std::time::Duration::from_nanos(ns as u64), count })
+            .map(|(name, (ns, count))| KernelTime {
+                name,
+                total: std::time::Duration::from_nanos(ns as u64),
+                count,
+            })
             .collect();
         out.sort_by_key(|k| std::cmp::Reverse(k.total));
         out
@@ -1018,11 +1154,11 @@ impl Context {
 
     /// Copies `data` into `dst` at `offset`, through a staging buffer when `dst` is not mapped.
     pub fn upload(&self, dst: &Buffer, offset: u64, data: &[u8]) -> Result<()> {
+        const CHUNK: usize = 64 << 20;
         dst.check_range(offset, data.len() as u64)?;
         if dst.kind != MemoryKind::Device {
             return dst.write_mapped(offset, data);
         }
-        const CHUNK: usize = 64 << 20;
         let staging = self.buffer(data.len().min(CHUNK) as u64, MemoryKind::Upload)?;
         for (i, chunk) in data.chunks(CHUNK).enumerate() {
             staging.write_mapped(0, chunk)?;
@@ -1150,7 +1286,10 @@ unsafe impl Sync for Buffer {}
 
 impl fmt::Debug for Buffer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Buffer").field("size", &self.size).field("kind", &self.kind).finish()
+        f.debug_struct("Buffer")
+            .field("size", &self.size)
+            .field("kind", &self.kind)
+            .finish_non_exhaustive()
     }
 }
 
@@ -1175,8 +1314,16 @@ impl Buffer {
         shared.note(check("vkCreateBuffer", unsafe {
             (s.fns.create_buffer)(s.device, &raw const info, ptr::null(), &raw mut handle)
         }))?;
-        let mut buffer =
-            Self { shared: shared.clone(), handle, memory: 0, size, kind, accounted: 0, mapped: ptr::null_mut(), map_lock: Mutex::new(()) };
+        let mut buffer = Self {
+            shared: shared.clone(),
+            handle,
+            memory: 0,
+            size,
+            kind,
+            accounted: 0,
+            mapped: ptr::null_mut(),
+            map_lock: Mutex::new(()),
+        };
         let mut req = ffi::MemoryRequirements::default();
         // SAFETY: `handle` is the buffer just created.
         unsafe { (s.fns.get_buffer_memory_requirements)(s.device, handle, &raw mut req) };
@@ -1188,7 +1335,12 @@ impl Buffer {
         };
         // SAFETY: `alloc` outlives the call. On error `buffer`'s Drop frees the buffer only.
         shared.note(check("vkAllocateMemory", unsafe {
-            (s.fns.allocate_memory)(s.device, &raw const alloc, ptr::null(), &raw mut buffer.memory)
+            (s.fns.allocate_memory)(
+                s.device,
+                &raw const alloc,
+                ptr::null(),
+                &raw mut buffer.memory,
+            )
         }))?;
         // SAFETY: memory was allocated with this buffer's requirements; offset 0 is aligned.
         shared.note(check("vkBindBufferMemory", unsafe {
@@ -1250,7 +1402,11 @@ impl Buffer {
         let _guard = self.map_lock.lock().unwrap_or_else(PoisonError::into_inner);
         // SAFETY: as in `write_mapped`.
         unsafe {
-            ptr::copy_nonoverlapping(self.mapped.add(offset as usize), out.as_mut_ptr(), out.len());
+            ptr::copy_nonoverlapping(
+                self.mapped.add(offset as usize),
+                out.as_mut_ptr(),
+                out.len(),
+            );
         }
         Ok(out)
     }
@@ -1268,7 +1424,11 @@ impl Buffer {
         // SAFETY: as in `write_mapped`; `out` holds `len` bytes and every bit pattern is a
         // valid f32.
         unsafe {
-            ptr::copy_nonoverlapping(self.mapped.add(offset as usize), out.as_mut_ptr().cast::<u8>(), len as usize);
+            ptr::copy_nonoverlapping(
+                self.mapped.add(offset as usize),
+                out.as_mut_ptr().cast::<u8>(),
+                len as usize,
+            );
         }
         Ok(out)
     }
@@ -1279,12 +1439,20 @@ impl Buffer {
         if len == 0 {
             return Err(Error::Usage("empty buffer slice".into()));
         }
-        Ok(BufferSlice { buffer: self, offset, len })
+        Ok(BufferSlice {
+            buffer: self,
+            offset,
+            len,
+        })
     }
 
     /// The whole buffer.
     pub fn all(&self) -> BufferSlice<'_> {
-        BufferSlice { buffer: self, offset: 0, len: self.size }
+        BufferSlice {
+            buffer: self,
+            offset: 0,
+            len: self.size,
+        }
     }
 }
 
@@ -1321,7 +1489,10 @@ impl<'a> BufferSlice<'a> {
     /// The first `len` bytes of this slice.
     pub fn prefix(&self, len: u64) -> Result<BufferSlice<'a>> {
         if len > self.len {
-            return Err(Error::Usage(format!("prefix of {len} bytes from a {}-byte slice", self.len)));
+            return Err(Error::Usage(format!(
+                "prefix of {len} bytes from a {}-byte slice",
+                self.len
+            )));
         }
         self.buffer.slice(self.offset, len)
     }
@@ -1329,7 +1500,10 @@ impl<'a> BufferSlice<'a> {
     /// The bytes from `start` (relative to this slice) to its end.
     pub fn suffix(&self, start: u64) -> Result<BufferSlice<'a>> {
         if start >= self.len {
-            return Err(Error::Usage(format!("suffix from byte {start} of a {}-byte slice", self.len)));
+            return Err(Error::Usage(format!(
+                "suffix from byte {start} of a {}-byte slice",
+                self.len
+            )));
         }
         self.buffer.slice(self.offset + start, self.len - start)
     }
@@ -1364,11 +1538,15 @@ pub struct Kernel {
 
 impl fmt::Debug for Kernel {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Kernel").field("name", &self.name).field("bindings", &self.bindings).finish()
+        f.debug_struct("Kernel")
+            .field("name", &self.name)
+            .field("bindings", &self.bindings)
+            .finish_non_exhaustive()
     }
 }
 
 impl Kernel {
+    #[allow(clippy::too_many_lines)]
     fn new(
         shared: &Arc<Shared>,
         name: &str,
@@ -1377,17 +1555,29 @@ impl Kernel {
         push_size: u32,
         spec: &[u32],
     ) -> Result<Self> {
-        if spirv.len() < 20 || !spirv.len().is_multiple_of(4) || spirv[..4] != [0x03, 0x02, 0x23, 0x07] {
+        if spirv.len() < 20
+            || !spirv.len().is_multiple_of(4)
+            || spirv[..4] != [0x03, 0x02, 0x23, 0x07]
+        {
             return Err(Error::Usage(format!("{name}: not SPIR-V")));
         }
         if !push_size.is_multiple_of(4) || push_size > shared.info.max_push_constants {
-            return Err(Error::Usage(format!("{name}: push constants of {push_size} bytes")));
+            return Err(Error::Usage(format!(
+                "{name}: push constants of {push_size} bytes"
+            )));
         }
         // Vulkan guarantees 32 push descriptors (`maxPushDescriptors`); no kernel needs more.
         if bindings > 32 {
-            return Err(Error::Usage(format!("{name}: {bindings} storage buffers (32 at most)")));
+            return Err(Error::Usage(format!(
+                "{name}: {bindings} storage buffers (32 at most)"
+            )));
         }
-        let words: Vec<u32> = spirv.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
+        let words: Vec<u32> = spirv
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
         let s = shared.as_ref();
         let mut k = Self {
             shared: shared.clone(),
@@ -1409,7 +1599,12 @@ impl Kernel {
         // SAFETY: `words` holds `code_size` bytes of SPIR-V and outlives the call. On any error
         // below, `k`'s Drop destroys whatever was created so far (zero handles are skipped).
         shared.note(check("vkCreateShaderModule", unsafe {
-            (s.fns.create_shader_module)(s.device, &raw const module_info, ptr::null(), &raw mut k.module)
+            (s.fns.create_shader_module)(
+                s.device,
+                &raw const module_info,
+                ptr::null(),
+                &raw mut k.module,
+            )
         }))?;
         let binding_list: Vec<ffi::DescriptorSetLayoutBinding> = (0..bindings)
             .map(|b| ffi::DescriptorSetLayoutBinding {
@@ -1429,9 +1624,18 @@ impl Kernel {
         };
         // SAFETY: `binding_list` outlives the call.
         shared.note(check("vkCreateDescriptorSetLayout", unsafe {
-            (s.fns.create_descriptor_set_layout)(s.device, &raw const set_info, ptr::null(), &raw mut k.set_layout)
+            (s.fns.create_descriptor_set_layout)(
+                s.device,
+                &raw const set_info,
+                ptr::null(),
+                &raw mut k.set_layout,
+            )
         }))?;
-        let range = ffi::PushConstantRange { stage_flags: ffi::SHADER_STAGE_COMPUTE, offset: 0, size: push_size };
+        let range = ffi::PushConstantRange {
+            stage_flags: ffi::SHADER_STAGE_COMPUTE,
+            offset: 0,
+            size: push_size,
+        };
         let layout_info = ffi::PipelineLayoutCreateInfo {
             s_type: ffi::ST_PIPELINE_LAYOUT_CREATE_INFO,
             p_next: ptr::null(),
@@ -1443,10 +1647,19 @@ impl Kernel {
         };
         // SAFETY: the set layout and range outlive the call.
         shared.note(check("vkCreatePipelineLayout", unsafe {
-            (s.fns.create_pipeline_layout)(s.device, &raw const layout_info, ptr::null(), &raw mut k.layout)
+            (s.fns.create_pipeline_layout)(
+                s.device,
+                &raw const layout_info,
+                ptr::null(),
+                &raw mut k.layout,
+            )
         }))?;
         let entries: Vec<ffi::SpecializationMapEntry> = (0..spec.len())
-            .map(|i| ffi::SpecializationMapEntry { constant_id: i as u32, offset: (i * 4) as u32, size: 4 })
+            .map(|i| ffi::SpecializationMapEntry {
+                constant_id: i as u32,
+                offset: (i * 4) as u32,
+                size: 4,
+            })
             .collect();
         let spec_info = ffi::SpecializationInfo {
             map_entry_count: spec.len() as u32,
@@ -1465,7 +1678,11 @@ impl Kernel {
                 stage: ffi::SHADER_STAGE_COMPUTE,
                 module: k.module,
                 name: c"main".as_ptr(),
-                specialization_info: if spec.is_empty() { ptr::null() } else { &raw const spec_info },
+                specialization_info: if spec.is_empty() {
+                    ptr::null()
+                } else {
+                    &raw const spec_info
+                },
             },
             layout: k.layout,
             base_pipeline_handle: 0,
@@ -1473,7 +1690,14 @@ impl Kernel {
         };
         // SAFETY: everything `pipeline_info` points at lives until the call returns.
         shared.note(check("vkCreateComputePipelines", unsafe {
-            (s.fns.create_compute_pipelines)(s.device, 0, 1, &raw const pipeline_info, ptr::null(), &raw mut k.pipeline)
+            (s.fns.create_compute_pipelines)(
+                s.device,
+                0,
+                1,
+                &raw const pipeline_info,
+                ptr::null(),
+                &raw mut k.pipeline,
+            )
         }))?;
         Ok(k)
     }
@@ -1548,7 +1772,9 @@ pub struct Recorder<'a> {
 
 impl fmt::Debug for Recorder<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Recorder").field("commands", &self.commands).finish()
+        f.debug_struct("Recorder")
+            .field("commands", &self.commands)
+            .finish()
     }
 }
 
@@ -1574,7 +1800,12 @@ impl<'a> Recorder<'a> {
         };
         // SAFETY: `pool_info` outlives the call; on error Drop cleans up what exists.
         shared.note(check("vkCreateCommandPool", unsafe {
-            (s.fns.create_command_pool)(s.device, &raw const pool_info, ptr::null(), &raw mut rec.pool)
+            (s.fns.create_command_pool)(
+                s.device,
+                &raw const pool_info,
+                ptr::null(),
+                &raw mut rec.pool,
+            )
         }))?;
         let alloc = ffi::CommandBufferAllocateInfo {
             s_type: ffi::ST_COMMAND_BUFFER_ALLOCATE_INFO,
@@ -1587,10 +1818,19 @@ impl<'a> Recorder<'a> {
         shared.note(check("vkAllocateCommandBuffers", unsafe {
             (s.fns.allocate_command_buffers)(s.device, &raw const alloc, &raw mut rec.cb)
         }))?;
-        let fence_info = ffi::FenceCreateInfo { s_type: ffi::ST_FENCE_CREATE_INFO, p_next: ptr::null(), flags: 0 };
+        let fence_info = ffi::FenceCreateInfo {
+            s_type: ffi::ST_FENCE_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+        };
         // SAFETY: plain fence creation.
         shared.note(check("vkCreateFence", unsafe {
-            (s.fns.create_fence)(s.device, &raw const fence_info, ptr::null(), &raw mut rec.fence)
+            (s.fns.create_fence)(
+                s.device,
+                &raw const fence_info,
+                ptr::null(),
+                &raw mut rec.fence,
+            )
         }))?;
         let begin = ffi::CommandBufferBeginInfo {
             s_type: ffi::ST_COMMAND_BUFFER_BEGIN_INFO,
@@ -1599,8 +1839,14 @@ impl<'a> Recorder<'a> {
             inheritance_info: ptr::null(),
         };
         // SAFETY: the command buffer is in the initial state.
-        shared.note(check("vkBeginCommandBuffer", unsafe { (s.fns.begin_command_buffer)(rec.cb, &raw const begin) }))?;
-        if s.profile.lock().unwrap_or_else(PoisonError::into_inner).enabled {
+        shared.note(check("vkBeginCommandBuffer", unsafe {
+            (s.fns.begin_command_buffer)(rec.cb, &raw const begin)
+        }))?;
+        if s.profile
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .enabled
+        {
             let info = ffi::QueryPoolCreateInfo {
                 s_type: ffi::ST_QUERY_POOL_CREATE_INFO,
                 p_next: ptr::null(),
@@ -1611,12 +1857,22 @@ impl<'a> Recorder<'a> {
             };
             // SAFETY: plain query pool creation; Drop destroys it.
             shared.note(check("vkCreateQueryPool", unsafe {
-                (s.fns.create_query_pool)(s.device, &raw const info, ptr::null(), &raw mut rec.queries)
+                (s.fns.create_query_pool)(
+                    s.device,
+                    &raw const info,
+                    ptr::null(),
+                    &raw mut rec.queries,
+                )
             }))?;
             // SAFETY: the command buffer is recording and the pool has PROFILE_QUERIES queries.
             unsafe {
                 (s.fns.cmd_reset_query_pool)(rec.cb, rec.queries, 0, PROFILE_QUERIES);
-                (s.fns.cmd_write_timestamp)(rec.cb, ffi::PIPELINE_STAGE_TOP_OF_PIPE, rec.queries, 0);
+                (s.fns.cmd_write_timestamp)(
+                    rec.cb,
+                    ffi::PIPELINE_STAGE_TOP_OF_PIPE,
+                    rec.queries,
+                    0,
+                );
             }
         }
         Ok(rec)
@@ -1707,19 +1963,32 @@ impl<'a> Recorder<'a> {
         }
         for (i, g) in groups.iter().enumerate() {
             if *g == 0 || *g > info.max_workgroup_count[i] {
-                return Err(Error::Usage(format!("{}: {groups:?} workgroups", kernel.name)));
+                return Err(Error::Usage(format!(
+                    "{}: {groups:?} workgroups",
+                    kernel.name
+                )));
             }
         }
         let mut infos = Vec::with_capacity(buffers.len());
         for b in buffers {
             self.same_device(b.buffer)?;
             if !b.offset.is_multiple_of(info.storage_offset_alignment) {
-                return Err(Error::Usage(format!("{}: unaligned slice offset {}", kernel.name, b.offset)));
+                return Err(Error::Usage(format!(
+                    "{}: unaligned slice offset {}",
+                    kernel.name, b.offset
+                )));
             }
             if b.len > u64::from(info.max_storage_buffer_range) {
-                return Err(Error::Usage(format!("{}: slice of {} bytes is too large", kernel.name, b.len)));
+                return Err(Error::Usage(format!(
+                    "{}: slice of {} bytes is too large",
+                    kernel.name, b.len
+                )));
             }
-            infos.push(ffi::DescriptorBufferInfo { buffer: b.buffer.handle, offset: b.offset, range: b.len });
+            infos.push(ffi::DescriptorBufferInfo {
+                buffer: b.buffer.handle,
+                offset: b.offset,
+                range: b.len,
+            });
         }
         let writes: Vec<ffi::WriteDescriptorSet> = infos
             .iter()
@@ -1773,15 +2042,35 @@ impl<'a> Recorder<'a> {
         self.same_device(src.buffer)?;
         self.same_device(dst.buffer)?;
         if src.len != dst.len {
-            return Err(Error::Usage(format!("copy of {} bytes into {}", src.len, dst.len)));
+            return Err(Error::Usage(format!(
+                "copy of {} bytes into {}",
+                src.len, dst.len
+            )));
         }
         // Vulkan leaves a copy between overlapping ranges of one buffer undefined.
-        if std::ptr::eq(src.buffer, dst.buffer) && src.offset < dst.offset + dst.len && dst.offset < src.offset + src.len {
-            return Err(Error::Usage("copy between overlapping ranges of one buffer".into()));
+        if std::ptr::eq(src.buffer, dst.buffer)
+            && src.offset < dst.offset + dst.len
+            && dst.offset < src.offset + src.len
+        {
+            return Err(Error::Usage(
+                "copy between overlapping ranges of one buffer".into(),
+            ));
         }
-        let region = ffi::BufferCopy { src_offset: src.offset, dst_offset: dst.offset, size: src.len };
+        let region = ffi::BufferCopy {
+            src_offset: src.offset,
+            dst_offset: dst.offset,
+            size: src.len,
+        };
         // SAFETY: both buffers are alive for 'a and the ranges were checked when slicing.
-        unsafe { (self.shared.fns.cmd_copy_buffer)(self.cb, src.buffer.handle, dst.buffer.handle, 1, &raw const region) };
+        unsafe {
+            (self.shared.fns.cmd_copy_buffer)(
+                self.cb,
+                src.buffer.handle,
+                dst.buffer.handle,
+                1,
+                &raw const region,
+            );
+        };
         self.command_done("copy");
         Ok(())
     }
@@ -1793,7 +2082,15 @@ impl<'a> Recorder<'a> {
             return Err(Error::Usage("fill range must be 4-byte aligned".into()));
         }
         // SAFETY: the buffer is alive for 'a and the range was checked when slicing.
-        unsafe { (self.shared.fns.cmd_fill_buffer)(self.cb, dst.buffer.handle, dst.offset, dst.len, value) };
+        unsafe {
+            (self.shared.fns.cmd_fill_buffer)(
+                self.cb,
+                dst.buffer.handle,
+                dst.offset,
+                dst.len,
+                value,
+            );
+        };
         self.command_done("fill");
         Ok(())
     }
@@ -1817,7 +2114,10 @@ impl<'a> Recorder<'a> {
         let mut next = Recorder::new(shared)?;
         next.barrier(
             ffi::PIPELINE_STAGE_COMPUTE_SHADER | ffi::PIPELINE_STAGE_TRANSFER,
-            ffi::ACCESS_SHADER_READ | ffi::ACCESS_SHADER_WRITE | ffi::ACCESS_TRANSFER_READ | ffi::ACCESS_TRANSFER_WRITE,
+            ffi::ACCESS_SHADER_READ
+                | ffi::ACCESS_SHADER_WRITE
+                | ffi::ACCESS_TRANSFER_READ
+                | ffi::ACCESS_TRANSFER_WRITE,
         );
         Ok(next)
     }
@@ -1827,7 +2127,9 @@ impl<'a> Recorder<'a> {
         self.barrier(ffi::PIPELINE_STAGE_HOST, ffi::ACCESS_HOST_READ);
         let s = self.shared;
         // SAFETY: the command buffer is recording.
-        s.note(check("vkEndCommandBuffer", unsafe { (s.fns.end_command_buffer)(self.cb) }))?;
+        s.note(check("vkEndCommandBuffer", unsafe {
+            (s.fns.end_command_buffer)(self.cb)
+        }))?;
         let submit = ffi::SubmitInfo {
             s_type: ffi::ST_SUBMIT_INFO,
             p_next: ptr::null(),
@@ -1848,7 +2150,8 @@ impl<'a> Recorder<'a> {
         }
         let timeout = u64::try_from(s.timeout.as_nanos()).unwrap_or(u64::MAX);
         // SAFETY: waits on our own fence.
-        let code = unsafe { (s.fns.wait_for_fences)(s.device, 1, &raw const self.fence, 1, timeout) };
+        let code =
+            unsafe { (s.fns.wait_for_fences)(s.device, 1, &raw const self.fence, 1, timeout) };
         if code == ffi::TIMEOUT {
             return s.note(Err(Error::Timeout(s.timeout)));
         }
@@ -1882,7 +2185,11 @@ impl<'a> Recorder<'a> {
                 ffi::QUERY_RESULT_64 | ffi::QUERY_RESULT_WAIT,
             )
         }))?;
-        let mask = if s.timestamp_bits >= 64 { u64::MAX } else { (1u64 << s.timestamp_bits) - 1 };
+        let mask = if s.timestamp_bits >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << s.timestamp_bits) - 1
+        };
         let period = f64::from(s.timestamp_period);
         let mut profile = s.profile.lock().unwrap_or_else(PoisonError::into_inner);
         for (i, label) in self.labels.iter().enumerate() {

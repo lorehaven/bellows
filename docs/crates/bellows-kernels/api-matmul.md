@@ -105,7 +105,14 @@ pub enum MatmulKind {
 
 Which matmul kernel runs ([`matmul_with`](#kernelsmatmul_with) only; the other launchers use `Auto`).
 
-* `Auto`: resolved in this order: `k % 8 != 0` -> `Basic`; `m <= 8` -> `Matvec`; cooperative matrices available and `k % 32 == 0` -> `Coop`; otherwise `Matvec` (in blocks of 8 rows). The doc comment ("matvec for up to 8 rows, else the GEMM if the device has cooperative matrices, else matvec in blocks of 8 rows") leaves out the first and the `k % 32` rules.
+* `Auto`: resolved in this order:
+  1. an FP8 weight whose scale is constant along `k` (per channel or per tensor), `m >= 3`, float8 matrices on the device and [scratch set](#kernelsset_fp8_act_scratch) large enough, `n % 16 == 0` and `k` a multiple of a float8 build's slice -> [quantize the rows and run the float8 GEMM](#the-float8-path-fp8-weights-on-rdna4);
+  2. `k % 8 != 0` -> `Basic`;
+  3. `m <= 8` (FP8 weights: `m <= 2`) -> `Matvec`;
+  4. cooperative matrices available and `k % 32 == 0` -> `Coop`;
+  5. otherwise `Matvec` (in blocks of 8 rows).
+
+  FP8 weights leave the matvec from 3 rows on because it reads only 8 weight bytes per 8 `x` values and row: from 4 rows it is bound by the `x` loads (about 210 GB/s at 8 rows on an R9700, against about 490 for the GEMM's strip build). bf16 matvec keeps up with the GEMM to 8 rows.
 * `Basic`: the first, simple kernel (`matmul_bf16.comp`): bf16 only, no bias, no stride, any even `k`.
 * `Matvec`: the matrix-vector kernel, 8 weights per thread step; `k % 8 == 0`; any format. Runs builds for 1, 2, 4 or 8 rows; more rows are processed in blocks of 8.
 * `Coop`: the cooperative-matrix GEMM; `k % 32 == 0`; needs device support (`has_coop()`); any format.
@@ -201,6 +208,60 @@ pub fn has_coop(&self) -> bool
 ```
 
 Whether the cooperative-matrix GEMM was built: the device reports `float16` and a cooperative-matrix property with f16 inputs of size 16x16x16 (`DeviceInfo::coop_f16` contains `[16, 16, 16]`).
+
+## The float8 path (FP8 weights on RDNA4)
+
+On devices with e4m3 cooperative matrices (`DeviceInfo::coop_fp8` contains `[16, 16, 16]`; RDNA4 on RADV), FP8 weights scaled per output channel or per tensor can be multiplied on the float8 matrix units: the activations are quantized to e4m3 row by row (scale = max |row| / 448, what vLLM does for "FP8-dynamic" checkpoints), and both operands go to the matrix unit as they are stored. `MatmulKind::Auto` takes this path by itself once [`set_fp8_act_scratch`](#kernelsset_fp8_act_scratch) gave it room; the two launchers below run it explicitly. Shaders: [`quant_fp8`, `matmul_coop_f8`](shaders.md#quant_fp8-and-matmul_coop_f8).
+
+Measured on the R9700 (ossiriand), Qwen3.5-9B shapes, `examples/coop_sweep.rs`:
+
+| Shape (n x k) | Rows | f16 GEMM | float8 GEMM |
+|---|---|---|---|
+| 24576 x 4096 (gate_up) | 64 | 246 us | 195 us |
+| 24576 x 4096 | 2048 | 4.85 ms | 1.77 ms |
+| 4096 x 12288 (down) | 2048 | 1.90 ms | 0.81 ms (~250 TFLOP/s) |
+
+The stack build streams the weight at 530-570 GB/s from 8 to 64 rows. The quantization adds 6 us (64 x 4096) to 80 us (2048 x 4096).
+
+### `Kernels::has_fp8_act`
+
+```rust
+pub fn has_fp8_act(&self) -> bool
+```
+
+Whether the float8 builds and the quantizer were built (the device has e4m3 x e4m3 -> f32 matrices of 16x16x16).
+
+### `Kernels::fp8_act_rows`
+
+```rust
+pub fn fp8_act_rows(m: u32) -> u32
+```
+
+Rows of the quantized activations for `m` rows: `m` rounded up to a multiple of 256 (`FP8_ACT_ROWS`, a multiple of every build's tile height). The extra rows are zero, with scale 0.
+
+### `Kernels::quant_fp8`
+
+```rust
+pub fn quant_fp8<'a>(&'a self, rec: &mut Recorder<'a>, x: BufferSlice<'a>, q: BufferSlice<'a>, scales: BufferSlice<'a>, m: u32, k: u32) -> Result<()>
+```
+
+Quantizes `x` f32 `[m, k]` row by row: `q` gets e4m3 bytes `[fp8_act_rows(m), k]`, `scales` f32 `[fp8_act_rows(m)]` with `s = max |x[r]| / 448` (1 for an all-zero row); every value is `e4m3(x / s)`, rounded through f16 (so a value can land one e4m3 step from the nearest, the double-rounding case). `k % 16 == 0`. Errors: `quant_fp8: no float8 matrices on the device`, `quant_fp8: {m} rows of {k}`, and the size checks of `x`, `q`, `scales`.
+
+### `Kernels::matmul_fp8_act`
+
+```rust
+pub fn matmul_fp8_act<'a>(&'a self, rec: &mut Recorder<'a>, q: BufferSlice<'a>, qscales: BufferSlice<'a>, w: WeightRef<'a>, y: BufferSlice<'a>, m: u32, n: u32, k: u32, accumulate: bool) -> Result<()>
+```
+
+`y[m, n] (+)= sx[m] * sw[n] * (q[m, :] . W[n, :]) (+ bias[n])` from activations quantized by `quant_fp8`. The weight must be `Fp8 { bn, bk }` with `bk >= k` and `bn == 1` or `bn >= n`; `n % 16 == 0`; `k` a multiple of the build's slice: 256 for the stack build (up to 64 rows on wave64), 128 for the block build. Errors (`Error::Usage`): `matmul_fp8_act: no float8 matrices on the device`, `the weight is not FP8`, `no build for {m} x {n} x {k}, fp8 blocks {bn} x {bk}`, and the size checks of `q`, `qscales`, `y`, the weight, `scales` and `bias`.
+
+### `Kernels::set_fp8_act_scratch`
+
+```rust
+pub fn set_fp8_act_scratch(&mut self, q: Buffer, scales: Buffer)
+```
+
+Room for `MatmulKind::Auto`'s float8 path: `q` at least `fp8_act_rows(m) * k` bytes and `scales` `fp8_act_rows(m)` floats for the largest `m` and `k` it should take. A matmul with a larger shape, or any matmul before this is called, goes through the f16 GEMM. Every eligible matmul quantizes its input into this one scratch and then reads it; the recorder's barrier after each dispatch orders the uses. `DenseModel::load` sets it (see `ModelOptions::fp8_activations` in bellows-model).
 
 ## `Kernels::prepare_gguf`
 

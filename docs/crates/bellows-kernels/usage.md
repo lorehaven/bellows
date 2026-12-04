@@ -59,6 +59,27 @@ kernels.matmul(&mut rec, x.all(), int4, y.all(), m, n, k, false)?;
 
 Per-tensor fp8 is `Fp8 { bn: n, bk: k }`, per-channel `Fp8 { bn: 1, bk: k }`. Byte layouts are in [Weight formats](weight-formats.md). Pitfalls: a quantized format without `scales` is `"matmul: quantized weight without scales"`; `bk`/`group` must be positive multiples of 8 and `k` a multiple of 8; the scales buffer must hold `ceil(n / bn) * ceil(k / bk)` words.
 
+### FP8 with quantized activations (RDNA4)
+
+On a device with e4m3 cooperative matrices, per-channel or per-tensor FP8 weights can run on the float8 matrix units. Give `Kernels` room once and `matmul` (Auto) does it from 3 rows on; or quantize and multiply yourself:
+
+```rust
+use bellows_kernels::Kernels;
+
+if kernels.has_fp8_act() {
+    let rows = u64::from(Kernels::fp8_act_rows(max_rows));        // rounded up to 256
+    // Automatic: every eligible matmul quantizes into this scratch first.
+    kernels.set_fp8_act_scratch(ctx.buffer(rows * u64::from(max_k), MemoryKind::Device)?, ctx.buffer(rows * 4, MemoryKind::Device)?);
+
+    // Explicit: e4m3 rows + one scale per row, then the float8 GEMM.
+    let per_channel = WeightRef { data: w8.all(), scales: Some(s8.all()), format: WeightFormat::Fp8 { bn: 1, bk: k }, bias: None };
+    kernels.quant_fp8(&mut rec, x.all(), q.all(), qs.all(), m, k)?;
+    kernels.matmul_fp8_act(&mut rec, q.all(), qs.all(), per_channel, y.all(), m, n, k, false)?;
+}
+```
+
+`set_fp8_act_scratch` takes `&mut self`: call it before sharing the `Kernels`. The results differ from the f16 GEMM by the activations' rounding to e4m3 (a few percent per product on random data); that is the trade vLLM makes for FP8-dynamic checkpoints.
+
 ## 3. GGUF block weights
 
 GGUF kernels are built on request, per ggml type, because a model uses only a few types.

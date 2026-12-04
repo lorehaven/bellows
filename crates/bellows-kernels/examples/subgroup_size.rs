@@ -13,7 +13,13 @@ fn main() {
         rec.dispatch(&k, &[out.all()], &[], [1, 1, 1]).unwrap();
         rec.submit().unwrap();
         let b = ctx.download(&out, 0, 16).unwrap();
-        let v: Vec<u32> = b.chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
-        println!("coop={coop}: subgroup size {}, subgroups {}, (coop) size {}, A fragment length {}", v[0], v[1], v[2], v[3]);
+        let v: Vec<u32> = b
+            .chunks(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        println!(
+            "coop={coop}: subgroup size {}, subgroups {}, (coop) size {}, A fragment length {}",
+            v[0], v[1], v[2], v[3]
+        );
     }
 }

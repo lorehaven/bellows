@@ -7,7 +7,10 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use bellows_engine::{Engine, EngineHandle, ErrorKind, Event, FinishReason, HandleOptions, Model, Request, RequestKind, SamplingParams};
+use bellows_engine::{
+    Engine, EngineHandle, ErrorKind, Event, FinishReason, HandleOptions, Model, Request,
+    RequestKind, SamplingParams,
+};
 use bellows_model::dense::{Batch, BatchOutput, Output, Row};
 
 const VOCAB: usize = 97;
@@ -29,7 +32,18 @@ struct Fake {
 
 impl Fake {
     fn new(blocks: u32, block_size: u32, batch_tokens: u32, seqs: u32) -> Self {
-        Self { blocks, block_size, max_len: 64, batch_tokens, seqs, cache: Mutex::default(), max_rows_seen: Mutex::default(), causal: true, recurrent: false, states: Mutex::default() }
+        Self {
+            blocks,
+            block_size,
+            max_len: 64,
+            batch_tokens,
+            seqs,
+            cache: Mutex::default(),
+            max_rows_seen: Mutex::default(),
+            causal: true,
+            recurrent: false,
+            states: Mutex::default(),
+        }
     }
 }
 
@@ -38,12 +52,20 @@ impl Model for Fake {
         let mut cache = self.cache.lock().unwrap();
         let mut seen = self.max_rows_seen.lock().unwrap();
         *seen = (*seen).max(batch.rows.len());
-        assert!(batch.rows.len() <= self.batch_tokens as usize && batch.tables.len() <= self.seqs as usize);
+        assert!(
+            batch.rows.len() <= self.batch_tokens as usize
+                && batch.tables.len() <= self.seqs as usize
+        );
         if !self.causal {
             // Whole sequences: each starts at position 0 and ends on an output row.
             for (s, _) in batch.tables.iter().enumerate() {
                 let rows: Vec<&Row> = batch.rows.iter().filter(|r| r.seq as usize == s).collect();
-                assert!(rows.iter().enumerate().all(|(i, r)| r.position as usize == i), "sequence {s} is not whole");
+                assert!(
+                    rows.iter()
+                        .enumerate()
+                        .all(|(i, r)| r.position as usize == i),
+                    "sequence {s} is not whole"
+                );
             }
             assert_eq!(batch.outputs.len(), batch.tables.len());
         }
@@ -61,7 +83,11 @@ impl Model for Fake {
                 if r.position == 0 {
                     st.clear();
                 }
-                assert_eq!(st.len(), r.position as usize, "state slot does not continue the sequence");
+                assert_eq!(
+                    st.len(),
+                    r.position as usize,
+                    "state slot does not continue the sequence"
+                );
                 st.push(r.token);
             }
         }
@@ -73,14 +99,23 @@ impl Model for Fake {
         for r in &batch.rows {
             let b = batch.tables[r.seq as usize][(r.position / self.block_size) as usize];
             for (s, t) in batch.tables.iter().enumerate() {
-                assert!(s == r.seq as usize || !t.contains(&b), "seq {} writes into block {b} shared with seq {s}", r.seq);
+                assert!(
+                    s == r.seq as usize || !t.contains(&b),
+                    "seq {} writes into block {b} shared with seq {s}",
+                    r.seq
+                );
             }
         }
-        let slot = |seq: u32, p: u32| batch.tables[seq as usize][(p / self.block_size) as usize] * self.block_size + p % self.block_size;
+        let slot = |seq: u32, p: u32| {
+            batch.tables[seq as usize][(p / self.block_size) as usize] * self.block_size
+                + p % self.block_size
+        };
         let mut sums = Vec::with_capacity(batch.rows.len());
         for r in &batch.rows {
             cache.insert(slot(r.seq, r.position), r.token);
-            let sum: u64 = (0..=r.position).map(|p| u64::from(*cache.get(&slot(r.seq, p)).expect("slot never written"))).sum();
+            let sum: u64 = (0..=r.position)
+                .map(|p| u64::from(*cache.get(&slot(r.seq, p)).expect("slot never written")))
+                .sum();
             sums.push(sum);
         }
         let mut out = BatchOutput::default();
@@ -97,15 +132,33 @@ impl Model for Fake {
         }
         Ok(out)
     }
-    fn num_blocks(&self) -> u32 { self.blocks }
-    fn block_size(&self) -> u32 { self.block_size }
-    fn max_model_len(&self) -> u32 { self.max_len }
-    fn max_batch_tokens(&self) -> u32 { self.batch_tokens }
-    fn causal(&self) -> bool { self.causal }
-    fn recurrent(&self) -> bool { self.recurrent }
-    fn max_seqs(&self) -> u32 { self.seqs }
-    fn vocab_size(&self) -> usize { VOCAB }
-    fn hidden_size(&self) -> usize { 2 }
+    fn num_blocks(&self) -> u32 {
+        self.blocks
+    }
+    fn block_size(&self) -> u32 {
+        self.block_size
+    }
+    fn max_model_len(&self) -> u32 {
+        self.max_len
+    }
+    fn max_batch_tokens(&self) -> u32 {
+        self.batch_tokens
+    }
+    fn causal(&self) -> bool {
+        self.causal
+    }
+    fn recurrent(&self) -> bool {
+        self.recurrent
+    }
+    fn max_seqs(&self) -> u32 {
+        self.seqs
+    }
+    fn vocab_size(&self) -> usize {
+        VOCAB
+    }
+    fn hidden_size(&self) -> usize {
+        2
+    }
 }
 
 /// What the fake model must produce for `prompt`.
@@ -136,15 +189,43 @@ fn request(prompt: Vec<u32>, max_tokens: usize) -> (Request, Log) {
         ignore_eos: false,
         logprobs: None,
     };
-    (Request { prompt, kind, constraint: None, images: Vec::new(), sink: Box::new(move |e| { sink.lock().unwrap().push(e); true }) }, log)
+    (
+        Request {
+            prompt,
+            kind,
+            constraint: None,
+            images: Vec::new(),
+            sink: Box::new(move |e| {
+                sink.lock().unwrap().push(e);
+                true
+            }),
+        },
+        log,
+    )
 }
 
 fn tokens(log: &Log) -> Vec<u32> {
-    log.lock().unwrap().iter().filter_map(|e| if let Event::Token(t) = e { Some(*t) } else { None }).collect()
+    log.lock()
+        .unwrap()
+        .iter()
+        .filter_map(|e| {
+            if let Event::Token(t) = e {
+                Some(*t)
+            } else {
+                None
+            }
+        })
+        .collect()
 }
 
 fn finish(log: &Log) -> Option<FinishReason> {
-    log.lock().unwrap().iter().find_map(|e| if let Event::Finished(r) = e { Some(*r) } else { None })
+    log.lock().unwrap().iter().find_map(|e| {
+        if let Event::Finished(r) = e {
+            Some(*r)
+        } else {
+            None
+        }
+    })
 }
 
 fn run<M: Model>(engine: &mut Engine<M>) {
@@ -157,7 +238,9 @@ fn run<M: Model>(engine: &mut Engine<M>) {
 }
 
 fn prompt(seed: u32, len: usize) -> Vec<u32> {
-    (0..len as u32).map(|i| (i * 7 + seed * 13 + 1) % 90).collect()
+    (0..len as u32)
+        .map(|i| (i * 7 + seed * 13 + 1) % 90)
+        .collect()
 }
 
 #[test]
@@ -169,7 +252,11 @@ fn one_request_generates_and_stops_at_length() {
     run(&mut engine);
     let want = expected(&p, 6);
     assert_eq!(tokens(&log), want);
-    let reason = if want.last() == Some(&EOS) { FinishReason::Stop } else { FinishReason::Length };
+    let reason = if want.last() == Some(&EOS) {
+        FinishReason::Stop
+    } else {
+        FinishReason::Length
+    };
     assert_eq!(finish(&log), Some(reason));
     assert_eq!(engine.stats().blocks_used, 0);
 }
@@ -215,7 +302,14 @@ fn stop_tokens_min_tokens_and_ignore_eos() {
     let stop_at = want[2];
     let mut engine = Engine::new(Fake::new(32, 4, 64, 8), [EOS]);
     let (mut r, log) = request(p.clone(), 10);
-    r.kind = RequestKind::Generate { params: SamplingParams::greedy(), max_tokens: 10, min_tokens: 0, stop_tokens: vec![stop_at], ignore_eos: false, logprobs: None };
+    r.kind = RequestKind::Generate {
+        params: SamplingParams::greedy(),
+        max_tokens: 10,
+        min_tokens: 0,
+        stop_tokens: vec![stop_at],
+        ignore_eos: false,
+        logprobs: None,
+    };
     engine.add(r);
     run(&mut engine);
     let first = want.iter().position(|&t| t == stop_at).unwrap();
@@ -224,7 +318,14 @@ fn stop_tokens_min_tokens_and_ignore_eos() {
 
     // min_tokens keeps going past the stop token.
     let (mut r, log) = request(p, 10);
-    r.kind = RequestKind::Generate { params: SamplingParams::greedy(), max_tokens: 10, min_tokens: first + 2, stop_tokens: vec![stop_at], ignore_eos: true, logprobs: None };
+    r.kind = RequestKind::Generate {
+        params: SamplingParams::greedy(),
+        max_tokens: 10,
+        min_tokens: first + 2,
+        stop_tokens: vec![stop_at],
+        ignore_eos: true,
+        logprobs: None,
+    };
     engine.add(r);
     run(&mut engine);
     let got = tokens(&log);
@@ -236,7 +337,14 @@ fn stop_tokens_min_tokens_and_ignore_eos() {
     let p = prompt(3, 4);
     let mut eos_engine = Engine::new(Fake::new(32, 4, 64, 8), [stop_at]);
     let (mut r, log) = request(p, 10);
-    r.kind = RequestKind::Generate { params: SamplingParams::greedy(), max_tokens: 10, min_tokens: first + 2, stop_tokens: Vec::new(), ignore_eos: false, logprobs: None };
+    r.kind = RequestKind::Generate {
+        params: SamplingParams::greedy(),
+        max_tokens: 10,
+        min_tokens: first + 2,
+        stop_tokens: Vec::new(),
+        ignore_eos: false,
+        logprobs: None,
+    };
     eos_engine.add(r);
     run(&mut eos_engine);
     let got = tokens(&log);
@@ -249,16 +357,31 @@ fn embeddings_and_aborts() {
     let p = prompt(4, 9);
     let log: Log = Arc::default();
     let sink = log.clone();
-    engine.add(Request { prompt: p.clone(), kind: RequestKind::Embed, constraint: None, images: Vec::new(), sink: Box::new(move |e| { sink.lock().unwrap().push(e); true }) });
+    engine.add(Request {
+        prompt: p.clone(),
+        kind: RequestKind::Embed,
+        constraint: None,
+        images: Vec::new(),
+        sink: Box::new(move |e| {
+            sink.lock().unwrap().push(e);
+            true
+        }),
+    });
     // A request whose client goes away after the first token.
     let gone: Log = Arc::default();
     let sink = gone.clone();
     let (mut r, _) = request(prompt(5, 3), 50);
-    r.sink = Box::new(move |e| { sink.lock().unwrap().push(e); false });
+    r.sink = Box::new(move |e| {
+        sink.lock().unwrap().push(e);
+        false
+    });
     engine.add(r);
     run(&mut engine);
     let sum: u32 = p.iter().sum();
-    assert_eq!(log.lock().unwrap()[0], Event::Embedding(vec![sum as f32, 0.0]));
+    assert_eq!(
+        log.lock().unwrap()[0],
+        Event::Embedding(vec![sum as f32, 0.0])
+    );
     assert_eq!(finish(&log), Some(FinishReason::Done));
     assert_eq!(tokens(&gone).len(), 1);
     assert_eq!(engine.stats().blocks_used, 0);
@@ -270,7 +393,10 @@ fn bad_requests_get_errors() {
     for p in [vec![], vec![1; 64], vec![500]] {
         let (r, log) = request(p, 4);
         engine.add(r);
-        assert!(matches!(log.lock().unwrap()[0], Event::Error(ErrorKind::Request, _)));
+        assert!(matches!(
+            log.lock().unwrap()[0],
+            Event::Error(ErrorKind::Request, _)
+        ));
     }
     assert!(!engine.has_work());
 }
@@ -317,7 +443,11 @@ fn prefix_cache_reuses_blocks_and_keeps_outputs() {
     run(&mut engine);
     assert_eq!(tokens(&log), expected(&other, 6));
     assert_eq!(engine.stats().prefix_hits, 28);
-    assert_eq!(engine.stats().blocks_used, 0, "every block is back (idle cached blocks count as free)");
+    assert_eq!(
+        engine.stats().blocks_used,
+        0,
+        "every block is back (idle cached blocks count as free)"
+    );
 }
 
 #[test]
@@ -359,7 +489,10 @@ fn prefix_cache_survives_eviction_pressure() {
     engine.add(r);
     run(&mut engine);
     assert_eq!(tokens(&log), expected(&last, 5));
-    assert_eq!(engine.stats().prefix_hits - before, ((last.len() - 1) / 4 * 4) as u64);
+    assert_eq!(
+        engine.stats().prefix_hits - before,
+        ((last.len() - 1) / 4 * 4) as u64
+    );
 }
 
 #[test]
@@ -379,29 +512,64 @@ fn prefix_cache_can_be_off() {
 /// prefix cache, even when prompts share a prefix and the budget is tight.
 #[test]
 fn non_causal_models_get_whole_prompts() {
-    let model = Fake { causal: false, ..Fake::new(64, 4, 12, 8) };
+    let model = Fake {
+        causal: false,
+        ..Fake::new(64, 4, 12, 8)
+    };
     let mut engine = Engine::new(model, [EOS]);
     let events = Arc::new(Mutex::new(Vec::new()));
-    let prompts: Vec<Vec<u32>> = (0..5).map(|i| vec![5, 6, 7, 8, 9, 10, 11, 20 + i]).collect();
+    let prompts: Vec<Vec<u32>> = (0..5)
+        .map(|i| vec![5, 6, 7, 8, 9, 10, 11, 20 + i])
+        .collect();
     for (i, p) in prompts.iter().enumerate() {
         let sink = events.clone();
-        engine.add(Request { prompt: p.clone(), kind: RequestKind::Embed, constraint: None, images: Vec::new(), sink: Box::new(move |e| { sink.lock().unwrap().push((i, e)); true }) });
+        engine.add(Request {
+            prompt: p.clone(),
+            kind: RequestKind::Embed,
+            constraint: None,
+            images: Vec::new(),
+            sink: Box::new(move |e| {
+                sink.lock().unwrap().push((i, e));
+                true
+            }),
+        });
     }
     // Longer than a pass: refused up front.
     let sink = events.clone();
-    engine.add(Request { prompt: vec![5; 13], kind: RequestKind::Embed, constraint: None, images: Vec::new(), sink: Box::new(move |e| { sink.lock().unwrap().push((99, e)); true }) });
+    engine.add(Request {
+        prompt: vec![5; 13],
+        kind: RequestKind::Embed,
+        constraint: None,
+        images: Vec::new(),
+        sink: Box::new(move |e| {
+            sink.lock().unwrap().push((99, e));
+            true
+        }),
+    });
     while engine.step() > 0 {}
     let events = events.lock().unwrap();
     for i in 0..5 {
-        assert!(events.iter().any(|(j, e)| *j == i && matches!(e, Event::Embedding(_))), "prompt {i}");
+        assert!(
+            events
+                .iter()
+                .any(|(j, e)| *j == i && matches!(e, Event::Embedding(_))),
+            "prompt {i}"
+        );
     }
-    assert!(events.iter().any(|(j, e)| *j == 99 && matches!(e, Event::Error(..))));
+    assert!(
+        events
+            .iter()
+            .any(|(j, e)| *j == 99 && matches!(e, Event::Error(..)))
+    );
     assert_eq!(engine.stats().prefix_hits, 0);
 }
 
 #[test]
 fn recurrent_models_hold_a_state_slot_and_skip_the_prefix_cache() {
-    let model = Fake { recurrent: true, ..Fake::new(14, 4, 16, 6) };
+    let model = Fake {
+        recurrent: true,
+        ..Fake::new(14, 4, 16, 6)
+    };
     let mut engine = Engine::new(model, [EOS]);
     let mut logs = Vec::new();
     // Shared prefixes (cache hits on a causal model) and preemptions from the small pool.
@@ -426,15 +594,33 @@ fn recurrent_models_hold_a_state_slot_and_skip_the_prefix_cache() {
 struct Lost(Fake);
 
 impl Model for Lost {
-    fn forward(&self, _batch: &Batch) -> Result<BatchOutput, String> { Err("gpu: device lost".into()) }
-    fn num_blocks(&self) -> u32 { self.0.blocks }
-    fn block_size(&self) -> u32 { self.0.block_size }
-    fn max_model_len(&self) -> u32 { self.0.max_len }
-    fn max_batch_tokens(&self) -> u32 { self.0.batch_tokens }
-    fn max_seqs(&self) -> u32 { self.0.seqs }
-    fn vocab_size(&self) -> usize { VOCAB }
-    fn hidden_size(&self) -> usize { 2 }
-    fn device_lost(&self) -> bool { true }
+    fn forward(&self, _batch: &Batch) -> Result<BatchOutput, String> {
+        Err("gpu: device lost".into())
+    }
+    fn num_blocks(&self) -> u32 {
+        self.0.blocks
+    }
+    fn block_size(&self) -> u32 {
+        self.0.block_size
+    }
+    fn max_model_len(&self) -> u32 {
+        self.0.max_len
+    }
+    fn max_batch_tokens(&self) -> u32 {
+        self.0.batch_tokens
+    }
+    fn max_seqs(&self) -> u32 {
+        self.0.seqs
+    }
+    fn vocab_size(&self) -> usize {
+        VOCAB
+    }
+    fn hidden_size(&self) -> usize {
+        2
+    }
+    fn device_lost(&self) -> bool {
+        true
+    }
 }
 
 #[test]
@@ -448,22 +634,37 @@ fn a_lost_device_fails_everything_and_stops_the_engine() {
     assert!(engine.fatal().is_some());
     assert!(!engine.has_work());
     for log in [&log_a, &log_b] {
-        assert!(log.lock().unwrap().iter().any(|e| matches!(e, Event::Error(ErrorKind::Unavailable, _))));
+        assert!(
+            log.lock()
+                .unwrap()
+                .iter()
+                .any(|e| matches!(e, Event::Error(ErrorKind::Unavailable, _)))
+        );
     }
     // New requests are refused at once.
     let (c, log_c) = request(prompt(4, 3), 5);
     engine.add(c);
-    assert!(matches!(log_c.lock().unwrap()[..], [Event::Error(ErrorKind::Unavailable, _)]));
+    assert!(matches!(
+        log_c.lock().unwrap()[..],
+        [Event::Error(ErrorKind::Unavailable, _)]
+    ));
 
     // On a handle, the hook runs and the thread stops.
     let (tx, rx) = std::sync::mpsc::channel();
     let handle = EngineHandle::spawn_with(
         Engine::new(Lost(Fake::new(32, 4, 4, 1)), [EOS]),
-        HandleOptions { max_pending: 0, on_fatal: Some(Box::new(move |why| tx.send(why.to_string()).unwrap())) },
+        HandleOptions {
+            max_pending: 0,
+            on_fatal: Some(Box::new(move |why| tx.send(why.to_string()).unwrap())),
+        },
     );
     let (r, _log) = request(prompt(4, 1), 5);
     handle.submit(r).unwrap();
-    assert!(rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap().contains("device lost"));
+    assert!(
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap()
+            .contains("device lost")
+    );
     for _ in 0..500 {
         if handle.stopped() {
             break;
@@ -482,7 +683,10 @@ fn a_lost_device_fails_everything_and_stops_the_engine() {
 fn the_handle_caps_pending_requests() {
     let handle = EngineHandle::spawn_with(
         Engine::new(Fake::new(64, 4, 64, 8), [EOS]),
-        HandleOptions { max_pending: 2, on_fatal: None },
+        HandleOptions {
+            max_pending: 2,
+            on_fatal: None,
+        },
     );
     // Sinks wait on a gate, so both requests stay pending until it opens.
     let gate = Arc::new(Mutex::new(()));
@@ -512,7 +716,10 @@ fn the_handle_caps_pending_requests() {
     assert_eq!(handle.pending(), 0);
     assert!(handle.has_room(2));
     for log in &logs {
-        assert!(matches!(log.lock().unwrap().last(), Some(Event::Finished(_))));
+        assert!(matches!(
+            log.lock().unwrap().last(),
+            Some(Event::Finished(_))
+        ));
     }
 }
 
@@ -525,7 +732,10 @@ fn requests_longer_than_the_pool_are_refused() {
     let (r, log) = request(prompt(1, 10), 40);
     engine.add(r);
     let first = log.lock().unwrap()[0].clone();
-    assert!(matches!(&first, Event::Error(ErrorKind::Request, m) if m.contains("KV blocks")), "{first:?}");
+    assert!(
+        matches!(&first, Event::Error(ErrorKind::Request, m) if m.contains("KV blocks")),
+        "{first:?}"
+    );
     let (r, log) = request(prompt(1, 10), 10);
     engine.add(r);
     run(&mut engine);
@@ -552,12 +762,27 @@ fn a_panicking_sampler_fails_its_sequence() {
     engine.add(r);
     run(&mut engine);
     let events = log.lock().unwrap();
-    assert!(matches!(events.last(), Some(Event::Error(ErrorKind::Internal, _))), "{events:?}");
+    assert!(
+        matches!(events.last(), Some(Event::Error(ErrorKind::Internal, _))),
+        "{events:?}"
+    );
 }
 
-fn generate(prompt: Vec<u32>, max_tokens: usize, params: SamplingParams, logprobs: Option<usize>) -> (Request, Log) {
+fn generate(
+    prompt: Vec<u32>,
+    max_tokens: usize,
+    params: SamplingParams,
+    logprobs: Option<usize>,
+) -> (Request, Log) {
     let (mut r, log) = request(prompt, max_tokens);
-    r.kind = RequestKind::Generate { params, max_tokens, min_tokens: 0, stop_tokens: vec![], ignore_eos: true, logprobs };
+    r.kind = RequestKind::Generate {
+        params,
+        max_tokens,
+        min_tokens: 0,
+        stop_tokens: vec![],
+        ignore_eos: true,
+        logprobs,
+    };
     (r, log)
 }
 
@@ -581,14 +806,24 @@ fn logprobs_come_before_their_tokens() {
             assert!((f64::from(lp.logprob) - (1.0 - lse)).abs() < 1e-5);
             assert_eq!(lp.top.len(), 2);
             assert_eq!(lp.top[0].0, *t);
-            assert_eq!(lp.top[1].0, u32::from(*t == 0), "runner-up: the lowest other id");
+            assert_eq!(
+                lp.top[1].0,
+                u32::from(*t == 0),
+                "runner-up: the lowest other id"
+            );
             assert!((f64::from(lp.top[1].1) + lse).abs() < 1e-5);
             n += 1;
         }
     }
     assert_eq!(n, 5);
     assert_eq!(tokens(&log), want);
-    assert_eq!(events.iter().filter(|e| matches!(e, Event::Logprob(_))).count(), 5);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e, Event::Logprob(_)))
+            .count(),
+        5
+    );
 }
 
 /// Penalties reach the sampler with the prompt and the generated tokens as "seen": a presence
@@ -599,7 +834,10 @@ fn presence_penalty_counts_prompt_and_output() {
     let mut engine = Engine::new(Fake::new(64, 4, 32, 4), vec![EOS]);
     // Sum 10: the model's first token, 10, is already in the prompt.
     let p = vec![10, 0];
-    let params = SamplingParams { presence_penalty: 2.0, ..SamplingParams::greedy() };
+    let params = SamplingParams {
+        presence_penalty: 2.0,
+        ..SamplingParams::greedy()
+    };
     let (r, log) = generate(p.clone(), 8, params, None);
     engine.add(r);
     run(&mut engine);
@@ -607,7 +845,11 @@ fn presence_penalty_counts_prompt_and_output() {
     let mut want = Vec::new();
     for _ in 0..8 {
         let target = (seen.iter().map(|&t| u64::from(t)).sum::<u64>() % VOCAB as u64) as u32;
-        let next = if seen.contains(&target) { (0..VOCAB as u32).find(|t| !seen.contains(t)).unwrap() } else { target };
+        let next = if seen.contains(&target) {
+            (0..VOCAB as u32).find(|t| !seen.contains(t)).unwrap()
+        } else {
+            target
+        };
         want.push(next);
         seen.push(next);
     }
@@ -627,30 +869,68 @@ impl Model for WithImage {
     fn forward(&self, batch: &Batch) -> Result<BatchOutput, String> {
         if !batch.rope3.is_empty() {
             assert_eq!(batch.rope3.len(), batch.rows.len());
-            self.rope3.lock().unwrap().extend(batch.rows.iter().zip(&batch.rope3).map(|(r, p)| (r.position, *p)));
+            self.rope3.lock().unwrap().extend(
+                batch
+                    .rows
+                    .iter()
+                    .zip(&batch.rope3)
+                    .map(|(r, p)| (r.position, *p)),
+            );
         }
         for (first, values) in &batch.embeds {
             for (k, chunk) in values.chunks(2).enumerate() {
                 let row = &batch.rows[*first as usize + k];
-                self.embeds.lock().unwrap().push((row.position, chunk.to_vec()));
+                self.embeds
+                    .lock()
+                    .unwrap()
+                    .push((row.position, chunk.to_vec()));
             }
         }
         self.inner.forward(batch)
     }
-    fn prepare_images(&self, prompt: &[u32], images: &[bellows_model::vision::VisionInput]) -> Result<bellows_model::vision::ImagePrompt, String> {
+    fn prepare_images(
+        &self,
+        prompt: &[u32],
+        images: &[bellows_model::vision::VisionInput],
+    ) -> Result<bellows_model::vision::ImagePrompt, String> {
         assert_eq!(images.len(), 1);
         // Rows 3..8 are the image; text positions are (p, p+100, p+200), then p + 5 after the prompt.
-        let embeds = vec![(3, (3..8).flat_map(|p| [p as f32 * 10.0, p as f32 * 10.0 + 1.0]).collect())];
-        let positions = (0..prompt.len() as u32).map(|p| [p, p + 100, p + 200]).collect();
-        Ok(bellows_model::vision::ImagePrompt { embeds, positions, delta: 5 })
+        let embeds = vec![(
+            3,
+            (3..8)
+                .flat_map(|p| [p as f32 * 10.0, p as f32 * 10.0 + 1.0])
+                .collect(),
+        )];
+        let positions = (0..prompt.len() as u32)
+            .map(|p| [p, p + 100, p + 200])
+            .collect();
+        Ok(bellows_model::vision::ImagePrompt {
+            embeds,
+            positions,
+            delta: 5,
+        })
     }
-    fn num_blocks(&self) -> u32 { self.inner.blocks }
-    fn block_size(&self) -> u32 { self.inner.block_size }
-    fn max_model_len(&self) -> u32 { self.inner.max_len }
-    fn max_batch_tokens(&self) -> u32 { self.inner.batch_tokens }
-    fn max_seqs(&self) -> u32 { self.inner.seqs }
-    fn vocab_size(&self) -> usize { VOCAB }
-    fn hidden_size(&self) -> usize { 2 }
+    fn num_blocks(&self) -> u32 {
+        self.inner.blocks
+    }
+    fn block_size(&self) -> u32 {
+        self.inner.block_size
+    }
+    fn max_model_len(&self) -> u32 {
+        self.inner.max_len
+    }
+    fn max_batch_tokens(&self) -> u32 {
+        self.inner.batch_tokens
+    }
+    fn max_seqs(&self) -> u32 {
+        self.inner.seqs
+    }
+    fn vocab_size(&self) -> usize {
+        VOCAB
+    }
+    fn hidden_size(&self) -> usize {
+        2
+    }
 }
 
 /// Image embeddings land on their rows even when the prompt is cut into chunks (4 rows per
@@ -658,24 +938,37 @@ impl Model for WithImage {
 /// tokens continue at `p + delta`.
 #[test]
 fn image_embeddings_follow_prefill_chunks() {
-    let model = WithImage { inner: Fake::new(64, 4, 4, 2), embeds: Mutex::default(), rope3: Mutex::default() };
+    let model = WithImage {
+        inner: Fake::new(64, 4, 4, 2),
+        embeds: Mutex::default(),
+        rope3: Mutex::default(),
+    };
     let mut engine = Engine::new(model, vec![EOS]);
     let p = prompt(2, 11);
     let (mut r, log) = generate(p.clone(), 3, SamplingParams::greedy(), None);
-    r.images = vec![bellows_model::vision::VisionInput { patches: vec![0.0; 4], grid: [1, 2, 2] }];
+    r.images = vec![bellows_model::vision::VisionInput {
+        patches: vec![0.0; 4],
+        grid: [1, 2, 2],
+    }];
     engine.add(r);
     run(&mut engine);
     assert_eq!(tokens(&log), expected(&p, 3));
     let model = engine.model();
     let mut embeds = model.embeds.lock().unwrap().clone();
     embeds.sort_by_key(|e| e.0);
-    let want: Vec<(u32, Vec<f32>)> = (3..8).map(|p| (p, vec![p as f32 * 10.0, p as f32 * 10.0 + 1.0])).collect();
+    let want: Vec<(u32, Vec<f32>)> = (3..8)
+        .map(|p| (p, vec![p as f32 * 10.0, p as f32 * 10.0 + 1.0]))
+        .collect();
     assert_eq!(embeds, want);
     let rope3 = model.rope3.lock().unwrap().clone();
     // 11 prompt rows, then the 2 generated tokens that are fed back.
     assert_eq!(rope3.len(), 13);
     for (pos, r3) in rope3 {
-        let want = if pos < 11 { [pos, pos + 100, pos + 200] } else { [pos + 5; 3] };
+        let want = if pos < 11 {
+            [pos, pos + 100, pos + 200]
+        } else {
+            [pos + 5; 3]
+        };
         assert_eq!(r3, want, "position {pos}");
     }
 }
@@ -685,10 +978,15 @@ fn image_embeddings_follow_prefill_chunks() {
 fn images_for_a_text_model_are_a_request_error() {
     let mut engine = Engine::new(Fake::new(64, 4, 32, 4), vec![EOS]);
     let (mut r, log) = request(prompt(0, 5), 2);
-    r.images = vec![bellows_model::vision::VisionInput { patches: vec![0.0; 4], grid: [1, 2, 2] }];
+    r.images = vec![bellows_model::vision::VisionInput {
+        patches: vec![0.0; 4],
+        grid: [1, 2, 2],
+    }];
     engine.add(r);
     run(&mut engine);
-    assert!(matches!(&log.lock().unwrap()[..], [Event::Error(ErrorKind::Request, m)] if m.contains("takes no images")));
+    assert!(
+        matches!(&log.lock().unwrap()[..], [Event::Error(ErrorKind::Request, m)] if m.contains("takes no images"))
+    );
 }
 
 /// A fake whose first forward fails without losing the device.
@@ -701,24 +999,43 @@ impl Model for FailsOnce {
         }
         self.0.forward(batch)
     }
-    fn num_blocks(&self) -> u32 { self.0.blocks }
-    fn block_size(&self) -> u32 { self.0.block_size }
-    fn max_model_len(&self) -> u32 { self.0.max_len }
-    fn max_batch_tokens(&self) -> u32 { self.0.batch_tokens }
-    fn max_seqs(&self) -> u32 { self.0.seqs }
-    fn vocab_size(&self) -> usize { VOCAB }
-    fn hidden_size(&self) -> usize { 2 }
+    fn num_blocks(&self) -> u32 {
+        self.0.blocks
+    }
+    fn block_size(&self) -> u32 {
+        self.0.block_size
+    }
+    fn max_model_len(&self) -> u32 {
+        self.0.max_len
+    }
+    fn max_batch_tokens(&self) -> u32 {
+        self.0.batch_tokens
+    }
+    fn max_seqs(&self) -> u32 {
+        self.0.seqs
+    }
+    fn vocab_size(&self) -> usize {
+        VOCAB
+    }
+    fn hidden_size(&self) -> usize {
+        2
+    }
 }
 
 /// A failed forward pass without a lost device fails only the sequences in that pass, as an
 /// internal error; the engine keeps serving.
 #[test]
 fn a_forward_error_fails_its_batch_and_the_engine_goes_on() {
-    let mut engine = Engine::new(FailsOnce(Fake::new(64, 4, 32, 4), Mutex::new(true)), vec![EOS]);
+    let mut engine = Engine::new(
+        FailsOnce(Fake::new(64, 4, 32, 4), Mutex::new(true)),
+        vec![EOS],
+    );
     let (a, log_a) = request(prompt(1, 5), 3);
     engine.add(a);
     run(&mut engine);
-    assert!(matches!(&log_a.lock().unwrap()[..], [Event::Error(ErrorKind::Internal, m)] if m == "forward pass failed: out of memory"));
+    assert!(
+        matches!(&log_a.lock().unwrap()[..], [Event::Error(ErrorKind::Internal, m)] if m == "forward pass failed: out of memory")
+    );
     let p = prompt(2, 5);
     let (b, log_b) = request(p.clone(), 3);
     engine.add(b);

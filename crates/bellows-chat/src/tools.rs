@@ -11,7 +11,7 @@ use quench_serde::Value;
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToolCall {
     pub name: String,
-    /// The arguments as JSON text (OpenAI sends them as a string).
+    /// The arguments as JSON text (`OpenAI` sends them as a string).
     pub arguments: String,
 }
 
@@ -25,7 +25,7 @@ pub fn parse_hermes(text: &str) -> (String, Vec<ToolCall>) {
 }
 
 /// Splits a finished completion into its text content and tool calls. `tools` are the
-/// request's OpenAI tool definitions; they type the parameters of XML-form calls. A block that
+/// request's `OpenAI` tool definitions; they type the parameters of XML-form calls. A block that
 /// does not parse stays in the content (as vLLM's parsers do). Whitespace around a call
 /// collapses: the run after a call is dropped, and a run at the very start or end of the
 /// output is dropped once there is a call (see [`ToolStream`], which this runs).
@@ -81,11 +81,17 @@ fn parse_xml_call(body: &str, tools: &[Value]) -> Option<ToolCall> {
         // The model writes the value on its own lines: drop one leading and trailing newline.
         let raw = raw.strip_prefix('\n').unwrap_or(raw);
         let raw = raw.strip_suffix('\n').unwrap_or(raw);
-        let kind = schema.and_then(|s| s.get(key.trim())).and_then(|p| p.get("type")).and_then(Value::as_str);
+        let kind = schema
+            .and_then(|s| s.get(key.trim()))
+            .and_then(|p| p.get("type"))
+            .and_then(Value::as_str);
         args.insert(key.trim().to_string(), xml_value(raw, kind));
         rest = &after[end + "</parameter>".len()..];
     }
-    Some(ToolCall { name: name.to_string(), arguments: crate::json::python_dumps(&Value::Object(args), None) })
+    Some(ToolCall {
+        name: name.to_string(),
+        arguments: crate::json::python_dumps(&Value::Object(args), None),
+    })
 }
 
 /// A parameter value by its schema type: strings (and unknown parameters) as text, anything
@@ -119,7 +125,10 @@ pub struct ToolStream {
 impl ToolStream {
     /// A stream that types XML-form parameters by `tools` (the request's tool definitions).
     pub fn new(tools: Vec<Value>) -> Self {
-        Self { tools, ..Self::default() }
+        Self {
+            tools,
+            ..Self::default()
+        }
     }
 
     /// Plain text: whitespace held, the rest sent after the held whitespace.
@@ -158,7 +167,9 @@ impl ToolStream {
         let mut out = String::new();
         loop {
             if self.in_call {
-                let Some(end) = self.buffer[OPEN.len()..].find(CLOSE) else { return out };
+                let Some(end) = self.buffer[OPEN.len()..].find(CLOSE) else {
+                    return out;
+                };
                 let body = self.buffer[OPEN.len()..OPEN.len() + end].to_string();
                 self.buffer.drain(..OPEN.len() + end + CLOSE.len());
                 self.in_call = false;
@@ -171,7 +182,10 @@ impl ToolStream {
                 self.in_call = true;
                 continue;
             }
-            let keep = (1..OPEN.len()).rev().find(|&n| self.buffer.ends_with(&OPEN[..n])).unwrap_or(0);
+            let keep = (1..OPEN.len())
+                .rev()
+                .find(|&n| self.buffer.ends_with(&OPEN[..n]))
+                .unwrap_or(0);
             let cut = self.buffer.len() - keep;
             let ready: String = self.buffer.drain(..cut).collect();
             self.text(&ready, &mut out);

@@ -89,7 +89,10 @@ pub struct Request {
 
 impl std::fmt::Debug for Request {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Request").field("prompt", &self.prompt.len()).field("kind", &self.kind).finish_non_exhaustive()
+        f.debug_struct("Request")
+            .field("prompt", &self.prompt.len())
+            .field("kind", &self.kind)
+            .finish_non_exhaustive()
     }
 }
 
@@ -146,7 +149,9 @@ pub struct Engine<M: Model> {
 
 impl<M: Model> std::fmt::Debug for Engine<M> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Engine").field("stats", &self.stats()).finish_non_exhaustive()
+        f.debug_struct("Engine")
+            .field("stats", &self.stats())
+            .finish_non_exhaustive()
     }
 }
 
@@ -156,8 +161,15 @@ impl<M: Model> Engine<M> {
         Self::with_prefix_caching(model, eos, true)
     }
 
-    pub fn with_prefix_caching(model: M, eos: impl IntoIterator<Item = u32>, caching: bool) -> Self {
-        let blocks = BlockAllocator::new(model.num_blocks(), caching && model.causal() && !model.recurrent());
+    pub fn with_prefix_caching(
+        model: M,
+        eos: impl IntoIterator<Item = u32>,
+        caching: bool,
+    ) -> Self {
+        let blocks = BlockAllocator::new(
+            model.num_blocks(),
+            caching && model.causal() && !model.recurrent(),
+        );
         let states = (0..model.max_seqs()).rev().collect();
         Self {
             states,
@@ -201,20 +213,27 @@ impl<M: Model> Engine<M> {
         let limit = match request.kind {
             RequestKind::Generate { .. } => max_len.saturating_sub(1),
             // Not causal: the whole prompt goes in one pass.
-            RequestKind::Embed if !self.model.causal() => max_len.min(self.model.max_batch_tokens() as usize),
+            RequestKind::Embed if !self.model.causal() => {
+                max_len.min(self.model.max_batch_tokens() as usize)
+            }
             RequestKind::Embed => max_len,
         };
         // The longest the sequence can grow; its blocks must exist, or it would wait forever for
         // a block once nothing is left to preempt.
         let longest = match &request.kind {
-            RequestKind::Generate { max_tokens, .. } => (request.prompt.len().saturating_add(*max_tokens)).min(max_len),
+            RequestKind::Generate { max_tokens, .. } => {
+                (request.prompt.len().saturating_add(*max_tokens)).min(max_len)
+            }
             RequestKind::Embed => request.prompt.len(),
         };
         let blocks_needed = longest.div_ceil(self.model.block_size().max(1) as usize);
         let err = if request.prompt.is_empty() {
             Some("the prompt is empty".to_string())
         } else if request.prompt.len() > limit {
-            Some(format!("the prompt has {} tokens; this model allows {limit}", request.prompt.len()))
+            Some(format!(
+                "the prompt has {} tokens; this model allows {limit}",
+                request.prompt.len()
+            ))
         } else if blocks_needed > self.blocks.total() as usize {
             Some(format!(
                 "the request can grow to {longest} tokens ({blocks_needed} KV blocks); the cache has {} blocks",
@@ -222,7 +241,11 @@ impl<M: Model> Engine<M> {
             ))
         } else {
             let vocab = self.model.vocab_size();
-            request.prompt.iter().find(|&&t| t as usize >= vocab).map(|t| format!("token {t} is outside the vocabulary"))
+            request
+                .prompt
+                .iter()
+                .find(|&&t| t as usize >= vocab)
+                .map(|t| format!("token {t} is outside the vocabulary"))
         };
         if let Some(e) = err {
             (request.sink)(Event::Error(ErrorKind::Request, e));
@@ -286,10 +309,14 @@ impl<M: Model> Engine<M> {
         while i < self.running.len() && budget > 0 {
             let seq = &self.running[i];
             let n = (seq.tokens.len() - seq.computed).min(budget);
-            let need = self.blocks_for(seq.computed + n).saturating_sub(seq.blocks.len());
+            let need = self
+                .blocks_for(seq.computed + n)
+                .saturating_sub(seq.blocks.len());
             if need as u32 > self.blocks.free() {
                 // Out of blocks: free the newest other sequence, or wait if this is the only one.
-                let Some(victim) = self.preempt_newest(i) else { break };
+                let Some(victim) = self.preempt_newest(i) else {
+                    break;
+                };
                 if let Some(pos) = plan.iter().position(|p| p.0 == victim) {
                     budget += plan.remove(pos).1;
                 }
@@ -310,7 +337,9 @@ impl<M: Model> Engine<M> {
             i += 1;
         }
         while budget > 0 && self.running.len() < self.model.max_seqs() as usize {
-            let Some(mut seq) = self.waiting.pop_front() else { break };
+            let Some(mut seq) = self.waiting.pop_front() else {
+                break;
+            };
             let hits = self.cached_prefix(&mut seq);
             if !self.model.causal() && seq.tokens.len() > budget {
                 // Whole prompts only; it waits for a pass with room.
@@ -331,7 +360,10 @@ impl<M: Model> Engine<M> {
             let new = self.blocks.take(need).unwrap_or_default();
             seq.blocks.extend(new);
             // Fewer than max_seqs are running, so a slot is free.
-            seq.state = self.states.pop().unwrap_or_else(|| unreachable!("state slots run out"));
+            seq.state = self
+                .states
+                .pop()
+                .unwrap_or_else(|| unreachable!("state slots run out"));
             self.running.push(seq);
             plan.push((self.running.len() - 1, n));
             budget -= n;
@@ -348,7 +380,9 @@ impl<M: Model> Engine<M> {
         let bs = self.model.block_size() as usize;
         for chunk in seq.tokens[..seq.tokens.len() - 1].chunks_exact(bs) {
             let hash = block_hash(seq.hashes.last().copied(), chunk);
-            let Some(b) = self.blocks.lookup(hash) else { break };
+            let Some(b) = self.blocks.lookup(hash) else {
+                break;
+            };
             seq.blocks.push(b);
             seq.hashes.push(hash);
         }
@@ -364,7 +398,10 @@ impl<M: Model> Engine<M> {
         }
         while seq.hashes.len() < seq.computed / bs {
             let b = seq.hashes.len();
-            let hash = block_hash(seq.hashes.last().copied(), &seq.tokens[b * bs..(b + 1) * bs]);
+            let hash = block_hash(
+                seq.hashes.last().copied(),
+                &seq.tokens[b * bs..(b + 1) * bs],
+            );
             blocks.register(seq.blocks[b], hash);
             seq.hashes.push(hash);
         }
@@ -381,23 +418,36 @@ impl<M: Model> Engine<M> {
             let first_row = batch.rows.len();
             let (from, to) = (seq.computed, seq.computed + n);
             for p in from..to {
-                batch.rows.push(Row { token: seq.tokens[p], position: p as u32, seq: slot as u32 });
+                batch.rows.push(Row {
+                    token: seq.tokens[p],
+                    position: p as u32,
+                    seq: slot as u32,
+                });
                 if multimodal {
-                    batch.rope3.push(seq.mm.as_ref().map_or([p as u32; 3], |mm| mm.position(p)));
+                    batch
+                        .rope3
+                        .push(seq.mm.as_ref().map_or([p as u32; 3], |mm| mm.position(p)));
                 }
             }
             if let Some(mm) = &seq.mm {
                 for (f, e) in &mm.embeds {
                     let (lo, hi) = ((*f).max(from), (f + e.len() / hidden).min(to));
                     if lo < hi {
-                        batch.embeds.push(((first_row + lo - from) as u32, e[(lo - f) * hidden..(hi - f) * hidden].to_vec()));
+                        batch.embeds.push((
+                            (first_row + lo - from) as u32,
+                            e[(lo - f) * hidden..(hi - f) * hidden].to_vec(),
+                        ));
                     }
                 }
             }
             batch.tables.push(seq.blocks.clone());
             batch.states.push(seq.state);
             if seq.computed + n == seq.tokens.len() {
-                let kind = if seq.sampler.is_some() { Output::Logits } else { Output::Hidden };
+                let kind = if seq.sampler.is_some() {
+                    Output::Logits
+                } else {
+                    Output::Hidden
+                };
                 output_of.push(Some(batch.outputs.len()));
                 batch.outputs.push((batch.rows.len() as u32 - 1, kind));
             } else {
@@ -408,16 +458,22 @@ impl<M: Model> Engine<M> {
     }
 
     /// One forward pass. Returns the number of tokens computed (0 when idle).
+    #[allow(clippy::too_many_lines)]
     pub fn step(&mut self) -> usize {
         let plan = self.schedule();
         if plan.is_empty() {
             if let Some(seq) = self.waiting.front()
                 && self.running.is_empty()
-                && self.blocks_for(seq.tokens.len().min(self.model.max_batch_tokens() as usize)) as u32 > self.blocks.total()
+                && self.blocks_for(seq.tokens.len().min(self.model.max_batch_tokens() as usize))
+                    as u32
+                    > self.blocks.total()
             {
                 // Can never fit; should have been refused by `add`.
                 let mut seq = self.waiting.pop_front().unwrap_or_else(|| unreachable!());
-                (seq.sink)(Event::Error(ErrorKind::Request, "the request does not fit in the KV cache".into()));
+                (seq.sink)(Event::Error(
+                    ErrorKind::Request,
+                    "the request does not fit in the KV cache".into(),
+                ));
             }
             return 0;
         }
@@ -426,7 +482,11 @@ impl<M: Model> Engine<M> {
         let out = match self.model.forward(&batch) {
             Ok(out) => out,
             Err(e) => {
-                let kind = if self.model.device_lost() { ErrorKind::Unavailable } else { ErrorKind::Internal };
+                let kind = if self.model.device_lost() {
+                    ErrorKind::Unavailable
+                } else {
+                    ErrorKind::Internal
+                };
                 for &(i, _) in &plan {
                     (self.running[i].sink)(Event::Error(kind, format!("forward pass failed: {e}")));
                 }
@@ -474,7 +534,10 @@ impl<M: Model> Engine<M> {
 
         let mut done: Vec<usize> = Vec::new();
         for &i in &lost {
-            let _ = (self.running[i].sink)(Event::Error(ErrorKind::Internal, "sampling failed (the sampler panicked)".into()));
+            let _ = (self.running[i].sink)(Event::Error(
+                ErrorKind::Internal,
+                "sampling failed (the sampler panicked)".into(),
+            ));
             done.push(i);
         }
         for (i, vector) in embeddings {
@@ -492,7 +555,14 @@ impl<M: Model> Engine<M> {
             seq.tokens.push(token);
             seq.generated += 1;
             self.stats.generation_tokens += 1;
-            let RequestKind::Generate { max_tokens, min_tokens, stop_tokens, ignore_eos, .. } = &seq.kind else {
+            let RequestKind::Generate {
+                max_tokens,
+                min_tokens,
+                stop_tokens,
+                ignore_eos,
+                ..
+            } = &seq.kind
+            else {
                 continue;
             };
             let stop = seq.generated >= *min_tokens
@@ -548,7 +618,10 @@ impl<M: Model> Engine<M> {
 
     /// Ids of running and waiting requests (for tests and debugging).
     pub fn ids(&self) -> (Vec<u64>, Vec<u64>) {
-        (self.running.iter().map(|s| s.id).collect(), self.waiting.iter().map(|s| s.id).collect())
+        (
+            self.running.iter().map(|s| s.id).collect(),
+            self.waiting.iter().map(|s| s.id).collect(),
+        )
     }
 }
 
@@ -561,9 +634,6 @@ fn sample_all(
     vocab: usize,
     eos: &HashSet<u32>,
 ) -> Vec<(usize, u32, Option<Logprob>)> {
-    if work.is_empty() {
-        return Vec::new();
-    }
     struct Job<'a> {
         i: usize,
         row: usize,
@@ -574,15 +644,27 @@ fn sample_all(
         /// End tokens held back until `min_tokens` are out (vLLM's min-tokens processor).
         ban: Vec<u32>,
     }
+    if work.is_empty() {
+        return Vec::new();
+    }
     // Collect disjoint &mut to the samplers involved.
     let mut jobs: Vec<Job<'_>> = Vec::with_capacity(work.len());
     let wanted: std::collections::HashMap<usize, usize> = work.iter().copied().collect();
     for (i, seq) in running.iter_mut().enumerate() {
         let (logprobs, ban) = match &seq.kind {
-            RequestKind::Generate { logprobs, min_tokens, stop_tokens, ignore_eos, .. } => {
+            RequestKind::Generate {
+                logprobs,
+                min_tokens,
+                stop_tokens,
+                ignore_eos,
+                ..
+            } => {
                 let ban: Vec<u32> = if seq.generated < *min_tokens {
                     let eos = eos.iter().filter(|_| !ignore_eos);
-                    eos.chain(stop_tokens.iter()).copied().filter(|&t| (t as usize) < vocab).collect()
+                    eos.chain(stop_tokens.iter())
+                        .copied()
+                        .filter(|&t| (t as usize) < vocab)
+                        .collect()
                 } else {
                     Vec::new()
                 };
@@ -593,10 +675,20 @@ fn sample_all(
         if let Some(&row) = wanted.get(&i)
             && let Some(sampler) = seq.sampler.as_mut()
         {
-            jobs.push(Job { i, row, sampler, seen: &seq.tokens, logprobs, constraint: seq.constraint.as_mut(), ban });
+            jobs.push(Job {
+                i,
+                row,
+                sampler,
+                seen: &seq.tokens,
+                logprobs,
+                constraint: seq.constraint.as_mut(),
+                ban,
+            });
         }
     }
-    let threads = std::thread::available_parallelism().map_or(4, std::num::NonZero::get).min(jobs.len());
+    let threads = std::thread::available_parallelism()
+        .map_or(4, std::num::NonZero::get)
+        .min(jobs.len());
     let chunk = jobs.len().div_ceil(threads.max(1));
     let mut out = Vec::with_capacity(jobs.len());
     std::thread::scope(|scope| {
@@ -640,7 +732,9 @@ fn sample_all(
         for h in handles {
             match h.join() {
                 Ok(part) => out.extend(part),
-                Err(_) => eprintln!("bellows-engine: a sampling thread panicked; its sequences fail"),
+                Err(_) => {
+                    eprintln!("bellows-engine: a sampling thread panicked; its sequences fail");
+                }
             }
         }
     });
@@ -653,7 +747,12 @@ const MAX_REJECTIONS: usize = 16;
 /// Samples a token the constraint allows: sample, and on a refused token mask it out and
 /// sample again (exact for greedy, and almost always one check). After [`MAX_REJECTIONS`] the
 /// whole vocabulary is checked once and only allowed tokens stay.
-fn sample_constrained(sampler: &mut Sampler, logits: &[f32], seen: &[u32], c: &dyn Constraint) -> u32 {
+fn sample_constrained(
+    sampler: &mut Sampler,
+    logits: &[f32],
+    seen: &[u32],
+    c: &dyn Constraint,
+) -> u32 {
     if let Some(only) = c.only() {
         let mut masked = vec![f32::NEG_INFINITY; logits.len()];
         for &t in only {

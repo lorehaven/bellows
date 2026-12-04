@@ -48,15 +48,24 @@ fn is_crlf(c: char) -> bool {
 
 impl Pretokenizer {
     pub const fn qwen() -> Self {
-        Self { max_digits: 1, marks: false }
+        Self {
+            max_digits: 1,
+            marks: false,
+        }
     }
 
     pub const fn qwen35() -> Self {
-        Self { max_digits: 1, marks: true }
+        Self {
+            max_digits: 1,
+            marks: true,
+        }
     }
 
     pub const fn llama3() -> Self {
-        Self { max_digits: 3, marks: false }
+        Self {
+            max_digits: 3,
+            marks: false,
+        }
     }
 
     /// Recognises the pre-tokenizer of a `tokenizer.json`.
@@ -68,7 +77,9 @@ impl Pretokenizer {
             [p] if p == QWEN => Ok(Self::qwen()),
             [p] if p == QWEN35 => Ok(Self::qwen35()),
             [p] if p == LLAMA3 => Ok(Self::llama3()),
-            _ => Err(Error(format!("pre-tokenizer pattern {patterns:?} is not supported yet"))),
+            _ => Err(Error(format!(
+                "pre-tokenizer pattern {patterns:?} is not supported yet"
+            ))),
         }
     }
 
@@ -103,7 +114,13 @@ impl Pretokenizer {
 
         // 'contractions, Unicode case-insensitive as HF's `(?i:...)`: besides ASCII case, the
         // long s (U+017F) folds to `s`; no other character folds to these letters.
-        let fold = |ch: char| if ch == '\u{17F}' { 's' } else { ch.to_ascii_lowercase() };
+        let fold = |ch: char| {
+            if ch == '\u{17F}' {
+                's'
+            } else {
+                ch.to_ascii_lowercase()
+            }
+        };
         if first == '\'' && i + 1 < n {
             let a = fold(c(i + 1));
             if matches!(a, 's' | 't' | 'm' | 'd') {
@@ -158,7 +175,12 @@ impl Pretokenizer {
 fn collect_patterns(config: &Value, out: &mut Vec<String>) {
     match config.get("type").and_then(Value::as_str) {
         Some("Sequence") => {
-            for p in config.get("pretokenizers").and_then(Value::as_array).into_iter().flatten() {
+            for p in config
+                .get("pretokenizers")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
                 collect_patterns(p, out);
             }
         }

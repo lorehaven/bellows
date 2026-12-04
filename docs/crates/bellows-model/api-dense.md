@@ -40,11 +40,12 @@ pub struct ModelOptions {
     pub kv: KvFormat,
     pub vision: bool,
     pub reserve_bytes: u64,
+    pub fp8_activations: bool,
 }
 impl Default for ModelOptions;
 ```
 
-Sizing of a loaded model. Every field, its default and its valid range are in [Configuration](configuration.md#modeloptions). Defaults: `max_model_len` 4096, `max_batch_tokens` 2048, `max_seqs` 64, `block_size` 16, `gpu_memory_utilization` 0.9, `kv_blocks` `None`, `kv` `KvFormat::F16`, `vision` `true`, `reserve_bytes` `1 << 30` (1 GiB).
+Sizing of a loaded model. Every field, its default and its valid range are in [Configuration](configuration.md#modeloptions). Defaults: `max_model_len` 4096, `max_batch_tokens` 2048, `max_seqs` 64, `block_size` 16, `gpu_memory_utilization` 0.9, `kv_blocks` `None`, `kv` `KvFormat::F16`, `vision` `true`, `reserve_bytes` `1 << 30` (1 GiB), `fp8_activations` `true`.
 
 ## `Row`
 

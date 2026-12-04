@@ -103,6 +103,9 @@ pub const ST_COOPERATIVE_MATRIX_FEATURES: u32 = 1_000_506_000;
 pub const ST_COOPERATIVE_MATRIX_PROPERTIES: u32 = 1_000_506_001;
 pub const COMPONENT_FLOAT16: u32 = 0;
 pub const COMPONENT_FLOAT32: u32 = 1;
+/// `VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT`.
+pub const COMPONENT_FLOAT8_E4M3: u32 = 1_000_491_002;
+pub const ST_SHADER_FLOAT8_FEATURES: u32 = 1_000_567_000;
 pub const SCOPE_SUBGROUP: u32 = 3;
 
 /// `VkPhysicalDeviceFeatures2` (the 55 core feature booleans kept as an array).
@@ -152,6 +155,15 @@ pub struct CooperativeMatrixFeatures {
     pub robust_buffer_access: u32,
 }
 
+/// `VkPhysicalDeviceShaderFloat8FeaturesEXT`.
+#[repr(C)]
+pub struct Float8Features {
+    pub s_type: u32,
+    pub p_next: *mut c_void,
+    pub shader_float8: u32,
+    pub shader_float8_cooperative_matrix: u32,
+}
+
 /// `VkCooperativeMatrixPropertiesKHR`.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -189,6 +201,7 @@ pub const PHYSICAL_DEVICE_TYPE_DISCRETE_GPU: u32 = 2;
 pub const PUSH_DESCRIPTOR_EXTENSION: &std::ffi::CStr = c"VK_KHR_push_descriptor";
 pub const COOPERATIVE_MATRIX_EXTENSION: &std::ffi::CStr = c"VK_KHR_cooperative_matrix";
 pub const BFLOAT16_EXTENSION: &std::ffi::CStr = c"VK_KHR_shader_bfloat16";
+pub const FLOAT8_EXTENSION: &std::ffi::CStr = c"VK_EXT_shader_float8";
 pub const INTEGER_DOT_EXTENSION: &std::ffi::CStr = c"VK_KHR_shader_integer_dot_product";
 pub const MEMORY_BUDGET_EXTENSION: &std::ffi::CStr = c"VK_EXT_memory_budget";
 pub const GLOBAL_PRIORITY_KHR_EXTENSION: &std::ffi::CStr = c"VK_KHR_global_priority";
@@ -275,6 +288,7 @@ pub struct MemoryHeap {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+#[allow(clippy::struct_field_names)] // the C struct's field names
 pub struct PhysicalDeviceMemoryProperties {
     pub memory_type_count: u32,
     pub memory_types: [MemoryType; 32],
@@ -540,8 +554,7 @@ pub struct FenceCreateInfo {
 
 type Alloc = *const c_void;
 
-pub type GetInstanceProcAddr =
-    unsafe extern "system" fn(Instance, *const c_char) -> VoidFunction;
+pub type GetInstanceProcAddr = unsafe extern "system" fn(Instance, *const c_char) -> VoidFunction;
 pub type CreateInstance =
     unsafe extern "system" fn(*const InstanceCreateInfo, Alloc, *mut Instance) -> Result;
 
@@ -578,7 +591,11 @@ pub struct InstanceFns {
         unsafe extern "system" fn(PhysicalDevice, *mut PhysicalDeviceMemoryProperties2),
     /// `vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR`, when the driver has it.
     pub get_cooperative_matrix_properties: Option<
-        unsafe extern "system" fn(PhysicalDevice, *mut u32, *mut CooperativeMatrixProperties) -> Result,
+        unsafe extern "system" fn(
+            PhysicalDevice,
+            *mut u32,
+            *mut CooperativeMatrixProperties,
+        ) -> Result,
     >,
 }
 
@@ -593,12 +610,8 @@ pub struct DeviceFns {
     pub destroy_buffer: unsafe extern "system" fn(Device, Handle, Alloc),
     pub get_buffer_memory_requirements:
         unsafe extern "system" fn(Device, Handle, *mut MemoryRequirements),
-    pub allocate_memory: unsafe extern "system" fn(
-        Device,
-        *const MemoryAllocateInfo,
-        Alloc,
-        *mut Handle,
-    ) -> Result,
+    pub allocate_memory:
+        unsafe extern "system" fn(Device, *const MemoryAllocateInfo, Alloc, *mut Handle) -> Result,
     pub free_memory: unsafe extern "system" fn(Device, Handle, Alloc),
     pub bind_buffer_memory: unsafe extern "system" fn(Device, Handle, Handle, u64) -> Result,
     pub map_memory:
@@ -652,14 +665,8 @@ pub struct DeviceFns {
     pub cmd_bind_pipeline: unsafe extern "system" fn(CommandBuffer, u32, Handle),
     pub cmd_push_constants:
         unsafe extern "system" fn(CommandBuffer, Handle, u32, u32, u32, *const c_void),
-    pub cmd_push_descriptor_set: unsafe extern "system" fn(
-        CommandBuffer,
-        u32,
-        Handle,
-        u32,
-        u32,
-        *const WriteDescriptorSet,
-    ),
+    pub cmd_push_descriptor_set:
+        unsafe extern "system" fn(CommandBuffer, u32, Handle, u32, u32, *const WriteDescriptorSet),
     pub cmd_dispatch: unsafe extern "system" fn(CommandBuffer, u32, u32, u32),
     pub cmd_pipeline_barrier: unsafe extern "system" fn(
         CommandBuffer,
@@ -676,28 +683,18 @@ pub struct DeviceFns {
     pub cmd_copy_buffer:
         unsafe extern "system" fn(CommandBuffer, Handle, Handle, u32, *const BufferCopy),
     pub cmd_fill_buffer: unsafe extern "system" fn(CommandBuffer, Handle, u64, u64, u32),
-    pub queue_submit:
-        unsafe extern "system" fn(Queue, u32, *const SubmitInfo, Handle) -> Result,
+    pub queue_submit: unsafe extern "system" fn(Queue, u32, *const SubmitInfo, Handle) -> Result,
     pub create_fence:
         unsafe extern "system" fn(Device, *const FenceCreateInfo, Alloc, *mut Handle) -> Result,
     pub destroy_fence: unsafe extern "system" fn(Device, Handle, Alloc),
-    pub wait_for_fences:
-        unsafe extern "system" fn(Device, u32, *const Handle, u32, u64) -> Result,
+    pub wait_for_fences: unsafe extern "system" fn(Device, u32, *const Handle, u32, u64) -> Result,
     pub create_query_pool:
         unsafe extern "system" fn(Device, *const QueryPoolCreateInfo, Alloc, *mut Handle) -> Result,
     pub destroy_query_pool: unsafe extern "system" fn(Device, Handle, Alloc),
     pub cmd_reset_query_pool: unsafe extern "system" fn(CommandBuffer, Handle, u32, u32),
     pub cmd_write_timestamp: unsafe extern "system" fn(CommandBuffer, u32, Handle, u32),
-    pub get_query_pool_results: unsafe extern "system" fn(
-        Device,
-        Handle,
-        u32,
-        u32,
-        usize,
-        *mut c_void,
-        u64,
-        u32,
-    ) -> Result,
+    pub get_query_pool_results:
+        unsafe extern "system" fn(Device, Handle, u32, u32, usize, *mut c_void, u64, u32) -> Result,
 }
 
 // The dynamic loader (glibc >= 2.34 exports these from libc itself).

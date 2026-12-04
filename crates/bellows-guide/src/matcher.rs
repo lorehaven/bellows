@@ -41,16 +41,33 @@ enum Frame {
     /// the next one must be in (high nibble, see [`str_step`]). For an undeclared object key,
     /// `live` has a bit per declared key (the first 64) whose bytes match the `kpos` bytes read
     /// so far, so the key cannot repeat a declared name; 0 for other strings.
-    Str { min: u32, max: u32, len: u32, esc: u8, utf8: u8, kpos: u32, live: u64 },
+    Str {
+        min: u32,
+        max: u32,
+        len: u32,
+        esc: u8,
+        utf8: u8,
+        kpos: u32,
+        live: u64,
+    },
     /// A number; `phase` as in [`Frame::num`].
     Num { int: bool, phase: u8 },
     /// One of the byte strings of a `Literal` node: the first `pos` bytes match candidate
     /// `rep` (and every candidate with the same prefix).
     Lit { node: u32, pos: u32, rep: u32 },
-    Obj { node: u32, phase: ObjPhase, next: u32, cur: u32 },
+    Obj {
+        node: u32,
+        phase: ObjPhase,
+        next: u32,
+        cur: u32,
+    },
     /// A declared key of the object below, matched like a literal over its properties.
     Key { pos: u32, rep: u32 },
-    Arr { node: u32, phase: ArrPhase, count: u32 },
+    Arr {
+        node: u32,
+        phase: ArrPhase,
+        count: u32,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -73,7 +90,13 @@ fn is_ws(b: u8) -> bool {
 impl Matcher {
     pub(crate) fn new(grammar: Arc<Grammar>) -> Self {
         let root = grammar.root;
-        Self { grammar, stacks: vec![Stack { frames: vec![Frame::Val { node: root }], ws: 0 }] }
+        Self {
+            grammar,
+            stacks: vec![Stack {
+                frames: vec![Frame::Val { node: root }],
+                ws: 0,
+            }],
+        }
     }
 
     /// True while some parse is alive.
@@ -97,7 +120,9 @@ impl Matcher {
             [Frame::Num { phase, .. }] => num_complete(*phase),
             [Frame::Lit { node, pos, rep }] => self.lit_complete(*node, *pos, *rep),
             // A choice with an empty candidate, before any byte.
-            [Frame::Val { node }] => matches!(self.grammar.node(*node), Node::Literal(c) if c.iter().any(Vec::is_empty)),
+            [Frame::Val { node }] => {
+                matches!(self.grammar.node(*node), Node::Literal(c) if c.iter().any(Vec::is_empty))
+            }
             _ => false,
         }
     }
@@ -149,7 +174,9 @@ impl Matcher {
     fn lit_complete(&self, node: u32, pos: u32, rep: u32) -> bool {
         let cands = self.lit_cands(node);
         let prefix = &cands[rep as usize][..pos as usize];
-        cands.iter().any(|c| c.len() == pos as usize && c.starts_with(prefix))
+        cands
+            .iter()
+            .any(|c| c.len() == pos as usize && c.starts_with(prefix))
     }
 
     fn props(&self, obj: u32) -> (&[crate::Prop], Option<u32>) {
@@ -163,7 +190,10 @@ impl Matcher {
     fn key_range(&self, obj: u32, next: u32) -> std::ops::Range<usize> {
         let (props, _) = self.props(obj);
         let start = (next as usize).min(props.len());
-        let end = props[start..].iter().position(|p| p.required).map_or(props.len(), |i| start + i + 1);
+        let end = props[start..]
+            .iter()
+            .position(|p| p.required)
+            .map_or(props.len(), |i| start + i + 1);
         start..end
     }
 
@@ -195,7 +225,15 @@ impl Matcher {
         let last = s.frames.len() - 1;
         match top {
             Frame::Val { node } => self.start_value(s, node, b, out),
-            Frame::Str { min, max, len, esc, utf8, kpos, live } => {
+            Frame::Str {
+                min,
+                max,
+                len,
+                esc,
+                utf8,
+                kpos,
+                live,
+            } => {
                 if b == b'"' && esc == 0 && utf8 == 0 {
                     if len >= min && !self.names_declared_key(&s, kpos, live) {
                         s.frames.pop();
@@ -203,9 +241,23 @@ impl Matcher {
                     }
                     return;
                 }
-                let Some((len, esc, utf8)) = str_step(len, max, esc, utf8, b) else { return };
-                let live = if live == 0 { 0 } else { self.key_live(&s, kpos, live, b) };
-                s.frames[last] = Frame::Str { min, max, len, esc, utf8, kpos: kpos + 1, live };
+                let Some((len, esc, utf8)) = str_step(len, max, esc, utf8, b) else {
+                    return;
+                };
+                let live = if live == 0 {
+                    0
+                } else {
+                    self.key_live(&s, kpos, live, b)
+                };
+                s.frames[last] = Frame::Str {
+                    min,
+                    max,
+                    len,
+                    esc,
+                    utf8,
+                    kpos: kpos + 1,
+                    live,
+                };
                 out.push(s);
             }
             Frame::Num { int, phase } => match num_step(phase, int, b) {
@@ -222,12 +274,20 @@ impl Matcher {
             Frame::Lit { node, pos, rep } => {
                 let cands = self.lit_cands(node);
                 let prefix = &cands[rep as usize][..pos as usize];
-                let next = cands.iter().position(|c| c.starts_with(prefix) && c.get(pos as usize) == Some(&b));
+                let next = cands
+                    .iter()
+                    .position(|c| c.starts_with(prefix) && c.get(pos as usize) == Some(&b));
                 if let Some(r) = next {
                     let pos = pos + 1;
-                    s.frames[last] = Frame::Lit { node, pos, rep: r as u32 };
+                    s.frames[last] = Frame::Lit {
+                        node,
+                        pos,
+                        rep: r as u32,
+                    };
                     // Done when the match is complete and nothing longer is possible.
-                    let longer = cands.iter().any(|c| c.len() > pos as usize && c.starts_with(&cands[r][..pos as usize]));
+                    let longer = cands.iter().any(|c| {
+                        c.len() > pos as usize && c.starts_with(&cands[r][..pos as usize])
+                    });
                     if longer {
                         out.push(s);
                     } else {
@@ -240,11 +300,18 @@ impl Matcher {
                 }
             }
             Frame::Key { pos, rep } => {
-                let Some(&Frame::Obj { node: obj, next, .. }) = s.frames.get(last.wrapping_sub(1)) else { return };
+                let Some(&Frame::Obj {
+                    node: obj, next, ..
+                }) = s.frames.get(last.wrapping_sub(1))
+                else {
+                    return;
+                };
                 let (props, _) = self.props(obj);
                 let range = self.key_range(obj, next);
                 let prefix = &props[rep as usize].key[..pos as usize];
-                let Some(r) = range.clone().find(|&j| props[j].key.starts_with(prefix) && props[j].key.get(pos as usize) == Some(&b)) else {
+                let Some(r) = range.clone().find(|&j| {
+                    props[j].key.starts_with(prefix) && props[j].key.get(pos as usize) == Some(&b)
+                }) else {
                     return;
                 };
                 let pos = pos + 1;
@@ -252,13 +319,23 @@ impl Matcher {
                     // Keys are quoted: no key is a prefix of another.
                     s.frames.pop();
                     let l = s.frames.len() - 1;
-                    s.frames[l] = Frame::Obj { node: obj, phase: ObjPhase::Colon, next: r as u32 + 1, cur: r as u32 };
+                    s.frames[l] = Frame::Obj {
+                        node: obj,
+                        phase: ObjPhase::Colon,
+                        next: r as u32 + 1,
+                        cur: r as u32,
+                    };
                 } else {
                     s.frames[last] = Frame::Key { pos, rep: r as u32 };
                 }
                 out.push(s);
             }
-            Frame::Obj { node, phase, next, cur } => {
+            Frame::Obj {
+                node,
+                phase,
+                next,
+                cur,
+            } => {
                 let (props, extra) = self.props(node);
                 let done_ok = !self.required_left(node, next);
                 match (phase, b) {
@@ -269,7 +346,12 @@ impl Matcher {
                     (ObjPhase::AfterValue, b',') => {
                         let more = !self.key_range(node, next).is_empty() || extra.is_some();
                         if more {
-                            s.frames[last] = Frame::Obj { node, phase: ObjPhase::Comma, next, cur };
+                            s.frames[last] = Frame::Obj {
+                                node,
+                                phase: ObjPhase::Comma,
+                                next,
+                                cur,
+                            };
                             out.push(s);
                         }
                     }
@@ -277,7 +359,10 @@ impl Matcher {
                         let range = self.key_range(node, next);
                         if let Some(first) = range.clone().next() {
                             let mut k = s.clone();
-                            k.frames.push(Frame::Key { pos: 1, rep: first as u32 });
+                            k.frames.push(Frame::Key {
+                                pos: 1,
+                                rep: first as u32,
+                            });
                             out.push(k);
                         }
                         if extra.is_some() {
@@ -285,14 +370,36 @@ impl Matcher {
                             // (as written, without escapes; the first 64 declared keys).
                             let n = props.len().min(64);
                             let live = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
-                            s.frames[last] = Frame::Obj { node, phase: ObjPhase::Colon, next, cur: EXTRA };
-                            s.frames.push(Frame::Str { min: 0, max: NONE, len: 0, esc: 0, utf8: 0, kpos: 0, live });
+                            s.frames[last] = Frame::Obj {
+                                node,
+                                phase: ObjPhase::Colon,
+                                next,
+                                cur: EXTRA,
+                            };
+                            s.frames.push(Frame::Str {
+                                min: 0,
+                                max: NONE,
+                                len: 0,
+                                esc: 0,
+                                utf8: 0,
+                                kpos: 0,
+                                live,
+                            });
                             out.push(s);
                         }
                     }
                     (ObjPhase::Colon, b':') => {
-                        let value = if cur == EXTRA { extra.unwrap_or(ANY) } else { props[cur as usize].node };
-                        s.frames[last] = Frame::Obj { node, phase: ObjPhase::AfterValue, next, cur };
+                        let value = if cur == EXTRA {
+                            extra.unwrap_or(ANY)
+                        } else {
+                            props[cur as usize].node
+                        };
+                        s.frames[last] = Frame::Obj {
+                            node,
+                            phase: ObjPhase::AfterValue,
+                            next,
+                            cur,
+                        };
                         s.frames.push(Frame::Val { node: value });
                         out.push(s);
                     }
@@ -314,11 +421,19 @@ impl Matcher {
                         out.push(s);
                     }
                     (ArrPhase::AfterValue, b',') if count < max => {
-                        s.frames[last] = Frame::Arr { node, phase: ArrPhase::Comma, count };
+                        s.frames[last] = Frame::Arr {
+                            node,
+                            phase: ArrPhase::Comma,
+                            count,
+                        };
                         out.push(s);
                     }
                     (ArrPhase::Open | ArrPhase::Comma, _) if count < max => {
-                        s.frames[last] = Frame::Arr { node, phase: ArrPhase::AfterValue, count: count + 1 };
+                        s.frames[last] = Frame::Arr {
+                            node,
+                            phase: ArrPhase::AfterValue,
+                            count: count + 1,
+                        };
                         s.frames.push(Frame::Val { node: items });
                         self.step(s, b, out);
                     }
@@ -346,19 +461,45 @@ impl Matcher {
             }
             Node::Object { .. } => {
                 if b == b'{' {
-                    replace(&mut s, Frame::Obj { node, phase: ObjPhase::Open, next: 0, cur: 0 });
+                    replace(
+                        &mut s,
+                        Frame::Obj {
+                            node,
+                            phase: ObjPhase::Open,
+                            next: 0,
+                            cur: 0,
+                        },
+                    );
                     out.push(s);
                 }
             }
             Node::Array { .. } => {
                 if b == b'[' {
-                    replace(&mut s, Frame::Arr { node, phase: ArrPhase::Open, count: 0 });
+                    replace(
+                        &mut s,
+                        Frame::Arr {
+                            node,
+                            phase: ArrPhase::Open,
+                            count: 0,
+                        },
+                    );
                     out.push(s);
                 }
             }
             Node::String { min, max } => {
                 if b == b'"' {
-                    replace(&mut s, Frame::Str { min: *min, max: *max, len: 0, esc: 0, utf8: 0, kpos: 0, live: 0 });
+                    replace(
+                        &mut s,
+                        Frame::Str {
+                            min: *min,
+                            max: *max,
+                            len: 0,
+                            esc: 0,
+                            utf8: 0,
+                            kpos: 0,
+                            live: 0,
+                        },
+                    );
                     out.push(s);
                 }
             }
@@ -377,7 +518,14 @@ impl Matcher {
                     self.after_pop_refeed(done, b, out);
                 }
                 if let Some(rep) = cands.iter().position(|c| !c.is_empty()) {
-                    replace(&mut s, Frame::Lit { node, pos: 0, rep: rep as u32 });
+                    replace(
+                        &mut s,
+                        Frame::Lit {
+                            node,
+                            pos: 0,
+                            rep: rep as u32,
+                        },
+                    );
                     self.step(s, b, out);
                 }
             }
@@ -415,7 +563,12 @@ impl Matcher {
     /// The undeclared key just closed spells a declared key's name.
     fn names_declared_key(&self, s: &Stack, kpos: u32, live: u64) -> bool {
         live != 0
-            && self.key_props(s).iter().enumerate().take(64).any(|(i, p)| live & (1 << i) != 0 && p.key.len() == kpos as usize + 2)
+            && self
+                .key_props(s)
+                .iter()
+                .enumerate()
+                .take(64)
+                .any(|(i, p)| live & (1 << i) != 0 && p.key.len() == kpos as usize + 2)
     }
 
     /// A value ended because `b` cannot continue it: `b` goes to the parent.
@@ -446,7 +599,9 @@ fn str_step(len: u32, max: u32, esc: u8, utf8: u8, b: u8) -> Option<(u32, u8, u8
     match esc {
         1 if b"\"\\/bfnrt".contains(&b) => return Some((len, 0, 0)),
         1 if b == b'u' => return Some((len, 2, 0)),
-        2..=5 if b.is_ascii_hexdigit() => return Some((len, if esc == 5 { 0 } else { esc + 1 }, 0)),
+        2..=5 if b.is_ascii_hexdigit() => {
+            return Some((len, if esc == 5 { 0 } else { esc + 1 }, 0));
+        }
         1..=5 => return None,
         _ => {}
     }

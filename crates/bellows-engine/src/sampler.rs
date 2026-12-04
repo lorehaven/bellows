@@ -38,7 +38,10 @@ impl Default for SamplingParams {
 
 impl SamplingParams {
     pub fn greedy() -> Self {
-        Self { temperature: 0.0, ..Self::default() }
+        Self {
+            temperature: 0.0,
+            ..Self::default()
+        }
     }
 
     fn has_penalties(&self) -> bool {
@@ -66,7 +69,10 @@ impl Sampler {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0x9e37_79b9, |d| d.as_nanos() as u64)
         });
-        Self { params, state: seed ^ 0x9e37_79b9_7f4a_7c15 }
+        Self {
+            params,
+            state: seed ^ 0x9e37_79b9_7f4a_7c15,
+        }
     }
 
     pub fn params(&self) -> &SamplingParams {
@@ -84,6 +90,7 @@ impl Sampler {
     }
 
     /// Picks the next token from `logits`, given the tokens seen so far (for penalties).
+    #[allow(clippy::too_many_lines)]
     pub fn sample(&mut self, logits: &[f32], seen: &[u32]) -> u32 {
         let p = &self.params;
         let penalised;
@@ -94,9 +101,15 @@ impl Sampler {
                 *counts.entry(t).or_default() += 1;
             }
             for (&t, &n) in &counts {
-                let Some(v) = l.get_mut(t as usize) else { continue };
+                let Some(v) = l.get_mut(t as usize) else {
+                    continue;
+                };
                 if (p.repetition_penalty - 1.0).abs() > f32::EPSILON {
-                    *v = if *v > 0.0 { *v / p.repetition_penalty } else { *v * p.repetition_penalty };
+                    *v = if *v > 0.0 {
+                        *v / p.repetition_penalty
+                    } else {
+                        *v * p.repetition_penalty
+                    };
                 }
                 *v -= p.presence_penalty + p.frequency_penalty * n as f32;
             }
@@ -112,15 +125,29 @@ impl Sampler {
         let inv_t = 1.0 / f64::from(p.temperature);
         // Unnormalised probabilities, max = 1.
         let weight = |l: f32| (f64::from(l - max) * inv_t).exp();
-        let min_w = if p.min_p > 0.0 { f64::from(p.min_p) } else { 0.0 };
+        let min_w = if p.min_p > 0.0 {
+            f64::from(p.min_p)
+        } else {
+            0.0
+        };
         let mut cand: Vec<(u32, f64)>;
         if p.top_k > 0 && p.top_k < logits.len() {
             let mut idx: Vec<u32> = (0..logits.len() as u32).collect();
-            idx.select_nth_unstable_by(p.top_k - 1, |&a, &b| logits[b as usize].total_cmp(&logits[a as usize]));
+            idx.select_nth_unstable_by(p.top_k - 1, |&a, &b| {
+                logits[b as usize].total_cmp(&logits[a as usize])
+            });
             idx.truncate(p.top_k);
-            cand = idx.into_iter().map(|i| (i, weight(logits[i as usize]))).collect();
+            cand = idx
+                .into_iter()
+                .map(|i| (i, weight(logits[i as usize])))
+                .collect();
         } else if p.top_p < 1.0 || min_w > 0.0 {
-            cand = logits.iter().enumerate().map(|(i, &l)| (i as u32, weight(l))).filter(|c| c.1 >= min_w).collect();
+            cand = logits
+                .iter()
+                .enumerate()
+                .map(|(i, &l)| (i as u32, weight(l)))
+                .filter(|c| c.1 >= min_w)
+                .collect();
         } else {
             // Plain temperature sampling: inverse CDF over the whole vocabulary.
             let total: f64 = logits.iter().map(|&l| weight(l)).sum();
@@ -173,7 +200,10 @@ impl Sampler {
                 return c.0;
             }
         }
-        cand.iter().rev().find(|c| c.1 > 0.0).map_or_else(|| bellows_core::ops::argmax(logits) as u32, |c| c.0)
+        cand.iter()
+            .rev()
+            .find(|c| c.1 > 0.0)
+            .map_or_else(|| bellows_core::ops::argmax(logits) as u32, |c| c.0)
     }
 }
 
@@ -195,12 +225,20 @@ pub fn logprobs(logits: &[f32], token: u32, top: usize) -> Logprob {
     let lp = |t: u32| (f64::from(logits[t as usize]) - lse) as f32;
     let k = top.min(logits.len());
     // Most likely first; ties go to the lower id (deterministic).
-    let order = |a: &u32, b: &u32| logits[*b as usize].total_cmp(&logits[*a as usize]).then(a.cmp(b));
+    let order = |a: &u32, b: &u32| {
+        logits[*b as usize]
+            .total_cmp(&logits[*a as usize])
+            .then(a.cmp(b))
+    };
     let mut idx: Vec<u32> = (0..logits.len() as u32).collect();
     if k > 0 && k < idx.len() {
         idx.select_nth_unstable_by(k - 1, order);
     }
     idx.truncate(k);
     idx.sort_by(order);
-    Logprob { token, logprob: lp(token), top: idx.into_iter().map(|t| (t, lp(t))).collect() }
+    Logprob {
+        token,
+        logprob: lp(token),
+        top: idx.into_iter().map(|t| (t, lp(t))).collect(),
+    }
 }

@@ -77,7 +77,10 @@ impl Mlp {
 enum Ffn {
     Dense(Mlp),
     /// Router `[experts, hidden]` and the experts.
-    Moe { router: Vec<f32>, experts: Vec<Mlp> },
+    Moe {
+        router: Vec<f32>,
+        experts: Vec<Mlp>,
+    },
 }
 
 struct Layer {
@@ -97,7 +100,9 @@ pub struct ReferenceModel {
 
 impl std::fmt::Debug for ReferenceModel {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ReferenceModel").field("layers", &self.layers.len()).finish_non_exhaustive()
+        f.debug_struct("ReferenceModel")
+            .field("layers", &self.layers.len())
+            .finish_non_exhaustive()
     }
 }
 
@@ -130,7 +135,10 @@ impl ReferenceModel {
             let t = |s: &str| ckpt.f32(&format!("{p}layers.{l}.{s}"));
             let lin = |s: &str| -> Result<Lin> {
                 let name = format!("{p}layers.{l}.{s}");
-                Ok(Lin { w: ckpt.f32(&name)?, b: ckpt.bias_of(&name)? })
+                Ok(Lin {
+                    w: ckpt.f32(&name)?,
+                    b: ckpt.bias_of(&name)?,
+                })
             };
             let n = |s: &str| norm(&format!("{p}layers.{l}.{s}"));
             let mixer = match config.layer_kinds[l] {
@@ -139,8 +147,16 @@ impl ReferenceModel {
                     k: lin("self_attn.k_proj.weight")?,
                     v: lin("self_attn.v_proj.weight")?,
                     o: lin("self_attn.o_proj.weight")?,
-                    q_norm: if config.qk_norm { Some(n("self_attn.q_norm.weight")?) } else { None },
-                    k_norm: if config.qk_norm { Some(n("self_attn.k_norm.weight")?) } else { None },
+                    q_norm: if config.qk_norm {
+                        Some(n("self_attn.q_norm.weight")?)
+                    } else {
+                        None
+                    },
+                    k_norm: if config.qk_norm {
+                        Some(n("self_attn.k_norm.weight")?)
+                    } else {
+                        None
+                    },
                 }),
                 LayerKind::Linear => Mixer::Linear(DeltaNet {
                     qkv: lin("linear_attn.in_proj_qkv.weight")?,
@@ -164,7 +180,9 @@ impl ReferenceModel {
             let ffn = match config.moe {
                 Some(m) if config.moe_layers[l] => Ffn::Moe {
                     router: t("mlp.gate.weight")?,
-                    experts: (0..m.experts).map(|e| mlp(&format!("mlp.experts.{e}."))).collect::<Result<_>>()?,
+                    experts: (0..m.experts)
+                        .map(|e| mlp(&format!("mlp.experts.{e}.")))
+                        .collect::<Result<_>>()?,
                 },
                 _ => Ffn::Dense(mlp("mlp.")?),
             };
@@ -177,7 +195,11 @@ impl ReferenceModel {
         }
         Ok(Self {
             embed: ckpt.f32(&format!("{p}embed_tokens.weight"))?,
-            lm_head: if config.tie_embeddings { None } else { Some(ckpt.f32("lm_head.weight")?) },
+            lm_head: if config.tie_embeddings {
+                None
+            } else {
+                Some(ckpt.f32("lm_head.weight")?)
+            },
             final_norm: norm(&format!("{p}norm.weight"))?,
             layers,
             config,
@@ -191,14 +213,22 @@ impl ReferenceModel {
 
     /// [`forward`](Self::forward) with input embeddings replacing those of some tokens (first
     /// token, `n * hidden` values) and multimodal (t, h, w) rotary positions.
-    pub fn forward_with(&self, tokens: &[u32], embeds: &[(usize, Vec<f32>)], positions: Option<&[[u32; 3]]>) -> Result<ReferenceOutput> {
+    pub fn forward_with(
+        &self,
+        tokens: &[u32],
+        embeds: &[(usize, Vec<f32>)],
+        positions: Option<&[[u32; 3]]>,
+    ) -> Result<ReferenceOutput> {
         let c = &self.config;
         let (h, inter) = (c.hidden, c.intermediate);
         let rows = tokens.len();
         if rows == 0 {
             return Err(Error::Format("no tokens".into()));
         }
-        let mut x: Vec<f32> = tokens.iter().flat_map(|&t| self.embed[t as usize * h..][..h].to_vec()).collect();
+        let mut x: Vec<f32> = tokens
+            .iter()
+            .flat_map(|&t| self.embed[t as usize * h..][..h].to_vec())
+            .collect();
         for (first, e) in embeds {
             x[first * h..][..e.len()].copy_from_slice(e);
         }
@@ -248,7 +278,9 @@ impl ReferenceModel {
             let mut w: Vec<f32> = top.iter().map(|&i| e[i] / sum).collect();
             if m.norm_topk {
                 let s: f32 = w.iter().sum();
-                w.iter_mut().for_each(|v| *v /= s);
+                for v in &mut w {
+                    *v /= s;
+                }
             }
             let x = &xn[r * h..][..h];
             for (&i, wi) in top.iter().zip(&w) {
@@ -264,7 +296,11 @@ impl ReferenceModel {
     fn attention(&self, a: &Attention, xn: &[f32], rows: usize, table: &[f32]) -> Vec<f32> {
         let c = &self.config;
         let (h, hq, hkv, d) = (c.hidden, c.heads, c.kv_heads, c.head_dim);
-        let qw = if c.attn_output_gate { 2 * hq * d } else { hq * d };
+        let qw = if c.attn_output_gate {
+            2 * hq * d
+        } else {
+            hq * d
+        };
         let projected = a.q.apply(xn, rows, qw, h);
         // Gated: per head, the query then its gate.
         let (mut q, gate) = if c.attn_output_gate {
@@ -298,7 +334,15 @@ impl ReferenceModel {
     fn delta_net(&self, d: &DeltaNet, xn: &[f32], rows: usize) -> Vec<f32> {
         let c = &self.config;
         let h = c.hidden;
-        let LinearAttention { k_heads, v_heads, k_dim, v_dim, conv_kernel, tiled, .. } = c.linear.expect("linear layer sizes");
+        let LinearAttention {
+            k_heads,
+            v_heads,
+            k_dim,
+            v_dim,
+            conv_kernel,
+            tiled,
+            ..
+        } = c.linear.expect("linear layer sizes");
         let channels = 2 * k_heads * k_dim + v_heads * v_dim;
         let mixed = d.qkv.apply(xn, rows, channels, h);
         let z = d.z.apply(xn, rows, v_heads * v_dim, h);
@@ -331,7 +375,10 @@ impl ReferenceModel {
                     x.iter().map(|v| v * inv).collect::<Vec<f32>>()
                 };
                 let scale = 1.0 / (k_dim as f32).sqrt();
-                let q: Vec<f32> = l2(&row[kh * k_dim..][..k_dim]).iter().map(|v| v * scale).collect();
+                let q: Vec<f32> = l2(&row[kh * k_dim..][..k_dim])
+                    .iter()
+                    .map(|v| v * scale)
+                    .collect();
                 let k = l2(&row[k_heads * k_dim + kh * k_dim..][..k_dim]);
                 let v = &row[2 * k_heads * k_dim + vh * v_dim..][..v_dim];
                 let beta = 1.0 / (1.0 + (-b[t * v_heads + vh]).exp());

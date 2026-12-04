@@ -6,7 +6,7 @@ has_children: true
 permalink: /crates/bellows-vk/
 ---
 
-`bellows-vk` (crate `bellows_vk`) is the minimal Vulkan compute layer under bellows: it opens the Vulkan loader at run time, picks one device with one compute queue, and exposes device memory, compute pipelines built from SPIR-V, and command buffers of dispatches, copies and fills behind a safe API. It replaces `ash`/`wgpu` (and, for the engine as a whole, ROCm/HIP): the Vulkan declarations it needs are written by hand in a private `ffi` module. It is the only crate of the workspace that contains `unsafe` code; every other crate reaches the GPU through the types here, mostly via [bellows-kernels](../bellows-kernels/index.md).
+`bellows-vk` (crate `bellows_vk`) is the minimal Vulkan compute layer under bellows: it opens the Vulkan loader at run time, picks one device with one compute queue, and exposes device memory, compute pipelines built from SPIR-V, and command buffers of dispatches, copies and fills behind a safe API. It replaces `ash`/`wgpu` (and, for the engine as a whole, ROCm/HIP): the Vulkan declarations it needs are written by hand in a private `ffi` module. It is the crate of the workspace that contains `unsafe` code (the only other is one call in [bellows-core](../bellows-core/api-cpu.md#the-one-unsafe-call)); every other crate reaches the GPU through the types here, mostly via [bellows-kernels](../bellows-kernels/index.md).
 
 * Version: `0.1.0`. Edition 2024. MSRV (`rust-version`) 1.90. License MIT. All from the workspace `Cargo.toml`.
 * No features. No dependencies, no dev-dependencies. At run time it needs `libvulkan.so.1` (the Vulkan loader) and a driver with `VK_KHR_push_descriptor`; it is developed and tested on Mesa's RADV.
@@ -15,7 +15,7 @@ permalink: /crates/bellows-vk/
 
 ## The `unsafe` exception
 
-The workspace sets `unsafe_code = "forbid"` in `[workspace.lints.rust]`, and every other crate inherits it with `[lints] workspace = true`. `bellows-vk` does **not** inherit the workspace lints; its `Cargo.toml` declares its own:
+The workspace sets `unsafe_code = "forbid"` in `[workspace.lints.rust]`, and every other crate except bellows-core (which denies it and allows one call) inherits it with `[lints] workspace = true`. `bellows-vk` does **not** inherit the workspace lints; its `Cargo.toml` declares its own:
 
 ```toml
 [lints.rust]

@@ -29,6 +29,9 @@ void main() {
         for (uint i = 0; i < NR; i++) rows[i] = min(m0 + i, p.m - 1) * k4;
         // UNROLL independent weight loads in flight per thread hide the memory latency.
         const uint UNROLL = NR >= 8 ? 1 : (NR >= 4 ? 2 : 4);
+#if defined(W_FP8)
+        bool late = fp8_late_scale();
+#endif
         for (uint j0 = lane; j0 < k8; j0 += 64 * UNROLL) {
             W_RAW q[UNROLL];
             for (uint u = 0; u < UNROLL; u++) {
@@ -40,6 +43,12 @@ void main() {
                 if (j >= k8) break;
                 vec4 lo;
                 vec4 hi;
+#if defined(W_FP8)
+                if (late) {
+                    lo = fp8x4_raw(q[u].x);
+                    hi = fp8x4_raw(q[u].y);
+                } else
+#endif
                 wdecode(q[u], n, j, lo, hi);
                 for (uint i = 0; i < NR; i++) {
                     acc[i] += dot(x[rows[i] + 2 * j], lo) + dot(x[rows[i] + 2 * j + 1], hi);
@@ -60,6 +69,9 @@ void main() {
         if (m < p.m) {
             float v = 0.0;
             for (uint s = 0; s < per_col; s++) v += part[col][s][lane];
+#if defined(W_FP8)
+            if (fp8_late_scale()) v *= fp8_column_scale(n);
+#endif
             uint yi = m * p.ystride + n;
             y[yi] = y_out(yi, n, v);
         }

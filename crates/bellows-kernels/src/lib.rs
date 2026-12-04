@@ -6,8 +6,8 @@
 //! e4m3 with block scales, int4 with group scales and zero points, or GGUF blocks (see
 //! [`WeightFormat`]). Devices need 32- or 64-lane subgroups ([`Kernels::new`] refuses others).
 
+use bellows_vk::{Buffer, BufferSlice, Context, Error, Kernel, Recorder, Result};
 use std::collections::HashMap;
-use bellows_vk::{BufferSlice, Context, Error, Kernel, Recorder, Result};
 
 const EMBED: &[u8] = include_bytes!("../spv/embed.spv");
 const RMSNORM: &[u8] = include_bytes!("../spv/rmsnorm.spv");
@@ -35,6 +35,8 @@ const CONV1D: &[u8] = include_bytes!("../spv/conv1d.spv");
 const CONV_STATE: &[u8] = include_bytes!("../spv/conv_state.spv");
 const GATED_DELTA: &[u8] = include_bytes!("../spv/gated_delta.spv");
 const GATE_MUL: &[u8] = include_bytes!("../spv/gate_mul.spv");
+const QUANT_FP8: &[u8] = include_bytes!("../spv/quant_fp8.spv");
+const MATMUL_COOP_F8: &[u8] = include_bytes!("../spv/matmul_coop_f8.spv");
 const MOE_MATVEC_BF16: &[u8] = include_bytes!("../spv/moe_matvec_bf16.spv");
 const MOE_MATVEC_FP8: &[u8] = include_bytes!("../spv/moe_matvec_fp8.spv");
 const MOE_MATVEC_INT4: &[u8] = include_bytes!("../spv/moe_matvec_int4.spv");
@@ -71,6 +73,8 @@ pub const SPIRV: &[(&str, &[u8])] = &[
     ("conv_state", CONV_STATE),
     ("gated_delta", GATED_DELTA),
     ("gate_mul", GATE_MUL),
+    ("quant_fp8", QUANT_FP8),
+    ("matmul_coop_f8", MATMUL_COOP_F8),
     ("moe_matvec_bf16", MOE_MATVEC_BF16),
     ("moe_matvec_fp8", MOE_MATVEC_FP8),
     ("moe_matvec_int4", MOE_MATVEC_INT4),
@@ -94,6 +98,11 @@ const MATVEC_ROWS: [u32; 4] = [1, 2, 4, 8];
 /// K step of the large-tile GEMM build (BK in `matmul_coop.comp`); every build needs K to be
 /// a multiple of its own step.
 const COOP_BK: u32 = 32;
+/// Row multiple of the quantized activations of the float8 GEMM: a multiple of every build's
+/// tile height.
+const FP8_ACT_ROWS: u32 = 256;
+/// Row tiles per group of the float8 GEMM's tile order (GROUP in `matmul_coop_f8.comp`).
+const FP8_ACT_GROUP: u32 = 8;
 /// Threads per GEMM workgroup (THREADS in `matmul_coop.comp`).
 const COOP_THREADS: u32 = 256;
 
@@ -128,7 +137,13 @@ impl Coop {
     }
 
     /// As [`Coop::new`], with specialization constants after the five layout ones.
-    fn with_spec(ctx: &Context, name: &str, spirv: &[u8], shape: CoopShape, extra: &[u32]) -> Result<Self> {
+    fn with_spec(
+        ctx: &Context,
+        name: &str,
+        spirv: &[u8],
+        shape: CoopShape,
+        extra: &[u32],
+    ) -> Result<Self> {
         let subgroups = (COOP_THREADS / ctx.info().subgroup_size.max(1)).clamp(2, 16);
         let (wm, wn, sgm, sgn, bk) = match shape {
             CoopShape::Strip => (1, 1, 1, subgroups, 128),
@@ -140,9 +155,18 @@ impl Coop {
             CoopShape::Strip | CoopShape::Stack => bm,
             CoopShape::Block => u32::MAX,
         };
-        let spec: Vec<u32> = [wm, wn, sgm, sgn, bk].into_iter().chain(extra.iter().copied()).collect();
+        let spec: Vec<u32> = [wm, wn, sgm, sgn, bk]
+            .into_iter()
+            .chain(extra.iter().copied())
+            .collect();
         let kernel = ctx.kernel(name, spirv, 5, MATMUL_PUSH, &spec)?;
-        Ok(Self { kernel, max_rows, bm, bn, bk })
+        Ok(Self {
+            kernel,
+            max_rows,
+            bm,
+            bn,
+            bk,
+        })
     }
 }
 
@@ -178,18 +202,22 @@ fn gguf_table_words() -> Vec<u32> {
         w.push((g >> 32) as u32);
     }
     w.extend(gguf_tables::IQ3XXS_GRID);
-    w.extend(gguf_tables::IQ4NL_VALUES.iter().map(|&v| f32::from(v).to_bits()));
+    w.extend(
+        gguf_tables::IQ4NL_VALUES
+            .iter()
+            .map(|&v| f32::from(v).to_bits()),
+    );
     w
 }
 
 /// GGUF types the kernels decode: (ggml type id, weights per block, bytes per block slot).
 pub const GGUF_TYPES: [(u32, u32, u32); 12] = [
-    (2, 32, 20),   // Q4_0
-    (3, 32, 20),   // Q4_1
-    (6, 32, 24),   // Q5_0
-    (7, 32, 24),   // Q5_1
-    (8, 32, 36),   // Q8_0
-    (20, 32, 20),  // IQ4_NL
+    (2, 32, 20),    // Q4_0
+    (3, 32, 20),    // Q4_1
+    (6, 32, 24),    // Q5_0
+    (7, 32, 24),    // Q5_1
+    (8, 32, 36),    // Q8_0
+    (20, 32, 20),   // IQ4_NL
     (12, 256, 144), // Q4_K
     (13, 256, 176), // Q5_K
     (14, 256, 212), // Q6_K
@@ -232,16 +260,23 @@ pub struct WeightRef<'a> {
 impl<'a> From<BufferSlice<'a>> for WeightRef<'a> {
     /// bf16 weights.
     fn from(data: BufferSlice<'a>) -> Self {
-        Self { data, scales: None, format: WeightFormat::Bf16, bias: None }
+        Self {
+            data,
+            scales: None,
+            format: WeightFormat::Bf16,
+            bias: None,
+        }
     }
 }
 
 /// Which matmul kernel runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MatmulKind {
-    /// Chosen from the shape: `Basic` when K is not a multiple of 8; matvec for up to 8 rows;
-    /// else the GEMM if the device has cooperative matrices and K is a multiple of 32; else
-    /// matvec in blocks of 8 rows.
+    /// Chosen from the shape: `Basic` when K is not a multiple of 8; matvec for up to 8 rows
+    /// (FP8 weights: up to 2); else the GEMM if the device has cooperative matrices and K is a
+    /// multiple of 32; else matvec in blocks of 8 rows. FP8 matvec reads 8 bytes of weights per
+    /// 8 x values per row, so from 4 rows on it is bound by the x loads (about 210 GB/s at 8
+    /// rows on an R9700, against about 490 for the GEMM).
     Auto,
     /// The first draft kernel (any even K).
     Basic,
@@ -268,12 +303,20 @@ impl Push {
 }
 
 fn need(cond: bool, what: impl FnOnce() -> String) -> Result<()> {
-    if cond { Ok(()) } else { Err(Error::Usage(what())) }
+    if cond {
+        Ok(())
+    } else {
+        Err(Error::Usage(what()))
+    }
 }
 
 fn fits(slice: &BufferSlice<'_>, elems: u64, name: &str, kernel: &str) -> Result<()> {
     need(slice.len() >= elems * 4, || {
-        format!("{kernel}: {name} has {} bytes, needs {}", slice.len(), elems * 4)
+        format!(
+            "{kernel}: {name} has {} bytes, needs {}",
+            slice.len(),
+            elems * 4
+        )
     })
 }
 
@@ -282,15 +325,25 @@ fn fits(slice: &BufferSlice<'_>, elems: u64, name: &str, kernel: &str) -> Result
 /// checked.
 fn whole(slice: &BufferSlice<'_>, unit: u64, name: &str, kernel: &str) -> Result<()> {
     let bytes = unit * 4;
-    need(bytes == 0 || (slice.len() >= bytes && slice.len().is_multiple_of(bytes)), || {
-        format!("{kernel}: {name} has {} bytes, not whole units of {bytes}", slice.len())
-    })
+    need(
+        bytes == 0 || (slice.len() >= bytes && slice.len().is_multiple_of(bytes)),
+        || {
+            format!(
+                "{kernel}: {name} has {} bytes, not whole units of {bytes}",
+                slice.len()
+            )
+        },
+    )
 }
 
 /// Spreads `blocks` workgroups over x and y so neither exceeds the device limit.
 fn spread(ctx: &Context, blocks: u32) -> [u32; 2] {
     let max_x = ctx.info().max_workgroup_count[0].min(65_535);
-    if blocks <= max_x { [blocks, 1] } else { [max_x, blocks.div_ceil(max_x)] }
+    if blocks <= max_x {
+        [blocks, 1]
+    } else {
+        [max_x, blocks.div_ceil(max_x)]
+    }
 }
 
 /// GGUF matmul kernels, per ggml type, built on request (a model uses a few of the types).
@@ -315,6 +368,12 @@ pub struct Kernels {
     matvec: [Vec<Kernel>; 3],
     /// GEMM builds per weight format, narrowest first; the last takes any M.
     matmul_coop: Option<[Vec<Coop>; 3]>,
+    /// The float8 x float8 GEMM builds (narrowest first) and the activation quantizer, on
+    /// devices with e4m3 cooperative matrices.
+    fp8_act: Option<(Vec<Coop>, Kernel)>,
+    /// Room for the quantized activations of `MatmulKind::Auto`'s float8 path (bytes, scales),
+    /// set by [`Kernels::set_fp8_act_scratch`].
+    fp8_scratch: Option<(Buffer, Buffer)>,
     rope: Kernel,
     /// Per [`KvFormat`], per keys per subgroup step (1, 2, 4).
     paged_attention: [[Kernel; 3]; 2],
@@ -339,6 +398,7 @@ pub struct Kernels {
 
 impl Kernels {
     /// Builds the kernels.
+    #[allow(clippy::too_many_lines)]
     pub fn new(ctx: &Context) -> Result<Self> {
         // The attention kernels hold a 256-dim head in at most 4 words per lane over at most 4
         // subgroups of a 128-thread workgroup, and the GEMM tiles assume 32 or 64 lanes: other
@@ -360,23 +420,90 @@ impl Kernels {
                 let rows = |f: &str, spirv: &[u8]| -> Result<Vec<Kernel>> {
                     MATVEC_ROWS
                         .iter()
-                        .map(|&nr| ctx.kernel(&format!("matvec_{f}x{nr}"), spirv, 5, MATMUL_PUSH, &[nr]))
+                        .map(|&nr| {
+                            ctx.kernel(&format!("matvec_{f}x{nr}"), spirv, 5, MATMUL_PUSH, &[nr])
+                        })
                         .collect()
                 };
-                [rows("bf16", MATVEC_BF16)?, rows("fp8", MATVEC_FP8)?, rows("int4", MATVEC_INT4)?]
+                [
+                    rows("bf16", MATVEC_BF16)?,
+                    rows("fp8", MATVEC_FP8)?,
+                    rows("int4", MATVEC_INT4)?,
+                ]
             },
             matmul_coop: if ctx.info().float16 && ctx.info().coop_f16.contains(&[16, 16, 16]) {
                 let builds = |f: &str, spirv: &[u8]| -> Result<Vec<Coop>> {
                     Ok(vec![
-                        Coop::new(ctx, &format!("matmul_coop_{f}_strip"), spirv, CoopShape::Strip)?,
-                        Coop::new(ctx, &format!("matmul_coop_{f}_stack"), spirv, CoopShape::Stack)?,
-                        Coop::new(ctx, &format!("matmul_coop_{f}_block"), spirv, CoopShape::Block)?,
+                        Coop::new(
+                            ctx,
+                            &format!("matmul_coop_{f}_strip"),
+                            spirv,
+                            CoopShape::Strip,
+                        )?,
+                        Coop::new(
+                            ctx,
+                            &format!("matmul_coop_{f}_stack"),
+                            spirv,
+                            CoopShape::Stack,
+                        )?,
+                        Coop::new(
+                            ctx,
+                            &format!("matmul_coop_{f}_block"),
+                            spirv,
+                            CoopShape::Block,
+                        )?,
                     ])
                 };
-                Some([builds("bf16", MATMUL_COOP)?, builds("fp8", MATMUL_COOP_FP8)?, builds("int4", MATMUL_COOP_INT4)?])
+                Some([
+                    builds("bf16", MATMUL_COOP)?,
+                    builds("fp8", MATMUL_COOP_FP8)?,
+                    builds("int4", MATMUL_COOP_INT4)?,
+                ])
             } else {
                 None
             },
+            fp8_act: if ctx.info().coop_fp8.contains(&[16, 16, 16]) {
+                let subgroups = (COOP_THREADS / ctx.info().subgroup_size.max(1)).clamp(2, 16);
+                // Measured on an R9700 (wave64, 4 subgroups) with examples/coop_sweep.rs: the
+                // stack build (64 x 16 tiles, 256-byte slices) streams the weight at 530-570
+                // GB/s for 8 to 64 rows; the block build (128 x 128, 128-byte slices, groups of 8
+                // row tiles) reaches about 240 TFLOP/s on prefill shapes.
+                let build =
+                    |name: &str, [wm, wn, sgm, sgn, bk]: [u32; 5], max_rows: u32| -> Result<Coop> {
+                        let kernel = ctx.kernel(
+                            name,
+                            MATMUL_COOP_F8,
+                            6,
+                            MATMUL_PUSH,
+                            &[wm, wn, sgm, sgn, bk, FP8_ACT_GROUP],
+                        )?;
+                        Ok(Coop {
+                            kernel,
+                            max_rows,
+                            bm: sgm * wm * 16,
+                            bn: sgn * wn * 16,
+                            bk,
+                        })
+                    };
+                Some((
+                    vec![
+                        build(
+                            "matmul_coop_f8_stack",
+                            [1, 1, subgroups, 1, 256],
+                            subgroups * 16,
+                        )?,
+                        build(
+                            "matmul_coop_f8_block",
+                            [4, 4, 2, subgroups / 2, 128],
+                            u32::MAX,
+                        )?,
+                    ],
+                    ctx.kernel("quant_fp8", QUANT_FP8, 3, 8, &[])?,
+                ))
+            } else {
+                None
+            },
+            fp8_scratch: None,
             rope: ctx.kernel("rope", ROPE, 3, 12, &[])?,
             paged_attention: [
                 [
@@ -407,16 +534,34 @@ impl Kernels {
             gelu: ctx.kernel("gelu", GELU, 1, 8, &[])?,
             conv1d: ctx.kernel("conv1d", CONV1D, 6, 12, &[CONV_KERNEL])?,
             conv_state: ctx.kernel("conv_state", CONV_STATE, 3, 12, &[CONV_KERNEL])?,
-            gated_delta: ctx.kernel("gated_delta", GATED_DELTA, 8, 36, &[DELTA_HEAD_DIM])?,
+            gated_delta: ctx.kernel(
+                "gated_delta",
+                GATED_DELTA,
+                8,
+                36,
+                &[DELTA_HEAD_DIM, DELTA_SPLIT],
+            )?,
             gate_mul: ctx.kernel("gate_mul", GATE_MUL, 2, 16, &[])?,
             moe_matvec: {
                 let rows = |f: &str, spirv: &[u8]| -> Result<Vec<Kernel>> {
                     MOE_ROWS
                         .iter()
-                        .map(|&nr| ctx.kernel(&format!("moe_matvec_{f}x{nr}"), spirv, 7, MATMUL_PUSH + 8, &[nr]))
+                        .map(|&nr| {
+                            ctx.kernel(
+                                &format!("moe_matvec_{f}x{nr}"),
+                                spirv,
+                                7,
+                                MATMUL_PUSH + 8,
+                                &[nr],
+                            )
+                        })
                         .collect()
                 };
-                [rows("bf16", MOE_MATVEC_BF16)?, rows("fp8", MOE_MATVEC_FP8)?, rows("int4", MOE_MATVEC_INT4)?]
+                [
+                    rows("bf16", MOE_MATVEC_BF16)?,
+                    rows("fp8", MOE_MATVEC_FP8)?,
+                    rows("int4", MOE_MATVEC_INT4)?,
+                ]
             },
             moe_route: ctx.kernel("moe_route", MOE_ROUTE, 4, 20, &[])?,
             moe_combine: ctx.kernel("moe_combine", MOE_COMBINE, 3, 12, &[])?,
@@ -461,13 +606,24 @@ impl Kernels {
         accumulate: bool,
     ) -> Result<()> {
         need(dim.is_multiple_of(2), || "embed: odd dim".into())?;
-        need(table.len() >= u64::from(dim) * 2 && table.len().is_multiple_of(u64::from(dim) * 2), || {
-            format!("embed: a table of {} bytes is not rows of {dim} bf16 values", table.len())
-        })?;
+        need(
+            table.len() >= u64::from(dim) * 2 && table.len().is_multiple_of(u64::from(dim) * 2),
+            || {
+                format!(
+                    "embed: a table of {} bytes is not rows of {dim} bf16 values",
+                    table.len()
+                )
+            },
+        )?;
         fits(&ids, u64::from(rows), "ids", "embed")?;
         fits(&out, u64::from(rows) * u64::from(dim), "out", "embed")?;
         let push = Push::default().u(rows).u(dim).u(u32::from(accumulate));
-        rec.dispatch(&self.embed, &[ids, table, out], &push.0, [(dim / 2).div_ceil(256), rows, 1])
+        rec.dispatch(
+            &self.embed,
+            &[ids, table, out],
+            &push.0,
+            [(dim / 2).div_ceil(256), rows, 1],
+        )
     }
 
     /// Layer norm of `rows` rows of `dim` with weight and bias f32 `[dim]`. `out` may be `x`.
@@ -490,10 +646,15 @@ impl Kernels {
         fits(&bias, u64::from(dim), "bias", "layernorm")?;
         let push = Push::default().u(rows).u(dim).f(eps);
         let [gx, gy] = spread(&self.ctx, rows);
-        rec.dispatch(&self.layernorm, &[x, weight, bias, out], &push.0, [gx, gy, 1])
+        rec.dispatch(
+            &self.layernorm,
+            &[x, weight, bias, out],
+            &push.0,
+            [gx, gy, 1],
+        )
     }
 
-    /// Causal depthwise convolution (width [`CONV_KERNEL`]) + SiLU of the first `channels`
+    /// Causal depthwise convolution (width [`CONV_KERNEL`]) + `SiLU` of the first `channels`
     /// floats of rows of `stride`, continuing each sequence from its state: `info [rows, 3]` =
     /// (state slot, first row of the sequence in the batch, the position of that first row);
     /// each row's own position comes from `positions`. See `conv1d.comp`.
@@ -506,15 +667,37 @@ impl Kernels {
         channels: u32,
         stride: u32,
     ) -> Result<()> {
-        need(stride >= channels, || "conv1d: stride below channels".into())?;
-        fits(&x, u64::from(rows.saturating_sub(1)) * u64::from(stride) + u64::from(channels), "x", "conv1d")?;
-        fits(&w, u64::from(channels) * u64::from(CONV_KERNEL), "w", "conv1d")?;
+        need(stride >= channels, || {
+            "conv1d: stride below channels".into()
+        })?;
+        fits(
+            &x,
+            u64::from(rows.saturating_sub(1)) * u64::from(stride) + u64::from(channels),
+            "x",
+            "conv1d",
+        )?;
+        fits(
+            &w,
+            u64::from(channels) * u64::from(CONV_KERNEL),
+            "w",
+            "conv1d",
+        )?;
         fits(&info, u64::from(rows) * 3, "info", "conv1d")?;
         fits(&out, u64::from(rows) * u64::from(channels), "out", "conv1d")?;
         fits(&positions, u64::from(rows), "positions", "conv1d")?;
-        whole(&state, u64::from(CONV_KERNEL - 1) * u64::from(channels), "state (slots of K - 1 rows)", "conv1d")?;
+        whole(
+            &state,
+            u64::from(CONV_KERNEL - 1) * u64::from(channels),
+            "state (slots of K - 1 rows)",
+            "conv1d",
+        )?;
         let push = Push::default().u(rows).u(channels).u(stride);
-        rec.dispatch(&self.conv1d, &[x, w, state, info, positions, out], &push.0, [channels.div_ceil(256), rows, 1])
+        rec.dispatch(
+            &self.conv1d,
+            &[x, w, state, info, positions, out],
+            &push.0,
+            [channels.div_ceil(256), rows, 1],
+        )
     }
 
     /// After [`conv1d`](Self::conv1d): each sequence's state keeps its last inputs. `seqs [n, 4]`
@@ -530,12 +713,24 @@ impl Kernels {
         channels: u32,
         stride: u32,
     ) -> Result<()> {
-        need(stride >= channels, || "conv_state: stride below channels".into())?;
+        need(stride >= channels, || {
+            "conv_state: stride below channels".into()
+        })?;
         fits(&seqs, u64::from(n) * 4, "seqs", "conv_state")?;
         fits(&x, u64::from(channels), "x", "conv_state")?;
-        whole(&state, u64::from(CONV_KERNEL - 1) * u64::from(channels), "state (slots of K - 1 rows)", "conv_state")?;
+        whole(
+            &state,
+            u64::from(CONV_KERNEL - 1) * u64::from(channels),
+            "state (slots of K - 1 rows)",
+            "conv_state",
+        )?;
         let push = Push::default().u(n).u(channels).u(stride);
-        rec.dispatch(&self.conv_state, &[x, state, seqs], &push.0, [channels.div_ceil(256), n, 1])
+        rec.dispatch(
+            &self.conv_state,
+            &[x, state, seqs],
+            &push.0,
+            [channels.div_ceil(256), n, 1],
+        )
     }
 
     /// The gated delta rule over each sequence's rows, gated RMS norm included (see
@@ -547,15 +742,30 @@ impl Kernels {
         n: u32,
         shape: DeltaShape,
     ) -> Result<()> {
-        let DeltaShape { k_heads, v_heads, channels, pstride, z_off, b_off, a_off, eps, tiled } = shape;
+        let DeltaShape {
+            k_heads,
+            v_heads,
+            channels,
+            pstride,
+            z_off,
+            b_off,
+            a_off,
+            eps,
+            tiled,
+        } = shape;
         let d = DELTA_HEAD_DIM;
         need(
-            k_heads > 0 && v_heads.is_multiple_of(k_heads) && channels == (2 * k_heads + v_heads) * d,
+            k_heads > 0
+                && v_heads.is_multiple_of(k_heads)
+                && channels == (2 * k_heads + v_heads) * d,
             || format!("gated_delta: bad shape {shape:?}"),
         )?;
-        need(z_off + v_heads * d <= pstride && b_off + v_heads <= pstride && a_off + v_heads <= pstride, || {
-            format!("gated_delta: offsets outside the row {shape:?}")
-        })?;
+        need(
+            z_off + v_heads * d <= pstride
+                && b_off + v_heads <= pstride
+                && a_off + v_heads <= pstride,
+            || format!("gated_delta: offsets outside the row {shape:?}"),
+        )?;
         let [conv, proj, a_log, dt_bias, norm_w, state, seqs, out] = &buffers;
         let op = "gated_delta";
         fits(seqs, u64::from(n) * 4, "seqs", op)?;
@@ -564,10 +774,23 @@ impl Kernels {
         fits(a_log, u64::from(v_heads), "a_log", op)?;
         fits(dt_bias, u64::from(v_heads), "dt_bias", op)?;
         fits(norm_w, u64::from(d), "norm_w", op)?;
-        whole(state, u64::from(v_heads) * u64::from(d) * u64::from(d), "state (slots of nv x DK x DV)", op)?;
+        whole(
+            state,
+            u64::from(v_heads) * u64::from(d) * u64::from(d),
+            "state (slots of nv x DK x DV)",
+            op,
+        )?;
         fits(out, u64::from(v_heads) * u64::from(d), "out", op)?;
-        let push =
-            Push::default().u(k_heads).u(v_heads).u(channels).u(pstride).u(z_off).u(b_off).u(a_off).f(eps).u(u32::from(tiled));
+        let push = Push::default()
+            .u(k_heads)
+            .u(v_heads)
+            .u(channels)
+            .u(pstride)
+            .u(z_off)
+            .u(b_off)
+            .u(a_off)
+            .f(eps)
+            .u(u32::from(tiled));
         rec.dispatch(&self.gated_delta, &buffers, &push.0, [v_heads, n, 1])
     }
 
@@ -585,18 +808,52 @@ impl Kernels {
         shape: MoeShape,
         renorm: bool,
     ) -> Result<()> {
-        let MoeShape { rows, experts, top_k, cap } = shape;
+        let MoeShape {
+            rows,
+            experts,
+            top_k,
+            cap,
+        } = shape;
         need(
-            experts > 0 && experts <= MOE_MAX_EXPERTS && top_k > 0 && top_k <= MOE_MAX_TOP_K.min(experts) && cap >= rows,
+            experts > 0
+                && experts <= MOE_MAX_EXPERTS
+                && top_k > 0
+                && top_k <= MOE_MAX_TOP_K.min(experts)
+                && cap >= rows,
             || format!("moe_route: bad shape {shape:?}"),
         )?;
-        fits(&logits, u64::from(rows) * u64::from(experts), "logits", "moe_route")?;
-        fits(&weights, u64::from(rows) * u64::from(top_k), "weights", "moe_route")?;
-        fits(&lists, u64::from(experts) * u64::from(cap), "lists", "moe_route")?;
+        fits(
+            &logits,
+            u64::from(rows) * u64::from(experts),
+            "logits",
+            "moe_route",
+        )?;
+        fits(
+            &weights,
+            u64::from(rows) * u64::from(top_k),
+            "weights",
+            "moe_route",
+        )?;
+        fits(
+            &lists,
+            u64::from(experts) * u64::from(cap),
+            "lists",
+            "moe_route",
+        )?;
         fits(&counts, u64::from(experts), "counts", "moe_route")?;
         rec.fill(counts.prefix(u64::from(experts) * 4)?, 0)?;
-        let push = Push::default().u(rows).u(experts).u(top_k).u(cap).u(u32::from(renorm));
-        rec.dispatch(&self.moe_route, &[logits, weights, lists, counts], &push.0, [rows.div_ceil(64), 1, 1])
+        let push = Push::default()
+            .u(rows)
+            .u(experts)
+            .u(top_k)
+            .u(cap)
+            .u(u32::from(renorm));
+        rec.dispatch(
+            &self.moe_route,
+            &[logits, weights, lists, counts],
+            &push.0,
+            [rows.div_ceil(64), 1, 1],
+        )
     }
 
     /// The experts' matmuls after [`moe_route`](Self::moe_route): `w` stacks every expert's
@@ -617,12 +874,28 @@ impl Kernels {
         accumulate: bool,
     ) -> Result<()> {
         let w: WeightRef<'a> = w.into();
-        let MoeShape { rows, experts, top_k, cap } = shape;
+        let MoeShape {
+            rows,
+            experts,
+            top_k,
+            cap,
+        } = shape;
         let pairs = rows * top_k;
-        need(k.is_multiple_of(8) && rows > 0 && (xdiv == 1 || xdiv == top_k), || format!("moe_matmul: bad k {k} or xdiv {xdiv}"))?;
+        need(
+            k.is_multiple_of(8) && rows > 0 && (xdiv == 1 || xdiv == top_k),
+            || format!("moe_matmul: bad k {k} or xdiv {xdiv}"),
+        )?;
         need(w.bias.is_none(), || "moe_matmul: no bias".into())?;
-        need(experts > 0 && top_k > 0 && top_k <= experts && cap >= rows, || format!("moe_matmul: bad shape {shape:?}"))?;
-        fits(&lists, u64::from(experts) * u64::from(cap), "lists", "moe_matmul")?;
+        need(
+            experts > 0 && top_k > 0 && top_k <= experts && cap >= rows,
+            || format!("moe_matmul: bad shape {shape:?}"),
+        )?;
+        fits(
+            &lists,
+            u64::from(experts) * u64::from(cap),
+            "lists",
+            "moe_matmul",
+        )?;
         fits(&counts, u64::from(experts), "counts", "moe_matmul")?;
         let x_rows = if xdiv == 1 { pairs } else { rows };
         fits(&x, u64::from(x_rows) * u64::from(k), "x", "moe_matmul")?;
@@ -631,29 +904,43 @@ impl Kernels {
         let (wbytes, bn, bk) = match w.format {
             WeightFormat::Bf16 => (u64::from(en) * u64::from(k) * 2, en, k),
             WeightFormat::Fp8 { bn, bk } => {
-                need(bn > 0 && bk > 0 && bk.is_multiple_of(8) && (bn == 1 || n.is_multiple_of(bn)), || {
-                    format!("moe_matmul: fp8 blocks {bn} x {bk} cut experts of {n} rows")
-                })?;
+                need(
+                    bn > 0 && bk > 0 && bk.is_multiple_of(8) && (bn == 1 || n.is_multiple_of(bn)),
+                    || format!("moe_matmul: fp8 blocks {bn} x {bk} cut experts of {n} rows"),
+                )?;
                 (u64::from(en) * u64::from(k), bn, bk)
             }
             WeightFormat::Int4 { group } => {
-                need(group > 0 && group.is_multiple_of(8), || format!("moe_matmul: bad int4 group {group}"))?;
+                need(group > 0 && group.is_multiple_of(8), || {
+                    format!("moe_matmul: bad int4 group {group}")
+                })?;
                 (u64::from(en) * u64::from(k) / 2, 1, group)
             }
             WeightFormat::Gguf { ty } => {
                 let (qk, slot) = gguf_layout(ty)?;
-                need(k.is_multiple_of(qk), || format!("moe_matmul: k {k} is not whole GGUF blocks of {qk}"))?;
+                need(k.is_multiple_of(qk), || {
+                    format!("moe_matmul: k {k} is not whole GGUF blocks of {qk}")
+                })?;
                 (u64::from(en) * u64::from(k / qk) * u64::from(slot), 1, qk)
             }
         };
-        need(w.data.len() >= wbytes, || "moe_matmul: weight too small".into())?;
+        need(w.data.len() >= wbytes, || {
+            "moe_matmul: weight too small".into()
+        })?;
         let kblocks = k.div_ceil(bk);
         let scales = match w.format {
             WeightFormat::Bf16 => w.data,
             WeightFormat::Gguf { ty } => self.gguf_tables(ty)?,
             _ => {
-                let s = w.scales.ok_or_else(|| Error::Usage("moe_matmul: quantized weight without scales".into()))?;
-                fits(&s, u64::from(en.div_ceil(bn)) * u64::from(kblocks), "scales", "moe_matmul")?;
+                let s = w.scales.ok_or_else(|| {
+                    Error::Usage("moe_matmul: quantized weight without scales".into())
+                })?;
+                fits(
+                    &s,
+                    u64::from(en.div_ceil(bn)) * u64::from(kblocks),
+                    "scales",
+                    "moe_matmul",
+                )?;
                 s
             }
         };
@@ -673,7 +960,11 @@ impl Kernels {
         let i = usize::from(pairs > 2 * experts);
         let nr = MOE_ROWS[i];
         let kernel = match w.format {
-            WeightFormat::Gguf { ty } => &self.gguf.moe.get(&ty).ok_or_else(|| Self::gguf_missing(ty, "moe_matmul"))?[i],
+            WeightFormat::Gguf { ty } => &self
+                .gguf
+                .moe
+                .get(&ty)
+                .ok_or_else(|| Self::gguf_missing(ty, "moe_matmul"))?[i],
             _ => &self.moe_matvec[w.format.index()][i],
         };
         rec.dispatch(
@@ -697,10 +988,25 @@ impl Kernels {
         top_k: u32,
     ) -> Result<()> {
         fits(&h, u64::from(rows) * u64::from(dim), "h", "moe_combine")?;
-        fits(&y, u64::from(rows) * u64::from(top_k) * u64::from(dim), "y", "moe_combine")?;
-        fits(&weights, u64::from(rows) * u64::from(top_k), "weights", "moe_combine")?;
+        fits(
+            &y,
+            u64::from(rows) * u64::from(top_k) * u64::from(dim),
+            "y",
+            "moe_combine",
+        )?;
+        fits(
+            &weights,
+            u64::from(rows) * u64::from(top_k),
+            "weights",
+            "moe_combine",
+        )?;
         let push = Push::default().u(rows).u(dim).u(top_k);
-        rec.dispatch(&self.moe_combine, &[h, y, weights], &push.0, [dim.div_ceil(256), rows, 1])
+        rec.dispatch(
+            &self.moe_combine,
+            &[h, y, weights],
+            &push.0,
+            [dim.div_ceil(256), rows, 1],
+        )
     }
 
     /// `x[r, i] *= sigmoid(g[r * gstride + goff + i])` for `i < width`.
@@ -716,9 +1022,19 @@ impl Kernels {
         goff: u32,
     ) -> Result<()> {
         fits(&x, u64::from(rows) * u64::from(width), "x", "gate_mul")?;
-        fits(&g, u64::from(rows.saturating_sub(1)) * u64::from(gstride) + u64::from(goff + width), "g", "gate_mul")?;
+        fits(
+            &g,
+            u64::from(rows.saturating_sub(1)) * u64::from(gstride) + u64::from(goff + width),
+            "g",
+            "gate_mul",
+        )?;
         let push = Push::default().u(rows).u(width).u(gstride).u(goff);
-        rec.dispatch(&self.gate_mul, &[x, g], &push.0, [width.div_ceil(256), rows, 1])
+        rec.dispatch(
+            &self.gate_mul,
+            &[x, g],
+            &push.0,
+            [width.div_ceil(256), rows, 1],
+        )
     }
 
     /// Exact (erf) GELU of `n` values, in place.
@@ -727,7 +1043,12 @@ impl Kernels {
     }
 
     /// The tanh approximation of GELU (`gelu_pytorch_tanh`) of `n` values, in place.
-    pub fn gelu_tanh<'a>(&'a self, rec: &mut Recorder<'a>, x: BufferSlice<'a>, n: u32) -> Result<()> {
+    pub fn gelu_tanh<'a>(
+        &'a self,
+        rec: &mut Recorder<'a>,
+        x: BufferSlice<'a>,
+        n: u32,
+    ) -> Result<()> {
         self.activation(rec, x, n, 2)
     }
 
@@ -736,7 +1057,13 @@ impl Kernels {
         self.activation(rec, x, n, 1)
     }
 
-    fn activation<'a>(&'a self, rec: &mut Recorder<'a>, x: BufferSlice<'a>, n: u32, op: u32) -> Result<()> {
+    fn activation<'a>(
+        &'a self,
+        rec: &mut Recorder<'a>,
+        x: BufferSlice<'a>,
+        n: u32,
+        op: u32,
+    ) -> Result<()> {
         fits(&x, u64::from(n), "x", "activation")?;
         let push = Push::default().u(n).u(op);
         let [gx, gy] = spread(&self.ctx, n.div_ceil(256));
@@ -774,7 +1101,9 @@ impl Kernels {
         let elems = u64::from(rows) * u64::from(dim);
         fits(&x, elems, "x", "rmsnorm")?;
         fits(&out, elems, "out", "rmsnorm")?;
-        need(weight.len() >= u64::from(dim) * 2, || "rmsnorm: weight too small".into())?;
+        need(weight.len() >= u64::from(dim) * 2, || {
+            "rmsnorm: weight too small".into()
+        })?;
         let push = Push::default().u(rows).u(dim).f(eps).f(offset);
         let [gx, gy] = spread(&self.ctx, rows);
         rec.dispatch(&self.rmsnorm, &[x, weight, out], &push.0, [gx, gy, 1])
@@ -797,13 +1126,177 @@ impl Kernels {
         self.matmul_with(MatmulKind::Auto, rec, x, w, y, m, n, k, accumulate)
     }
 
+    /// Whether the float8 x float8 GEMM ([`Kernels::matmul_fp8_act`]) runs on this device.
+    pub fn has_fp8_act(&self) -> bool {
+        self.fp8_act.is_some()
+    }
+
+    /// Rows of the quantized activations [`Kernels::quant_fp8`] writes for `m` rows: `m`
+    /// rounded up to the GEMM's tile height (the extra rows are zero).
+    pub fn fp8_act_rows(m: u32) -> u32 {
+        m.div_ceil(FP8_ACT_ROWS) * FP8_ACT_ROWS
+    }
+
+    /// Quantizes `x` f32 `[m, k]` row by row to float8 e4m3 for [`Kernels::matmul_fp8_act`]:
+    /// `q` bytes `[fp8_act_rows(m), k]`, `scales` f32 `[fp8_act_rows(m)]` (see
+    /// `quant_fp8.comp`). `k % 4 == 0`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn quant_fp8<'a>(
+        &'a self,
+        rec: &mut Recorder<'a>,
+        x: BufferSlice<'a>,
+        q: BufferSlice<'a>,
+        scales: BufferSlice<'a>,
+        m: u32,
+        k: u32,
+    ) -> Result<()> {
+        let (_, kernel) = self
+            .fp8_act
+            .as_ref()
+            .ok_or_else(|| Error::Usage("quant_fp8: no float8 matrices on the device".into()))?;
+        let rows = Self::fp8_act_rows(m);
+        need(m > 0 && k.is_multiple_of(16), || {
+            format!("quant_fp8: {m} rows of {k}")
+        })?;
+        fits(&x, u64::from(m) * u64::from(k), "x", "quant_fp8")?;
+        fits(&q, u64::from(rows) * u64::from(k / 4), "q", "quant_fp8")?;
+        fits(&scales, u64::from(rows), "scales", "quant_fp8")?;
+        let push = Push::default().u(m).u(k);
+        rec.dispatch(kernel, &[x, q, scales], &push.0, [rows, 1, 1])
+    }
+
+    /// Gives `MatmulKind::Auto` room for quantized activations: `q` at least
+    /// `fp8_act_rows(m) * k` bytes and `scales` `fp8_act_rows(m)` floats for the largest `m`
+    /// and `k` it should take to the float8 GEMM. Without it (or for larger shapes) FP8
+    /// weights go through the f16 GEMM.
+    pub fn set_fp8_act_scratch(&mut self, q: Buffer, scales: Buffer) {
+        self.fp8_scratch = Some((q, scales));
+    }
+
+    /// The float8 build for `m` rows of `k`, if this weight and shape can take that path:
+    /// FP8 with a scale constant along `k`, `n` a multiple of 16, a build whose slice divides `k`.
+    fn fp8_act_build(&self, w: &WeightRef<'_>, m: u32, n: u32, k: u32) -> Option<&Coop> {
+        let (builds, _) = self.fp8_act.as_ref()?;
+        let WeightFormat::Fp8 { bn, bk } = w.format else {
+            return None;
+        };
+        if !(bk >= k && (bn == 1 || bn >= n) && n.is_multiple_of(16) && k.is_multiple_of(16)) {
+            return None;
+        }
+        builds
+            .iter()
+            .find(|c| m <= c.max_rows && k.is_multiple_of(c.bk))
+    }
+
+    /// `y [m, n] (+)= x W^T` from activations quantized by [`Kernels::quant_fp8`] (`q`,
+    /// `qscales`) and FP8 weights scaled per output channel or per tensor, on the float8
+    /// matrix units (see `matmul_coop_f8.comp`). `n % 16 == 0`, and `k` a multiple of 128
+    /// (of 256 for up to 64 rows on wave64).
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul_fp8_act<'a>(
+        &'a self,
+        rec: &mut Recorder<'a>,
+        q: BufferSlice<'a>,
+        qscales: BufferSlice<'a>,
+        w: WeightRef<'a>,
+        y: BufferSlice<'a>,
+        m: u32,
+        n: u32,
+        k: u32,
+        accumulate: bool,
+    ) -> Result<()> {
+        self.fp8_act_core(rec, q, qscales, w, y, [m, n, k, n], accumulate)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fp8_act_core<'a>(
+        &'a self,
+        rec: &mut Recorder<'a>,
+        q: BufferSlice<'a>,
+        qscales: BufferSlice<'a>,
+        w: WeightRef<'a>,
+        y: BufferSlice<'a>,
+        [m, n, k, ystride]: [u32; 4],
+        accumulate: bool,
+    ) -> Result<()> {
+        need(self.fp8_act.is_some(), || {
+            "matmul_fp8_act: no float8 matrices on the device".into()
+        })?;
+        let WeightFormat::Fp8 { bn, bk } = w.format else {
+            return Err(Error::Usage("matmul_fp8_act: the weight is not FP8".into()));
+        };
+        need(m > 0 && ystride >= n, || {
+            format!("matmul_fp8_act: {m} rows, ystride {ystride} < n {n}")
+        })?;
+        let c = self.fp8_act_build(&w, m, n, k).ok_or_else(|| {
+            Error::Usage(format!(
+                "matmul_fp8_act: no build for {m} x {n} x {k}, fp8 blocks {bn} x {bk}"
+            ))
+        })?;
+        let rows = Self::fp8_act_rows(m);
+        fits(
+            &q,
+            u64::from(rows) * u64::from(k / 4),
+            "q",
+            "matmul_fp8_act",
+        )?;
+        fits(&qscales, u64::from(rows), "qscales", "matmul_fp8_act")?;
+        fits(
+            &y,
+            u64::from(m - 1) * u64::from(ystride) + u64::from(n),
+            "y",
+            "matmul_fp8_act",
+        )?;
+        need(w.data.len() >= u64::from(n) * u64::from(k), || {
+            "matmul_fp8_act: weight too small".into()
+        })?;
+        let scales = w
+            .scales
+            .ok_or_else(|| Error::Usage("matmul_fp8_act: no scales".into()))?;
+        fits(
+            &scales,
+            if bn == 1 { u64::from(n) } else { 1 },
+            "scales",
+            "matmul_fp8_act",
+        )?;
+        if let Some(b) = &w.bias {
+            fits(b, u64::from(n), "bias", "matmul_fp8_act")?;
+        }
+        let push = Push::default()
+            .u(m)
+            .u(n)
+            .u(k)
+            .u(u32::from(accumulate))
+            .u(bn)
+            .u(bk)
+            .u(1)
+            .u(u32::from(w.bias.is_some()))
+            .u(ystride);
+        let [gx, gy] = spread(&self.ctx, n.div_ceil(c.bn) * m.div_ceil(c.bm));
+        let bias = w.bias.unwrap_or(y);
+        rec.dispatch(
+            &c.kernel,
+            &[q, w.data, y, scales, bias, qscales],
+            &push.0,
+            [gx, gy, 1],
+        )
+    }
+
+    /// Most rows `MatmulKind::Auto` gives the matvec kernel when the GEMM can run instead.
+    fn matvec_max_rows(format: WeightFormat) -> u32 {
+        match format {
+            WeightFormat::Fp8 { .. } => 2,
+            _ => 8,
+        }
+    }
+
     /// Whether the cooperative-matrix GEMM is available.
     pub fn has_coop(&self) -> bool {
         self.matmul_coop.is_some()
     }
 
     /// Builds the GGUF matmul kernels of the given ggml types (decode, and the GEMM where the
-    /// device has cooperative matrices; the MoE kernel with `moe`). Types already built are
+    /// device has cooperative matrices; the `MoE` kernel with `moe`). Types already built are
     /// skipped.
     pub fn prepare_gguf(&mut self, types: &[u32], moe: bool) -> Result<()> {
         let ctx = self.ctx.clone();
@@ -817,7 +1310,15 @@ impl Kernels {
             if let std::collections::hash_map::Entry::Vacant(slot) = self.gguf.matvec.entry(ty) {
                 let k = MATVEC_ROWS
                     .iter()
-                    .map(|&nr| ctx.kernel(&format!("matvec_gguf{ty}x{nr}"), MATVEC_GGUF, 5, MATMUL_PUSH, &[nr, ty]))
+                    .map(|&nr| {
+                        ctx.kernel(
+                            &format!("matvec_gguf{ty}x{nr}"),
+                            MATVEC_GGUF,
+                            5,
+                            MATMUL_PUSH,
+                            &[nr, ty],
+                        )
+                    })
                     .collect::<Result<Vec<_>>>()?;
                 slot.insert(k);
             }
@@ -825,14 +1326,30 @@ impl Kernels {
                 let b = [CoopShape::Strip, CoopShape::Stack, CoopShape::Block]
                     .iter()
                     .enumerate()
-                    .map(|(i, &shape)| Coop::with_spec(&ctx, &format!("matmul_coop_gguf{ty}_{i}"), MATMUL_COOP_GGUF, shape, &[ty]))
+                    .map(|(i, &shape)| {
+                        Coop::with_spec(
+                            &ctx,
+                            &format!("matmul_coop_gguf{ty}_{i}"),
+                            MATMUL_COOP_GGUF,
+                            shape,
+                            &[ty],
+                        )
+                    })
                     .collect::<Result<Vec<_>>>()?;
                 self.gguf.coop.insert(ty, b);
             }
             if moe && !self.gguf.moe.contains_key(&ty) {
                 let k = MOE_ROWS
                     .iter()
-                    .map(|&nr| ctx.kernel(&format!("moe_matvec_gguf{ty}x{nr}"), MOE_MATVEC_GGUF, 7, MATMUL_PUSH + 8, &[nr, ty]))
+                    .map(|&nr| {
+                        ctx.kernel(
+                            &format!("moe_matvec_gguf{ty}x{nr}"),
+                            MOE_MATVEC_GGUF,
+                            7,
+                            MATMUL_PUSH + 8,
+                            &[nr, ty],
+                        )
+                    })
                     .collect::<Result<Vec<_>>>()?;
                 self.gguf.moe.insert(ty, k);
             }
@@ -842,11 +1359,17 @@ impl Kernels {
 
     /// The tables buffer bound in the scales slot of the GGUF kernels.
     fn gguf_tables(&self, ty: u32) -> Result<BufferSlice<'_>> {
-        self.gguf.tables.as_ref().map(bellows_vk::Buffer::all).ok_or_else(|| Self::gguf_missing(ty, "gguf tables"))
+        self.gguf
+            .tables
+            .as_ref()
+            .map(bellows_vk::Buffer::all)
+            .ok_or_else(|| Self::gguf_missing(ty, "gguf tables"))
     }
 
     fn gguf_missing(ty: u32, what: &str) -> Error {
-        Error::Usage(format!("{what}: GGUF type {ty} not prepared (Kernels::prepare_gguf)"))
+        Error::Usage(format!(
+            "{what}: GGUF type {ty} not prepared (Kernels::prepare_gguf)"
+        ))
     }
 
     /// [`matmul`](Self::matmul) with an explicit kernel choice (benchmarks and tests).
@@ -882,7 +1405,15 @@ impl Kernels {
         ystride: u32,
         accumulate: bool,
     ) -> Result<()> {
-        self.matmul_core(MatmulKind::Auto, rec, x, w.into(), y, [m, n, k, ystride], accumulate)
+        self.matmul_core(
+            MatmulKind::Auto,
+            rec,
+            x,
+            w.into(),
+            y,
+            [m, n, k, ystride],
+            accumulate,
+        )
     }
 
     #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
@@ -896,26 +1427,37 @@ impl Kernels {
         [m, n, k, ystride]: [u32; 4],
         accumulate: bool,
     ) -> Result<()> {
-        need(k.is_multiple_of(2) && m > 0 && ystride >= n, || "matmul: odd k, no rows or ystride < n".into())?;
+        need(k.is_multiple_of(2) && m > 0 && ystride >= n, || {
+            "matmul: odd k, no rows or ystride < n".into()
+        })?;
         fits(&x, u64::from(m) * u64::from(k), "x", "matmul")?;
-        fits(&y, u64::from(m - 1) * u64::from(ystride) + u64::from(n), "y", "matmul")?;
+        fits(
+            &y,
+            u64::from(m - 1) * u64::from(ystride) + u64::from(n),
+            "y",
+            "matmul",
+        )?;
         let (wbytes, bn, bk) = match w.format {
             WeightFormat::Bf16 => (u64::from(n) * u64::from(k) * 2, n, k),
             WeightFormat::Fp8 { bn, bk } => {
-                need(bn > 0 && bk > 0 && bk.is_multiple_of(8) && k.is_multiple_of(8), || {
-                    format!("matmul: bad fp8 blocks {bn} x {bk} for k {k}")
-                })?;
+                need(
+                    bn > 0 && bk > 0 && bk.is_multiple_of(8) && k.is_multiple_of(8),
+                    || format!("matmul: bad fp8 blocks {bn} x {bk} for k {k}"),
+                )?;
                 (u64::from(n) * u64::from(k), bn, bk)
             }
             WeightFormat::Int4 { group } => {
-                need(group > 0 && group.is_multiple_of(8) && k.is_multiple_of(8), || {
-                    format!("matmul: bad int4 group {group} for k {k}")
-                })?;
+                need(
+                    group > 0 && group.is_multiple_of(8) && k.is_multiple_of(8),
+                    || format!("matmul: bad int4 group {group} for k {k}"),
+                )?;
                 (u64::from(n) * u64::from(k) / 2, 1, group)
             }
             WeightFormat::Gguf { ty } => {
                 let (qk, slot) = gguf_layout(ty)?;
-                need(k.is_multiple_of(qk), || format!("matmul: k {k} is not whole GGUF blocks of {qk}"))?;
+                need(k.is_multiple_of(qk), || {
+                    format!("matmul: k {k} is not whole GGUF blocks of {qk}")
+                })?;
                 (u64::from(n) * u64::from(k / qk) * u64::from(slot), 1, qk)
             }
         };
@@ -925,8 +1467,15 @@ impl Kernels {
             WeightFormat::Bf16 => w.data,
             WeightFormat::Gguf { ty } => self.gguf_tables(ty)?,
             WeightFormat::Fp8 { .. } | WeightFormat::Int4 { .. } => {
-                let s = w.scales.ok_or_else(|| Error::Usage("matmul: quantized weight without scales".into()))?;
-                fits(&s, u64::from(n.div_ceil(bn)) * u64::from(kblocks), "scales", "matmul")?;
+                let s = w.scales.ok_or_else(|| {
+                    Error::Usage("matmul: quantized weight without scales".into())
+                })?;
+                fits(
+                    &s,
+                    u64::from(n.div_ceil(bn)) * u64::from(kblocks),
+                    "scales",
+                    "matmul",
+                )?;
                 s
             }
         };
@@ -947,48 +1496,103 @@ impl Kernels {
         let wd = w.data;
         // Unused binding without a bias.
         let bias = w.bias.unwrap_or(y);
+        // FP8 weights with a scale constant along K: quantize the rows to e4m3 and use the
+        // float8 matrix units, when the device has them and scratch was set.
+        if kind == MatmulKind::Auto
+            && m > Self::matvec_max_rows(w.format)
+            && let Some((sq, ss)) = &self.fp8_scratch
+            && self.fp8_act_build(&w, m, n, k).is_some()
+            && sq.size() >= u64::from(Self::fp8_act_rows(m)) * u64::from(k)
+            && ss.size() >= 4 * u64::from(Self::fp8_act_rows(m))
+        {
+            self.quant_fp8(rec, x, sq.all(), ss.all(), m, k)?;
+            return self.fp8_act_core(
+                rec,
+                sq.all(),
+                ss.all(),
+                w,
+                y,
+                [m, n, k, ystride],
+                accumulate,
+            );
+        }
         let path = match kind {
             MatmulKind::Coop => Path::Coop,
             MatmulKind::Basic => Path::Basic,
             MatmulKind::Auto if !k.is_multiple_of(8) => Path::Basic,
-            MatmulKind::Auto if m > 8 && self.matmul_coop.is_some() && k.is_multiple_of(COOP_BK) => Path::Coop,
+            MatmulKind::Auto
+                if m > Self::matvec_max_rows(w.format)
+                    && self.matmul_coop.is_some()
+                    && k.is_multiple_of(COOP_BK) =>
+            {
+                Path::Coop
+            }
             MatmulKind::Matvec | MatmulKind::Auto => Path::Matvec,
         };
         match path {
             Path::Matvec => {
-                need(k.is_multiple_of(8), || "matvec: k must be a multiple of 8".into())?;
-                let i = MATVEC_ROWS.iter().position(|&r| r >= m).unwrap_or(MATVEC_ROWS.len() - 1);
+                need(k.is_multiple_of(8), || {
+                    "matvec: k must be a multiple of 8".into()
+                })?;
+                let i = MATVEC_ROWS
+                    .iter()
+                    .position(|&r| r >= m)
+                    .unwrap_or(MATVEC_ROWS.len() - 1);
                 let rows = MATVEC_ROWS[i];
                 let [gx, gy] = spread(&self.ctx, n.div_ceil(MATVEC_COLS));
                 let kernel = match w.format {
-                    WeightFormat::Gguf { ty } => &self.gguf.matvec.get(&ty).ok_or_else(|| Self::gguf_missing(ty, "matvec"))?[i],
+                    WeightFormat::Gguf { ty } => &self
+                        .gguf
+                        .matvec
+                        .get(&ty)
+                        .ok_or_else(|| Self::gguf_missing(ty, "matvec"))?[i],
                     _ => &self.matvec[fi][i],
                 };
-                rec.dispatch(kernel, &[x, wd, y, scales, bias], &push.0, [gx, gy, m.div_ceil(rows)])
+                rec.dispatch(
+                    kernel,
+                    &[x, wd, y, scales, bias],
+                    &push.0,
+                    [gx, gy, m.div_ceil(rows)],
+                )
             }
             Path::Coop => {
-                let all = self.matmul_coop.as_ref().ok_or_else(|| Error::Usage("matmul_coop: no device support".into()))?;
+                let all = self
+                    .matmul_coop
+                    .as_ref()
+                    .ok_or_else(|| Error::Usage("matmul_coop: no device support".into()))?;
                 let builds: &[Coop] = match w.format {
-                    WeightFormat::Gguf { ty } => self.gguf.coop.get(&ty).ok_or_else(|| Self::gguf_missing(ty, "matmul_coop"))?,
+                    WeightFormat::Gguf { ty } => self
+                        .gguf
+                        .coop
+                        .get(&ty)
+                        .ok_or_else(|| Self::gguf_missing(ty, "matmul_coop"))?,
                     _ => &all[fi],
                 };
-                need(k.is_multiple_of(COOP_BK), || "matmul_coop: k must be a multiple of 32".into())?;
+                need(k.is_multiple_of(COOP_BK), || {
+                    "matmul_coop: k must be a multiple of 32".into()
+                })?;
                 // The last build takes any `m` and every `k` that is whole 32-value blocks, so
                 // this only fails if the build list changes.
                 let c = builds
                     .iter()
                     .find(|c| m <= c.max_rows && k.is_multiple_of(c.bk))
                     .ok_or_else(|| Error::Usage("matmul_coop: no build fits".into()))?;
-                let [gx, gy] = spread(&self.ctx, n.div_ceil(c.bn));
-                rec.dispatch(&c.kernel, &[x, wd, y, scales, bias], &push.0, [gx, gy, m.div_ceil(c.bm)])
+                let [gx, gy] = spread(&self.ctx, n.div_ceil(c.bn) * m.div_ceil(c.bm));
+                rec.dispatch(&c.kernel, &[x, wd, y, scales, bias], &push.0, [gx, gy, 1])
             }
             Path::Basic => {
-                need(w.format == WeightFormat::Bf16 && w.bias.is_none() && ystride == n, || {
-                    "matmul: the basic kernel takes bf16 without bias only".into()
-                })?;
+                need(
+                    w.format == WeightFormat::Bf16 && w.bias.is_none() && ystride == n,
+                    || "matmul: the basic kernel takes bf16 without bias only".into(),
+                )?;
                 let push = Push::default().u(m).u(n).u(k).u(u32::from(accumulate));
                 let [gx, gy] = spread(&self.ctx, n.div_ceil(MATMUL_COLS));
-                rec.dispatch(&self.matmul_bf16, &[x, wd, y], &push.0, [gx, gy, m.div_ceil(MATMUL_ROWS)])
+                rec.dispatch(
+                    &self.matmul_bf16,
+                    &[x, wd, y],
+                    &push.0,
+                    [gx, gy, m.div_ceil(MATMUL_ROWS)],
+                )
             }
         }
     }
@@ -1006,19 +1610,36 @@ impl Kernels {
         heads: u32,
         dim: u32,
     ) -> Result<()> {
-        fits(&x, u64::from(rows) * u64::from(heads) * u64::from(dim), "x", "rope")?;
+        fits(
+            &x,
+            u64::from(rows) * u64::from(heads) * u64::from(dim),
+            "x",
+            "rope",
+        )?;
         fits(&positions, u64::from(rows), "positions", "rope")?;
-        need(dim.is_multiple_of(2), || format!("rope: odd head dim {dim}"))?;
-        whole(&table, u64::from(dim), "table (cos/sin rows of dim values)", "rope")?;
+        need(dim.is_multiple_of(2), || {
+            format!("rope: odd head dim {dim}")
+        })?;
+        whole(
+            &table,
+            u64::from(dim),
+            "table (cos/sin rows of dim values)",
+            "rope",
+        )?;
         let push = Push::default().u(rows).u(heads).u(dim);
-        rec.dispatch(&self.rope, &[x, positions, table], &push.0, [(dim / 2).div_ceil(64), heads, rows])
+        rec.dispatch(
+            &self.rope,
+            &[x, positions, table],
+            &push.0,
+            [(dim / 2).div_ceil(64), heads, rows],
+        )
     }
 
     /// Causal attention of `rows` query rows over the paged KV cache (one row per decode, or the
     /// rows of a prefill chunk). `rowmap` restricts it to the listed rows (the others being done
     /// by [`flash_attention`](Self::flash_attention)). With `scratch` (see
     /// [`attention_scratch_bytes`]) long contexts are split across workgroups.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub fn paged_attention<'a>(
         &'a self,
         rec: &mut Recorder<'a>,
@@ -1032,16 +1653,45 @@ impl Kernels {
         scratch: Option<BufferSlice<'a>>,
         shape: AttentionShape,
     ) -> Result<()> {
-        let AttentionShape { rows, hq, hkv, dim, block_size, max_blocks, scale, max_keys, kv } = shape;
-        need(dim <= 256 && dim.is_multiple_of(4) && hkv > 0 && hq > 0 && hq.is_multiple_of(hkv) && block_size > 0, || {
-            format!("paged_attention: bad shape {shape:?}")
-        })?;
-        kv_pools_fit(&k_pool, &v_pool, block_size, hkv, dim, kv, "paged_attention")?;
+        let AttentionShape {
+            rows,
+            hq,
+            hkv,
+            dim,
+            block_size,
+            max_blocks,
+            scale,
+            max_keys,
+            kv,
+        } = shape;
+        need(
+            dim <= 256
+                && dim.is_multiple_of(4)
+                && hkv > 0
+                && hq > 0
+                && hq.is_multiple_of(hkv)
+                && block_size > 0,
+            || format!("paged_attention: bad shape {shape:?}"),
+        )?;
+        kv_pools_fit(
+            &k_pool,
+            &v_pool,
+            block_size,
+            hkv,
+            dim,
+            kv,
+            "paged_attention",
+        )?;
         let q_elems = u64::from(rows) * u64::from(hq) * u64::from(dim);
         fits(&q, q_elems, "q", "paged_attention")?;
         fits(&out, q_elems, "out", "paged_attention")?;
         fits(&info, u64::from(rows) * 2, "info", "paged_attention")?;
-        whole(&tables, u64::from(max_blocks), "tables (rows of max_blocks)", "paged_attention")?;
+        whole(
+            &tables,
+            u64::from(max_blocks),
+            "tables (rows of max_blocks)",
+            "paged_attention",
+        )?;
         let (map, listed) = match rowmap {
             Some((m, n)) => {
                 fits(&m, u64::from(n), "rowmap", "paged_attention")?;
@@ -1055,15 +1705,22 @@ impl Kernels {
         let gblocks = (hq / hkv).div_ceil(ATTENTION_GROUP);
         let workgroups = hkv * gblocks * listed;
         // Flash decoding: with few workgroups and long contexts, split the keys across more.
-        let per_split =
-            |splits: u32| u64::from(listed) * u64::from(hq) * u64::from(splits) * u64::from(dim + 2) * 4;
-        let mut splits =
-            ATTENTION_TARGET_WORKGROUPS.div_ceil(workgroups).min(max_keys.div_ceil(ATTENTION_MIN_CHUNK)).clamp(1, ATTENTION_MAX_SPLITS);
+        let per_split = |splits: u32| {
+            u64::from(listed) * u64::from(hq) * u64::from(splits) * u64::from(dim + 2) * 4
+        };
+        let mut splits = ATTENTION_TARGET_WORKGROUPS
+            .div_ceil(workgroups)
+            .min(max_keys.div_ceil(ATTENTION_MIN_CHUNK))
+            .clamp(1, ATTENTION_MAX_SPLITS);
         match &scratch {
             Some(s) => splits = splits.min((s.len() / per_split(1).max(1)) as u32).max(1),
             None => splits = 1,
         }
-        let chunk = if splits > 1 { max_keys.div_ceil(splits) } else { u32::MAX };
+        let chunk = if splits > 1 {
+            max_keys.div_ceil(splits)
+        } else {
+            u32::MAX
+        };
         let push = Push::default()
             .u(rows)
             .u(hq)
@@ -1085,11 +1742,12 @@ impl Kernels {
         // (builds for 2 and 4; otherwise one key, extra lanes idle).
         let words = dim * kv.bytes() as u32 / 4;
         let sgs = self.subgroup_size;
-        let build = match (words < sgs && sgs.is_multiple_of(words) && words >= 8).then(|| sgs / words) {
-            Some(2) => 1,
-            Some(4) => 2,
-            _ => 0,
-        };
+        let build =
+            match (words < sgs && sgs.is_multiple_of(words) && words >= 8).then(|| sgs / words) {
+                Some(2) => 1,
+                Some(4) => 2,
+                _ => 0,
+            };
         rec.dispatch(
             &self.paged_attention[kv.index()][build],
             &[q, k_pool, v_pool, out, info, tables, part, map_slice],
@@ -1097,8 +1755,18 @@ impl Kernels {
             [hkv * gblocks, listed, splits],
         )?;
         if splits > 1 {
-            let push = Push::default().u(rows).u(hq).u(dim).u(splits).u(u32::from(map.is_some()));
-            rec.dispatch(&self.attention_combine, &[part, out, map_slice], &push.0, [hq, listed, 1])?;
+            let push = Push::default()
+                .u(rows)
+                .u(hq)
+                .u(dim)
+                .u(splits)
+                .u(u32::from(map.is_some()));
+            rec.dispatch(
+                &self.attention_combine,
+                &[part, out, map_slice],
+                &push.0,
+                [hq, listed, 1],
+            )?;
         }
         Ok(())
     }
@@ -1107,7 +1775,10 @@ impl Kernels {
     /// has no prefill attention build for heads of `dim`.
     pub fn flash_block_rows(&self, dim: u32, kv: KvFormat) -> Option<u32> {
         let f = &self.flash[kv.index()];
-        f.builds.iter().any(|(d, _)| *d == dim).then_some(f.block_rows)
+        f.builds
+            .iter()
+            .any(|(d, _)| *d == dim)
+            .then_some(f.block_rows)
     }
 
     /// Prefill attention for `n` blocks of consecutive query rows: `blocks` uint [n, 4] =
@@ -1126,7 +1797,13 @@ impl Kernels {
         n: u32,
         shape: AttentionShape,
     ) -> Result<()> {
-        self.flash_with(rec, [q, k_pool, v_pool, out, tables, blocks], n, shape, true)
+        self.flash_with(
+            rec,
+            [q, k_pool, v_pool, out, tables, blocks],
+            n,
+            shape,
+            true,
+        )
     }
 
     /// [`flash_attention`](Self::flash_attention) without the causal mask (encoders): every row
@@ -1145,7 +1822,13 @@ impl Kernels {
         n: u32,
         shape: AttentionShape,
     ) -> Result<()> {
-        self.flash_with(rec, [q, k_pool, v_pool, out, tables, blocks], n, shape, false)
+        self.flash_with(
+            rec,
+            [q, k_pool, v_pool, out, tables, blocks],
+            n,
+            shape,
+            false,
+        )
     }
 
     fn flash_with<'a>(
@@ -1156,25 +1839,66 @@ impl Kernels {
         shape: AttentionShape,
         causal: bool,
     ) -> Result<()> {
-        let AttentionShape { rows, hq, hkv, dim, block_size, max_blocks, scale, kv, .. } = shape;
+        let AttentionShape {
+            rows,
+            hq,
+            hkv,
+            dim,
+            block_size,
+            max_blocks,
+            scale,
+            kv,
+            ..
+        } = shape;
         let f = &self.flash[kv.index()];
         let kernel = if causal { &f.builds } else { &f.bidirectional }
             .iter()
             .find(|(d, _)| *d == dim)
             .map(|(_, k)| k)
-            .ok_or_else(|| Error::Usage(format!("flash_attention: no build for head dim {dim} (causal {causal}, {kv:?})")))?;
-        need(hkv > 0 && hq > 0 && hq.is_multiple_of(hkv) && block_size > 0, || format!("flash_attention: bad shape {shape:?}"))?;
-        kv_pools_fit(&k_pool, &v_pool, block_size, hkv, dim, kv, "flash_attention")?;
+            .ok_or_else(|| {
+                Error::Usage(format!(
+                    "flash_attention: no build for head dim {dim} (causal {causal}, {kv:?})"
+                ))
+            })?;
+        need(
+            hkv > 0 && hq > 0 && hq.is_multiple_of(hkv) && block_size > 0,
+            || format!("flash_attention: bad shape {shape:?}"),
+        )?;
+        kv_pools_fit(
+            &k_pool,
+            &v_pool,
+            block_size,
+            hkv,
+            dim,
+            kv,
+            "flash_attention",
+        )?;
         let q_elems = u64::from(rows) * u64::from(hq) * u64::from(dim);
         fits(&q, q_elems, "q", "flash_attention")?;
         fits(&out, q_elems, "out", "flash_attention")?;
         fits(&blocks, u64::from(n) * 4, "blocks", "flash_attention")?;
-        whole(&tables, u64::from(max_blocks), "tables (rows of max_blocks)", "flash_attention")?;
+        whole(
+            &tables,
+            u64::from(max_blocks),
+            "tables (rows of max_blocks)",
+            "flash_attention",
+        )?;
         if n == 0 {
             return Ok(());
         }
-        let push = Push::default().u(rows).u(hq).u(hkv).u(block_size).u(max_blocks).f(scale);
-        rec.dispatch(kernel, &[q, k_pool, v_pool, out, tables, blocks], &push.0, [hq, n, 1])
+        let push = Push::default()
+            .u(rows)
+            .u(hq)
+            .u(hkv)
+            .u(block_size)
+            .u(max_blocks)
+            .f(scale);
+        rec.dispatch(
+            kernel,
+            &[q, k_pool, v_pool, out, tables, blocks],
+            &push.0,
+            [hq, n, 1],
+        )
     }
 
     /// After the fused QKV projection `qkv [rows, (hq + 2 hkv) * dim]`: the query heads get the
@@ -1199,8 +1923,25 @@ impl Kernels {
         dim: u32,
         kv: KvFormat,
     ) -> Result<()> {
-        let layout = QkvLayout { rot: dim, stride: (hq + 2 * hkv) * dim, norm_offset: 0.0 };
-        self.qkv_rope_store_with(rec, [qkv, positions, table, slots], norms, q, k_pool, v_pool, rows, hq, hkv, dim, kv, layout)
+        let layout = QkvLayout {
+            rot: dim,
+            stride: (hq + 2 * hkv) * dim,
+            norm_offset: 0.0,
+        };
+        self.qkv_rope_store_with(
+            rec,
+            [qkv, positions, table, slots],
+            norms,
+            q,
+            k_pool,
+            v_pool,
+            rows,
+            hq,
+            hkv,
+            dim,
+            kv,
+            layout,
+        )
     }
 
     /// [`qkv_rope_store`](Self::qkv_rope_store) with partial rotary dims and a wider input row.
@@ -1220,28 +1961,60 @@ impl Kernels {
         kv: KvFormat,
         layout: QkvLayout,
     ) -> Result<()> {
-        let QkvLayout { rot, stride, norm_offset } = layout;
-        need(dim <= 256 && dim.is_multiple_of(4), || format!("qkv_rope_store: bad head dim {dim}"))?;
-        need(rot <= dim && rot.is_multiple_of(2) && stride >= (hq + 2 * hkv) * dim, || {
-            format!("qkv_rope_store: bad layout {layout:?} for dim {dim}")
+        let QkvLayout {
+            rot,
+            stride,
+            norm_offset,
+        } = layout;
+        need(dim <= 256 && dim.is_multiple_of(4), || {
+            format!("qkv_rope_store: bad head dim {dim}")
         })?;
+        need(
+            rot <= dim && rot.is_multiple_of(2) && stride >= (hq + 2 * hkv) * dim,
+            || format!("qkv_rope_store: bad layout {layout:?} for dim {dim}"),
+        )?;
         let r = u64::from(rows);
-        fits(&qkv, r.saturating_sub(1) * u64::from(stride) + u64::from(hq + 2 * hkv) * u64::from(dim), "qkv", "qkv_rope_store")?;
-        fits(&q, r * u64::from(hq) * u64::from(dim), "q", "qkv_rope_store")?;
+        fits(
+            &qkv,
+            r.saturating_sub(1) * u64::from(stride) + u64::from(hq + 2 * hkv) * u64::from(dim),
+            "qkv",
+            "qkv_rope_store",
+        )?;
+        fits(
+            &q,
+            r * u64::from(hq) * u64::from(dim),
+            "q",
+            "qkv_rope_store",
+        )?;
         fits(&positions, r, "positions", "qkv_rope_store")?;
         fits(&slots, r, "slots", "qkv_rope_store")?;
-        whole(&table, u64::from(rot), "table (cos/sin rows of rot values)", "qkv_rope_store")?;
+        whole(
+            &table,
+            u64::from(rot),
+            "table (cos/sin rows of rot values)",
+            "qkv_rope_store",
+        )?;
         kv_pools_fit(&k_pool, &v_pool, 1, hkv, dim, kv, "qkv_rope_store")?;
         let (qn, kn, eps, norm) = match norms {
             Some((qn, kn, eps)) => {
-                need(qn.len() >= u64::from(dim) * 2 && kn.len() >= u64::from(dim) * 2, || {
-                    "qkv_rope_store: norm weight too small".into()
-                })?;
+                need(
+                    qn.len() >= u64::from(dim) * 2 && kn.len() >= u64::from(dim) * 2,
+                    || "qkv_rope_store: norm weight too small".into(),
+                )?;
                 (qn, kn, eps, 1)
             }
             None => (table, table, 0.0, 0),
         };
-        let push = Push::default().u(rows).u(hq).u(hkv).u(dim).f(eps).u(norm).u(rot).u(stride).f(norm_offset);
+        let push = Push::default()
+            .u(rows)
+            .u(hq)
+            .u(hkv)
+            .u(dim)
+            .f(eps)
+            .u(norm)
+            .u(rot)
+            .u(stride)
+            .f(norm_offset);
         rec.dispatch(
             &self.qkv_rope_store[kv.index()],
             &[qkv, positions, table, slots, qn, kn, q, k_pool, v_pool],
@@ -1264,15 +2037,28 @@ impl Kernels {
         width: u32,
         kv: KvFormat,
     ) -> Result<()> {
-        need(kv == KvFormat::F16, || "kv_store: writes f16 caches only (fp8 caches are written by qkv_rope_store)".into())?;
-        need(width.is_multiple_of(2), || "kv_store: odd width".into())?;
-        need(pool.len() >= u64::from(width) * 2 && pool.len().is_multiple_of(u64::from(width) * 2), || {
-            format!("kv_store: a pool of {} bytes is not rows of {width} f16 values", pool.len())
+        need(kv == KvFormat::F16, || {
+            "kv_store: writes f16 caches only (fp8 caches are written by qkv_rope_store)".into()
         })?;
+        need(width.is_multiple_of(2), || "kv_store: odd width".into())?;
+        need(
+            pool.len() >= u64::from(width) * 2 && pool.len().is_multiple_of(u64::from(width) * 2),
+            || {
+                format!(
+                    "kv_store: a pool of {} bytes is not rows of {width} f16 values",
+                    pool.len()
+                )
+            },
+        )?;
         fits(&src, u64::from(rows) * u64::from(width), "src", "kv_store")?;
         fits(&slots, u64::from(rows), "slots", "kv_store")?;
         let push = Push::default().u(rows).u(width);
-        rec.dispatch(&self.kv_store, &[src, slots, pool], &push.0, [(width / 2).div_ceil(256), rows, 1])
+        rec.dispatch(
+            &self.kv_store,
+            &[src, slots, pool],
+            &push.0,
+            [(width / 2).div_ceil(256), rows, 1],
+        )
     }
 
     /// `out[i, :] = x[idx[i], :]` for `rows` rows of `width`.
@@ -1287,9 +2073,19 @@ impl Kernels {
     ) -> Result<()> {
         fits(&idx, u64::from(rows), "idx", "gather_rows")?;
         whole(&x, u64::from(width), "x (rows of width)", "gather_rows")?;
-        fits(&out, u64::from(rows) * u64::from(width), "out", "gather_rows")?;
+        fits(
+            &out,
+            u64::from(rows) * u64::from(width),
+            "out",
+            "gather_rows",
+        )?;
         let push = Push::default().u(rows).u(width);
-        rec.dispatch(&self.gather_rows, &[x, idx, out], &push.0, [width.div_ceil(256), rows, 1])
+        rec.dispatch(
+            &self.gather_rows,
+            &[x, idx, out],
+            &push.0,
+            [width.div_ceil(256), rows, 1],
+        )
     }
 
     /// `out[r, i] = silu(gu[r, i]) * gu[r, inter + i]`.
@@ -1301,10 +2097,20 @@ impl Kernels {
         rows: u32,
         inter: u32,
     ) -> Result<()> {
-        fits(&gu, u64::from(rows) * u64::from(inter) * 2, "gu", "silu_mul")?;
+        fits(
+            &gu,
+            u64::from(rows) * u64::from(inter) * 2,
+            "gu",
+            "silu_mul",
+        )?;
         fits(&out, u64::from(rows) * u64::from(inter), "out", "silu_mul")?;
         let push = Push::default().u(rows).u(inter);
-        rec.dispatch(&self.silu_mul, &[gu, out], &push.0, [inter.div_ceil(256), rows, 1])
+        rec.dispatch(
+            &self.silu_mul,
+            &[gu, out],
+            &push.0,
+            [inter.div_ceil(256), rows, 1],
+        )
     }
 }
 
@@ -1331,6 +2137,11 @@ pub struct MoeShape {
 pub const CONV_KERNEL: u32 = 4;
 /// Key and value head size of gated `DeltaNet` layers (the one build).
 pub const DELTA_HEAD_DIM: u32 = 128;
+
+/// Threads per state column in `gated_delta.comp` (the workgroup is `DELTA_HEAD_DIM` x this):
+/// each holds `DELTA_HEAD_DIM / DELTA_SPLIT` state values, so more waves fit than with whole
+/// columns per thread.
+pub const DELTA_SPLIT: u32 = 4;
 
 /// Sizes and offsets of a gated `DeltaNet` layer for [`Kernels::gated_delta`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1427,18 +2238,44 @@ impl Flash {
         let subgroups = (256 / info.subgroup_size.max(1)).max(1);
         // Every subgroup needs 4 lanes per row of its 16 (shuffles in groups of 4).
         if !(info.float16 && info.coop_f16.contains(&[16, 16, 16]) && info.subgroup_size >= 16) {
-            return Ok(Self { builds, bidirectional: bidi, block_rows: 0 });
+            return Ok(Self {
+                builds,
+                bidirectional: bidi,
+                block_rows: 0,
+            });
         }
         for dim in Self::DIMS {
             if Self::shared_bytes(dim, subgroups) > u64::from(info.max_shared_memory) {
                 continue;
             }
-            builds.push((dim, ctx.kernel(&format!("{name}_d{dim}"), spirv, 6, 24, &[dim, subgroups, 1])?));
+            builds.push((
+                dim,
+                ctx.kernel(
+                    &format!("{name}_d{dim}"),
+                    spirv,
+                    6,
+                    24,
+                    &[dim, subgroups, 1],
+                )?,
+            ));
             if bidirectional {
-                bidi.push((dim, ctx.kernel(&format!("{name}_bidi_d{dim}"), spirv, 6, 24, &[dim, subgroups, 0])?));
+                bidi.push((
+                    dim,
+                    ctx.kernel(
+                        &format!("{name}_bidi_d{dim}"),
+                        spirv,
+                        6,
+                        24,
+                        &[dim, subgroups, 0],
+                    )?,
+                ));
             }
         }
-        Ok(Self { builds, bidirectional: bidi, block_rows: subgroups * 16 })
+        Ok(Self {
+            builds,
+            bidirectional: bidi,
+            block_rows: subgroups * 16,
+        })
     }
 
     /// Shared memory of `flash_attention.comp` (kv, ss, ps, cs, rm, rl).
@@ -1462,11 +2299,26 @@ enum Path {
     Basic,
 }
 
-fn kv_pools_fit(k: &BufferSlice<'_>, v: &BufferSlice<'_>, block_size: u32, hkv: u32, dim: u32, kv: KvFormat, op: &str) -> Result<()> {
+fn kv_pools_fit(
+    k: &BufferSlice<'_>,
+    v: &BufferSlice<'_>,
+    block_size: u32,
+    hkv: u32,
+    dim: u32,
+    kv: KvFormat,
+    op: &str,
+) -> Result<()> {
     let block = u64::from(block_size) * u64::from(hkv) * u64::from(dim) * kv.bytes();
-    need(k.len() == v.len() && block > 0 && k.len() >= block && k.len().is_multiple_of(block), || {
-        format!("{op}: KV pools of {} and {} bytes are not whole blocks of {block} bytes", k.len(), v.len())
-    })
+    need(
+        k.len() == v.len() && block > 0 && k.len() >= block && k.len().is_multiple_of(block),
+        || {
+            format!(
+                "{op}: KV pools of {} and {} bytes are not whole blocks of {block} bytes",
+                k.len(),
+                v.len()
+            )
+        },
+    )
 }
 
 /// Splits a batch's rows, given as (sequence, position), between the two attention kernels:

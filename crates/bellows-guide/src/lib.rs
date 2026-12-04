@@ -56,9 +56,19 @@ pub(crate) struct Prop {
 pub(crate) enum Node {
     /// Any JSON value.
     Any,
-    Object { props: Vec<Prop>, extra: Option<u32> },
-    Array { items: u32, min: u32, max: u32 },
-    String { min: u32, max: u32 },
+    Object {
+        props: Vec<Prop>,
+        extra: Option<u32>,
+    },
+    Array {
+        items: u32,
+        min: u32,
+        max: u32,
+    },
+    String {
+        min: u32,
+        max: u32,
+    },
     Integer,
     Number,
     /// Exactly one of these byte strings (enum, const, booleans, null, choices).
@@ -86,9 +96,19 @@ impl Grammar {
         Self {
             nodes: vec![
                 Node::Any,
-                Node::Object { props: Vec::new(), extra: Some(ANY) },
-                Node::Array { items: ANY, min: 0, max: u32::MAX },
-                Node::String { min: 0, max: u32::MAX },
+                Node::Object {
+                    props: Vec::new(),
+                    extra: Some(ANY),
+                },
+                Node::Array {
+                    items: ANY,
+                    min: 0,
+                    max: u32::MAX,
+                },
+                Node::String {
+                    min: 0,
+                    max: u32::MAX,
+                },
                 Node::Number,
                 Node::Literal(vec![b"true".to_vec(), b"false".to_vec(), b"null".to_vec()]),
             ],
@@ -103,7 +123,10 @@ impl Grammar {
 
     /// Any JSON object (`response_format: {"type": "json_object"}`).
     pub fn any_object() -> Arc<Self> {
-        Arc::new(Self { root: ANY_OBJECT, ..Self::base() })
+        Arc::new(Self {
+            root: ANY_OBJECT,
+            ..Self::base()
+        })
     }
 
     /// Exactly one of `choices`, as raw text (vLLM's `guided_choice`).
@@ -112,14 +135,20 @@ impl Grammar {
             return bad("guided_choice is empty");
         }
         let mut g = Self::base();
-        g.root = g.push(Node::Literal(choices.iter().map(|c| c.as_bytes().to_vec()).collect()));
+        g.root = g.push(Node::Literal(
+            choices.iter().map(|c| c.as_bytes().to_vec()).collect(),
+        ));
         Ok(Arc::new(g))
     }
 
     /// A JSON schema.
     pub fn json_schema(schema: &Value) -> Result<Arc<Self>> {
         let mut g = Self::base();
-        let mut c = Compiler { root: schema, refs: HashMap::new(), depth: 0 };
+        let mut c = Compiler {
+            root: schema,
+            refs: HashMap::new(),
+            depth: 0,
+        };
         g.root = c.compile(&mut g, schema)?;
         g.check_left_recursion()?;
         Ok(Arc::new(g))
@@ -149,7 +178,11 @@ impl Grammar {
                             state[alt as usize] = 1;
                             stack.push((alt as usize, 0));
                         }
-                        1 => return bad("`$ref` recursion that reaches itself without an object or array in between is not supported"),
+                        1 => {
+                            return bad(
+                                "`$ref` recursion that reaches itself without an object or array in between is not supported",
+                            );
+                        }
                         _ => {}
                     }
                 } else {
@@ -182,7 +215,15 @@ struct Compiler<'a> {
     depth: usize,
 }
 
-const UNSUPPORTED: [&str; 7] = ["pattern", "prefixItems", "patternProperties", "not", "if", "then", "else"];
+const UNSUPPORTED: [&str; 7] = [
+    "pattern",
+    "prefixItems",
+    "patternProperties",
+    "not",
+    "if",
+    "then",
+    "else",
+];
 
 impl Compiler<'_> {
     fn compile(&mut self, g: &mut Grammar, s: &Value) -> Result<u32> {
@@ -212,7 +253,9 @@ impl Compiler<'_> {
             return Ok(g.push(Node::Literal(vec![json_bytes(v)])));
         }
         if let Some(list) = obj.get("enum") {
-            let list = list.as_array().ok_or_else(|| Error("`enum` must be a list".into()))?;
+            let list = list
+                .as_array()
+                .ok_or_else(|| Error("`enum` must be a list".into()))?;
             if list.is_empty() {
                 return bad("`enum` is empty");
             }
@@ -220,8 +263,14 @@ impl Compiler<'_> {
         }
         for key in ["anyOf", "oneOf"] {
             if let Some(list) = obj.get(key) {
-                let list = list.as_array().filter(|l| !l.is_empty()).ok_or_else(|| Error(format!("`{key}` must be a non-empty list")))?;
-                let alts = list.iter().map(|a| self.compile(g, a)).collect::<Result<Vec<_>>>()?;
+                let list = list
+                    .as_array()
+                    .filter(|l| !l.is_empty())
+                    .ok_or_else(|| Error(format!("`{key}` must be a non-empty list")))?;
+                let alts = list
+                    .iter()
+                    .map(|a| self.compile(g, a))
+                    .collect::<Result<Vec<_>>>()?;
                 return Ok(g.push(Node::Union(alts)));
             }
         }
@@ -231,7 +280,10 @@ impl Compiler<'_> {
                 _ => return bad("`allOf` is supported with one schema only"),
             }
         }
-        let nullable = obj.get("nullable").and_then(Value::as_bool).unwrap_or(false);
+        let nullable = obj
+            .get("nullable")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let types: Vec<&str> = match obj.get("type") {
             None => {
                 if obj.contains_key("properties") || obj.contains_key("required") {
@@ -247,7 +299,10 @@ impl Compiler<'_> {
             Some(Value::String(t)) => vec![t.as_str()],
             Some(Value::Array(list)) => list
                 .iter()
-                .map(|t| t.as_str().ok_or_else(|| Error("`type` must be strings".into())))
+                .map(|t| {
+                    t.as_str()
+                        .ok_or_else(|| Error("`type` must be strings".into()))
+                })
                 .collect::<Result<_>>()?,
             Some(_) => return bad("`type` must be a string or a list"),
         };
@@ -280,20 +335,35 @@ impl Compiler<'_> {
                     None => Vec::new(),
                     Some(Value::Array(list)) => list
                         .iter()
-                        .map(|r| r.as_str().ok_or_else(|| Error("`required` must be strings".into())))
+                        .map(|r| {
+                            r.as_str()
+                                .ok_or_else(|| Error("`required` must be strings".into()))
+                        })
                         .collect::<Result<_>>()?,
                     Some(_) => return bad("`required` must be a list"),
                 };
                 let mut props = Vec::new();
                 if let Some(p) = obj.get("properties") {
-                    let p = p.as_object().ok_or_else(|| Error("`properties` must be an object".into()))?;
+                    let p = p
+                        .as_object()
+                        .ok_or_else(|| Error("`properties` must be an object".into()))?;
                     for (name, schema) in p.iter() {
                         let node = self.compile(g, schema)?;
-                        props.push(Prop { key: json_bytes(&Value::String(name.clone())), node, required: required.contains(&name.as_str()) });
+                        props.push(Prop {
+                            key: json_bytes(&Value::String(name.clone())),
+                            node,
+                            required: required.contains(&name.as_str()),
+                        });
                     }
                 }
-                if let Some(missing) = required.iter().find(|r| !props.iter().any(|p| p.key == json_bytes(&Value::String((**r).to_string())))) {
-                    return bad(format!("required property `{missing}` is not in `properties`"));
+                if let Some(missing) = required.iter().find(|r| {
+                    !props
+                        .iter()
+                        .any(|p| p.key == json_bytes(&Value::String((**r).to_string())))
+                }) {
+                    return bad(format!(
+                        "required property `{missing}` is not in `properties`"
+                    ));
                 }
                 let extra = match obj.get("additionalProperties") {
                     None | Some(Value::Bool(false)) => None,
@@ -337,8 +407,12 @@ impl Compiler<'_> {
         let target = if r == "#" {
             self.root
         } else {
-            let path = r.strip_prefix('#').ok_or_else(|| Error(format!("`$ref` {r}: only local references are supported")))?;
-            self.root.pointer(path).ok_or_else(|| Error(format!("`$ref` {r} points nowhere")))?
+            let path = r
+                .strip_prefix('#')
+                .ok_or_else(|| Error(format!("`$ref` {r}: only local references are supported")))?;
+            self.root
+                .pointer(path)
+                .ok_or_else(|| Error(format!("`$ref` {r} points nowhere")))?
         };
         // A placeholder first, so a recursive schema can point back at it.
         let id = g.push(Node::Union(Vec::new()));

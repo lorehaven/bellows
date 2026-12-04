@@ -10,7 +10,7 @@ permalink: /crates/bellows-core/
 
 * Version: `0.1.0`. Edition 2024. MSRV (`rust-version`) 1.90. License MIT. All from the workspace `Cargo.toml`.
 * No features. No dependencies, no dev-dependencies.
-* Lints: inherits the workspace lints (`[lints] workspace = true`): `unsafe_code = "forbid"`, `missing_debug_implementations = "deny"`, `clippy::all` denied, `clippy::pedantic` warned. There is no `unsafe` in the crate.
+* Lints: the workspace's list, copied into its own `Cargo.toml` with one change: `unsafe_code = "deny"` instead of `"forbid"` (forbid cannot be lifted for one item), plus `unsafe_op_in_unsafe_fn = "deny"` and `clippy::undocumented_unsafe_blocks = "deny"`. The crate has exactly one `unsafe` block, in `cpu_bf16::call`, which enters the AVX-512 BF16 kernels after checking that the CPU has them; see [The one `unsafe` call](api-cpu.md#the-one-unsafe-call).
 * Everything is `f32` (row-major slices) except where noted: rotary tables and the YaRN/Llama 3 frequency formulas are computed in `f64`, exact GELU in `f64`.
 * The ops are written for clarity, not speed. Only `matmul_t` uses threads (`std::thread::scope`, one chunk of output columns per thread).
 

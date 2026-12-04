@@ -1,0 +1,41 @@
+#version 450
+// Dynamic per-row float8 e4m3 quantization of activations for matmul_coop_f8 (what vLLM does
+// for "FP8-dynamic" checkpoints): row r of x f32 [m, k] becomes q[r] = e4m3(x[r] / s[r]) with
+// s[r] = max |x[r]| / 448 (1 for an all-zero row), so the row's largest value maps to the
+// largest e4m3. Rows m .. gridsize (the padding up to the GEMM's tile height) get zero bytes
+// and s = 0. q is bytes [rows, k] read as uints; k % 4 == 0. Grid: x = padded rows.
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer X { vec4 x[]; };
+layout(std430, binding = 1) writeonly buffer Q { uint q[]; };
+layout(std430, binding = 2) writeonly buffer S { float scale[]; };
+layout(push_constant) uniform P { uint m; uint k; } p;
+shared float red[32];
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint k4 = p.k / 4;
+    uint base = row * k4;
+    if (row >= p.m) {
+        for (uint i = tid; i < k4; i += 256) q[base + i] = 0u;
+        if (tid == 0u) scale[row] = 0.0;
+        return;
+    }
+    float amax = 0.0;
+    for (uint i = tid; i < k4; i += 256) {
+        vec4 v = abs(x[base + i]);
+        amax = max(amax, max(max(v.x, v.y), max(v.z, v.w)));
+    }
+    amax = subgroupMax(amax);
+    if (subgroupElect()) red[gl_SubgroupID] = amax;
+    barrier();
+    float a = 0.0;
+    for (uint s = 0; s < gl_NumSubgroups; s++) a = max(a, red[s]);
+    float s = a > 0.0 ? a / 448.0 : 1.0;
+    float inv = 1.0 / s;
+    if (tid == 0u) scale[row] = s;
+    for (uint i = tid; i < k4; i += 256) q[base + i] = pack_fp8x4(x[base + i] * inv);
+}

@@ -1,7 +1,7 @@
 ---
 title: Errors
 parent: bellows-model
-nav_order: 12
+nav_order: 13
 ---
 
 Every fallible function returns [`bellows_model::Result<T>`](api.md#result) with the one [`Error`](api.md#error) type. Messages are plain text meant for a person (the `bellows` binary and server print them); match on the variant, not on the text. `Unsupported(m)` displays as `not supported yet: {m}`; the other variants display their message as is (`Gpu(e)` as `gpu: {e}`).

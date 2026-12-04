@@ -1,7 +1,7 @@
 //! The engine on its own thread.
 
-use std::sync::mpsc::{self, Sender};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
@@ -34,7 +34,9 @@ pub struct EngineHandle {
 
 impl std::fmt::Debug for EngineHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("EngineHandle").field("stats", &self.stats()).finish_non_exhaustive()
+        f.debug_struct("EngineHandle")
+            .field("stats", &self.stats())
+            .finish_non_exhaustive()
     }
 }
 
@@ -45,7 +47,10 @@ impl EngineHandle {
 
     /// As [`EngineHandle::spawn`], with a request cap and a hook for a dead GPU.
     pub fn spawn_with<M: Model + 'static>(mut engine: Engine<M>, options: HandleOptions) -> Self {
-        let HandleOptions { max_pending, on_fatal } = options;
+        let HandleOptions {
+            max_pending,
+            on_fatal,
+        } = options;
         let pending = Arc::new(AtomicUsize::new(0));
         let (tx, rx) = mpsc::channel::<Request>();
         let stats = Arc::new(Mutex::new(engine.stats()));
@@ -85,7 +90,13 @@ impl EngineHandle {
                 }
             })
             .ok();
-        Self { tx, stats, pending, max_pending, thread }
+        Self {
+            tx,
+            stats,
+            pending,
+            max_pending,
+            thread,
+        }
     }
 
     /// Queues a request; fails if the engine thread is gone.
@@ -103,7 +114,9 @@ impl EngineHandle {
         });
         // A request that is never run (the send fails, or the engine stops with it queued) is
         // dropped with its sink, which releases the slot.
-        self.tx.send(request).map_err(|_| "the engine has stopped".to_string())
+        self.tx
+            .send(request)
+            .map_err(|_| "the engine has stopped".to_string())
     }
 
     /// Whether `n` more requests fit under the cap (`max_pending`, 0 for none). Callers refuse

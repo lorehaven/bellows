@@ -6,12 +6,18 @@ float bf16_hi(uint packed) { return uintBitsToFloat(packed & 0xffff0000u); }
 // 13..7 give the same mantissa and an exponent bias of 15 instead of 7 (subnormals included),
 // fixed by 2^8.
 // fp8x4_raw leaves out the 2^8 for callers that fold it into another factor.
-vec4 fp8x4_raw(uint v) {
+// fp8x4_half gives those f16 values (x 2^-8) as two packHalf2x16 words, without converting.
+uvec2 fp8x4_half(uint v) {
     uint a = v & 0x7f7f7f7fu;
     uint s = v & 0x80808080u;
     uint p01 = ((a & 0x7fu) << 7) | ((s & 0x80u) << 8) | ((a & 0x7f00u) << 15) | ((s & 0x8000u) << 16);
     uint p23 = ((a & 0x7f0000u) >> 9) | ((s & 0x800000u) >> 8) | ((a & 0x7f000000u) >> 1) | (s & 0x80000000u);
-    return vec4(unpackHalf2x16(p01), unpackHalf2x16(p23));
+    return uvec2(p01, p23);
+}
+
+vec4 fp8x4_raw(uint v) {
+    uvec2 h = fp8x4_half(v);
+    return vec4(unpackHalf2x16(h.x), unpackHalf2x16(h.y));
 }
 
 vec4 fp8x4(uint v) { return fp8x4_raw(v) * 256.0; }

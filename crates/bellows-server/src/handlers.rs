@@ -44,9 +44,14 @@ impl Endpoint for Handler {
     async fn call(&self, mut req: Request) -> Response {
         let s = &self.server;
         let result = match self.kind {
-            Kind::Health if s.engine.stopped() => Err(ApiError::unavailable("the engine has stopped (GPU error)")),
+            Kind::Health if s.engine.stopped() => {
+                Err(ApiError::unavailable("the engine has stopped (GPU error)"))
+            }
             Kind::Health => Ok(Response::ok()),
-            Kind::Version => Ok(json_response(200, &json!({"version": env!("CARGO_PKG_VERSION")}))),
+            Kind::Version => Ok(json_response(
+                200,
+                &json!({"version": env!("CARGO_PKG_VERSION")}),
+            )),
             Kind::Models => Ok(models(s)),
             Kind::Metrics => Ok(metrics(s)),
             kind => match body(&mut req).await {
@@ -73,11 +78,16 @@ async fn body(req: &mut Request) -> ApiResult<Value> {
         .collect_limited(BODY_LIMIT)
         .await
         .map_err(|e| match e {
-            ExtractError::BodyTooLarge(_) => ApiError { status: 413, message: format!("the request body is over {} MiB", BODY_LIMIT >> 20) },
+            ExtractError::BodyTooLarge(_) => ApiError {
+                status: 413,
+                message: format!("the request body is over {} MiB", BODY_LIMIT >> 20),
+            },
             e => ApiError::bad(format!("request body: {e}")),
         })?;
-    let text = std::str::from_utf8(&bytes).map_err(|_| ApiError::bad("request body is not UTF-8"))?;
-    let value = quench_serde::json::parse(text).map_err(|e| ApiError::bad(format!("invalid JSON: {e}")))?;
+    let text =
+        std::str::from_utf8(&bytes).map_err(|_| ApiError::bad("request body is not UTF-8"))?;
+    let value =
+        quench_serde::json::parse(text).map_err(|e| ApiError::bad(format!("invalid JSON: {e}")))?;
     if !value.is_object() {
         return Err(ApiError::bad("the request body must be a JSON object"));
     }
@@ -113,27 +123,99 @@ fn count_success(s: &Server, reason: FinishReason, n: usize) {
 
 fn metrics(s: &Server) -> Response {
     let st = s.engine.stats();
-    let label = format!("model_name=\"{}\"", s.options.served_model_name.replace('"', "'"));
-    let usage = if st.blocks_total == 0 { 0.0 } else { f64::from(st.blocks_used) / f64::from(st.blocks_total) };
+    let label = format!(
+        "model_name=\"{}\"",
+        s.options.served_model_name.replace('"', "'")
+    );
+    let usage = if st.blocks_total == 0 {
+        0.0
+    } else {
+        f64::from(st.blocks_used) / f64::from(st.blocks_total)
+    };
     let mut out = String::new();
     let mut metric = |name: &str, kind: &str, help: &str, value: f64| {
-        let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} {kind}\n{name}{{{label}}} {value}");
+        let _ = writeln!(
+            out,
+            "# HELP {name} {help}\n# TYPE {name} {kind}\n{name}{{{label}}} {value}"
+        );
     };
-    metric("vllm:num_requests_running", "gauge", "Requests being computed.", st.running as f64);
-    metric("vllm:num_requests_waiting", "gauge", "Requests waiting to be scheduled.", st.waiting as f64);
-    metric("vllm:gpu_cache_usage_perc", "gauge", "KV-cache usage (1 = full).", usage);
-    metric("vllm:kv_cache_usage_perc", "gauge", "KV-cache usage (1 = full).", usage);
-    metric("vllm:prompt_tokens_total", "counter", "Prompt tokens processed.", st.prompt_tokens as f64);
-    metric("vllm:generation_tokens_total", "counter", "Tokens generated.", st.generation_tokens as f64);
-    metric("vllm:num_preemptions_total", "counter", "Sequences preempted.", st.preemptions as f64);
-    metric("vllm:prefix_cache_queries_total", "counter", "Prompt tokens looked up in the prefix cache.", st.prefix_queries as f64);
-    metric("vllm:prefix_cache_hits_total", "counter", "Prompt tokens found in the prefix cache.", st.prefix_hits as f64);
-    metric("bellows:engine_steps_total", "counter", "Engine steps.", st.steps as f64);
-    metric("bellows:kv_blocks_total", "gauge", "KV-cache blocks.", f64::from(st.blocks_total));
+    metric(
+        "vllm:num_requests_running",
+        "gauge",
+        "Requests being computed.",
+        st.running as f64,
+    );
+    metric(
+        "vllm:num_requests_waiting",
+        "gauge",
+        "Requests waiting to be scheduled.",
+        st.waiting as f64,
+    );
+    metric(
+        "vllm:gpu_cache_usage_perc",
+        "gauge",
+        "KV-cache usage (1 = full).",
+        usage,
+    );
+    metric(
+        "vllm:kv_cache_usage_perc",
+        "gauge",
+        "KV-cache usage (1 = full).",
+        usage,
+    );
+    metric(
+        "vllm:prompt_tokens_total",
+        "counter",
+        "Prompt tokens processed.",
+        st.prompt_tokens as f64,
+    );
+    metric(
+        "vllm:generation_tokens_total",
+        "counter",
+        "Tokens generated.",
+        st.generation_tokens as f64,
+    );
+    metric(
+        "vllm:num_preemptions_total",
+        "counter",
+        "Sequences preempted.",
+        st.preemptions as f64,
+    );
+    metric(
+        "vllm:prefix_cache_queries_total",
+        "counter",
+        "Prompt tokens looked up in the prefix cache.",
+        st.prefix_queries as f64,
+    );
+    metric(
+        "vllm:prefix_cache_hits_total",
+        "counter",
+        "Prompt tokens found in the prefix cache.",
+        st.prefix_hits as f64,
+    );
+    metric(
+        "bellows:engine_steps_total",
+        "counter",
+        "Engine steps.",
+        st.steps as f64,
+    );
+    metric(
+        "bellows:kv_blocks_total",
+        "gauge",
+        "KV-cache blocks.",
+        f64::from(st.blocks_total),
+    );
     // One series per `finished_reason`, as vLLM.
-    let _ = writeln!(out, "# HELP vllm:request_success_total Requests finished.\n# TYPE vllm:request_success_total counter");
+    let _ = writeln!(
+        out,
+        "# HELP vllm:request_success_total Requests finished.\n# TYPE vllm:request_success_total counter"
+    );
     for (reason, n) in ["stop", "length"].iter().zip(&s.successes) {
-        let _ = writeln!(out, "vllm:request_success_total{{{label},finished_reason=\"{reason}\"}} {}", n.load(Ordering::Relaxed));
+        let _ = writeln!(
+            out,
+            "vllm:request_success_total{{{label},finished_reason=\"{reason}\"}} {}",
+            n.load(Ordering::Relaxed)
+        );
     }
     Response::text(http::StatusCode::OK, out).header("content-type", "text/plain; version=0.0.4")
 }
@@ -142,11 +224,21 @@ fn tokenize(s: &Server, body: &Value) -> ApiResult<Response> {
     let f = Fields(body);
     let tokens = if let Some(messages) = f.get("messages") {
         let add_generation_prompt = f.bool("add_generation_prompt")?.unwrap_or(true);
-        let text = render_chat(s, messages, None, add_generation_prompt, f.object("chat_template_kwargs")?)?;
-        s.tokenizer.encode(&text, f.bool("add_special_tokens")?.unwrap_or(false))
+        let text = render_chat(
+            s,
+            messages,
+            None,
+            add_generation_prompt,
+            f.object("chat_template_kwargs")?,
+        )?;
+        s.tokenizer
+            .encode(&text, f.bool("add_special_tokens")?.unwrap_or(false))
     } else {
-        let prompt = f.str("prompt")?.ok_or_else(|| ApiError::bad("`prompt` or `messages` is required"))?;
-        s.tokenizer.encode(prompt, f.bool("add_special_tokens")?.unwrap_or(true))
+        let prompt = f
+            .str("prompt")?
+            .ok_or_else(|| ApiError::bad("`prompt` or `messages` is required"))?;
+        s.tokenizer
+            .encode(prompt, f.bool("add_special_tokens")?.unwrap_or(true))
     };
     Ok(json_response(
         200,
@@ -155,15 +247,25 @@ fn tokenize(s: &Server, body: &Value) -> ApiResult<Response> {
 }
 
 fn detokenize(s: &Server, body: &Value) -> ApiResult<Response> {
-    let ids = token_list(body.get("tokens")).ok_or_else(|| ApiError::bad("`tokens` must be a list of token ids"))?;
-    if let Some(bad) = ids.iter().find(|&&t| t as usize >= s.tokenizer.vocab_size()) {
+    let ids = token_list(body.get("tokens"))
+        .ok_or_else(|| ApiError::bad("`tokens` must be a list of token ids"))?;
+    if let Some(bad) = ids
+        .iter()
+        .find(|&&t| t as usize >= s.tokenizer.vocab_size())
+    {
         return Err(ApiError::bad(format!("token id {bad} is out of range")));
     }
-    Ok(json_response(200, &json!({"prompt": s.tokenizer.decode(&ids, false)})))
+    Ok(json_response(
+        200,
+        &json!({"prompt": s.tokenizer.decode(&ids, false)}),
+    ))
 }
 
 fn token_list(v: Option<&Value>) -> Option<Vec<u32>> {
-    v?.as_array()?.iter().map(|t| t.as_u64().and_then(|n| u32::try_from(n).ok())).collect()
+    v?.as_array()?
+        .iter()
+        .map(|t| t.as_u64().and_then(|n| u32::try_from(n).ok()))
+        .collect()
 }
 
 // ------------------------------------------------------------------------------- chat
@@ -172,7 +274,9 @@ fn token_list(v: Option<&Value>) -> Option<Vec<u32>> {
 /// models). With `vision`, a message with image parts keeps its list (the chat template renders
 /// an image as its placeholder); otherwise anything but text parts is refused.
 fn flatten_messages(messages: &Value, vision: bool) -> ApiResult<Value> {
-    let list = messages.as_array().ok_or_else(|| ApiError::bad("`messages` must be a list"))?;
+    let list = messages
+        .as_array()
+        .ok_or_else(|| ApiError::bad("`messages` must be a list"))?;
     if list.is_empty() {
         return Err(ApiError::bad("`messages` is empty"));
     }
@@ -182,19 +286,39 @@ fn flatten_messages(messages: &Value, vision: bool) -> ApiResult<Value> {
             return Err(ApiError::bad("every message needs a `role`"));
         }
         let mut m = m.clone();
-        let has_image = |parts: &[Value]| parts.iter().any(|p| matches!(p.get("type").and_then(Value::as_str), Some("image_url" | "image")));
+        let has_image = |parts: &[Value]| {
+            parts.iter().any(|p| {
+                matches!(
+                    p.get("type").and_then(Value::as_str),
+                    Some("image_url" | "image")
+                )
+            })
+        };
         if let Some(Value::Array(parts)) = m.get("content")
             && vision
             && has_image(parts)
         {
-            if let Some(p) = parts.iter().find(|p| !matches!(p.get("type").and_then(Value::as_str), Some("text" | "image_url" | "image"))) {
-                return Err(ApiError::bad(format!("content part `{}` is not supported", p.get("type").and_then(Value::as_str).unwrap_or("?"))));
+            if let Some(p) = parts.iter().find(|p| {
+                !matches!(
+                    p.get("type").and_then(Value::as_str),
+                    Some("text" | "image_url" | "image")
+                )
+            }) {
+                return Err(ApiError::bad(format!(
+                    "content part `{}` is not supported",
+                    p.get("type").and_then(Value::as_str).unwrap_or("?")
+                )));
             }
         } else if let Some(Value::Array(parts)) = m.get("content") {
             let mut texts = Vec::new();
             for p in parts {
                 match p.get("type").and_then(Value::as_str) {
-                    Some("text") => texts.push(p.get("text").and_then(Value::as_str).unwrap_or_default().to_string()),
+                    Some("text") => texts.push(
+                        p.get("text")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string(),
+                    ),
                     other => {
                         return Err(ApiError::bad(format!(
                             "content part `{}` is not supported (text-only model)",
@@ -231,9 +355,17 @@ fn admit(s: &Server, n: usize) -> ApiResult<()> {
 fn image_urls(messages: &Value) -> Vec<String> {
     let mut out = Vec::new();
     for m in messages.as_array().map(Vec::as_slice).unwrap_or_default() {
-        for p in m.get("content").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default() {
+        for p in m
+            .get("content")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+        {
             let url = match p.get("type").and_then(Value::as_str) {
-                Some("image_url") => p.get("image_url").and_then(|u| u.get("url").or(Some(u))).and_then(Value::as_str),
+                Some("image_url") => p
+                    .get("image_url")
+                    .and_then(|u| u.get("url").or(Some(u)))
+                    .and_then(Value::as_str),
                 Some("image") => p.get("image").and_then(Value::as_str),
                 _ => continue,
             };
@@ -244,17 +376,27 @@ fn image_urls(messages: &Value) -> Vec<String> {
 }
 
 /// Decodes a `data:` URL image (PNG, JPEG, GIF, WebP) and preprocesses it for the tower.
-fn load_image(url: &str, vision: &bellows_model::vision::VisionConfig) -> ApiResult<bellows_model::vision::VisionInput> {
+fn load_image(
+    url: &str,
+    vision: &bellows_model::vision::VisionConfig,
+) -> ApiResult<bellows_model::vision::VisionInput> {
     let Some(rest) = url.strip_prefix("data:") else {
-        return Err(ApiError::bad("only data: URLs are supported for images (base64-encoded)"));
+        return Err(ApiError::bad(
+            "only data: URLs are supported for images (base64-encoded)",
+        ));
     };
-    let (meta, data) = rest.split_once(',').ok_or_else(|| ApiError::bad("malformed data: URL"))?;
+    let (meta, data) = rest
+        .split_once(',')
+        .ok_or_else(|| ApiError::bad("malformed data: URL"))?;
     if !meta.ends_with(";base64") {
         return Err(ApiError::bad("image data: URLs must be base64-encoded"));
     }
-    let bytes = base64(data).ok_or_else(|| ApiError::bad("invalid base64 in the image data: URL"))?;
-    let img = quench_image::decode(&bytes).map_err(|e| ApiError::bad(format!("cannot read the image: {e:?}")))?;
-    bellows_model::vision::preprocess(&img.rgba, img.width, img.height, vision).map_err(|e| ApiError::bad(e.to_string()))
+    let bytes =
+        base64(data).ok_or_else(|| ApiError::bad("invalid base64 in the image data: URL"))?;
+    let img = quench_image::decode(&bytes)
+        .map_err(|e| ApiError::bad(format!("cannot read the image: {e:?}")))?;
+    bellows_model::vision::preprocess(&img.rgba, img.width, img.height, vision)
+        .map_err(|e| ApiError::bad(e.to_string()))
 }
 
 /// Standard base64 (padding optional, whitespace ignored).
@@ -291,9 +433,14 @@ fn expand_image_pads(
 ) -> ApiResult<Vec<u32>> {
     let pads = prompt.iter().filter(|&&t| t == vision.image_token).count();
     if pads != images.len() {
-        return Err(ApiError::bad(format!("the prompt has {pads} image placeholders for {} images", images.len())));
+        return Err(ApiError::bad(format!(
+            "the prompt has {pads} image placeholders for {} images",
+            images.len()
+        )));
     }
-    let mut out = Vec::with_capacity(prompt.len() + images.iter().map(|i| i.tokens(vision.merge)).sum::<usize>());
+    let mut out = Vec::with_capacity(
+        prompt.len() + images.iter().map(|i| i.tokens(vision.merge)).sum::<usize>(),
+    );
     let mut next = images.iter();
     for &t in prompt {
         if t == vision.image_token {
@@ -326,24 +473,38 @@ fn render_chat(
 /// `continue_final_message`: the render up to the end of the last message's content (what
 /// follows it, such as `<|im_end|>`, is dropped), as HF's `apply_chat_template`.
 fn cut_after_final_message(rendered: &str, messages: &Value) -> ApiResult<String> {
-    let last = flatten_messages(messages, true)?.as_array().and_then(|m| m.last().cloned()).unwrap_or(Value::Null);
-    let content = last.get("content").and_then(Value::as_str).unwrap_or_default().to_string();
+    let last = flatten_messages(messages, true)?
+        .as_array()
+        .and_then(|m| m.last().cloned())
+        .unwrap_or(Value::Null);
+    let content = last
+        .get("content")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
     for needle in [content.as_str(), content.trim()] {
         if let Some(at) = rendered.rfind(needle).filter(|_| !needle.is_empty()) {
             return Ok(rendered[..at + needle.len()].to_string());
         }
     }
-    Err(ApiError::bad("continue_final_message: the final message is not in the rendered prompt"))
+    Err(ApiError::bad(
+        "continue_final_message: the final message is not in the rendered prompt",
+    ))
 }
 
+#[allow(clippy::too_many_lines)]
 async fn chat(s: &Arc<Server>, body: &Value) -> ApiResult<Response> {
     if s.options.task != Task::Generate {
         return Err(ApiError::bad(not_generative(s.options.task)));
     }
     let f = Fields(body);
     let mut request = Generation::parse(s, body)?;
-    let messages = f.get("messages").ok_or_else(|| ApiError::bad("`messages` is required"))?;
-    let tools = f.get("tools").filter(|t| t.as_array().is_some_and(|a| !a.is_empty()));
+    let messages = f
+        .get("messages")
+        .ok_or_else(|| ApiError::bad("`messages` is required"))?;
+    let tools = f
+        .get("tools")
+        .filter(|t| t.as_array().is_some_and(|a| !a.is_empty()));
     let tool_choice = f.get("tool_choice");
     // A named or "required" tool choice is structured output over the tools' parameters.
     let forced = guided::tool_choice(tool_choice, tools)?;
@@ -351,7 +512,8 @@ async fn chat(s: &Arc<Server>, body: &Value) -> ApiResult<Response> {
         request.guide = Some(grammar.clone());
     }
     let choice = tool_choice.and_then(Value::as_str).unwrap_or("auto");
-    let parse_tools = tools.is_some() && choice == "auto" && forced.is_none() && s.options.tool_parser;
+    let parse_tools =
+        tools.is_some() && choice == "auto" && forced.is_none() && s.options.tool_parser;
     let tool_defs: Option<Vec<Value>> =
         parse_tools.then(|| tools.and_then(Value::as_array).cloned().unwrap_or_default());
     if tools.is_some() && choice == "auto" && forced.is_none() && !s.options.tool_parser {
@@ -362,9 +524,17 @@ async fn chat(s: &Arc<Server>, body: &Value) -> ApiResult<Response> {
     let continue_final = f.bool("continue_final_message")?.unwrap_or(false);
     let add_generation_prompt = f.bool("add_generation_prompt")?.unwrap_or(!continue_final);
     if continue_final && add_generation_prompt {
-        return Err(ApiError::bad("continue_final_message and add_generation_prompt can not both be true"));
+        return Err(ApiError::bad(
+            "continue_final_message and add_generation_prompt can not both be true",
+        ));
     }
-    let mut prompt_text = render_chat(s, messages, tools, add_generation_prompt, f.object("chat_template_kwargs")?)?;
+    let mut prompt_text = render_chat(
+        s,
+        messages,
+        tools,
+        add_generation_prompt,
+        f.object("chat_template_kwargs")?,
+    )?;
     if continue_final {
         prompt_text = cut_after_final_message(&prompt_text, messages)?;
     }
@@ -374,23 +544,46 @@ async fn chat(s: &Arc<Server>, body: &Value) -> ApiResult<Response> {
         if let Some(max) = s.options.max_images
             && urls.len() > max
         {
-            return Err(ApiError::bad(format!("At most {max} image(s) may be provided in one prompt.")));
+            return Err(ApiError::bad(format!(
+                "At most {max} image(s) may be provided in one prompt."
+            )));
         }
-        request.images = urls.iter().map(|u| load_image(u, vision)).collect::<ApiResult<_>>()?;
+        request.images = urls
+            .iter()
+            .map(|u| load_image(u, vision))
+            .collect::<ApiResult<_>>()?;
         prompt = expand_image_pads(&prompt, &request.images, vision)?;
     }
     let reasoning = s.options.reasoning_parser;
     // With a reasoning parser, guided output starts once the reasoning block is closed (it may
     // already be closed in the prompt, as Qwen3 does with thinking off).
-    if request.guide.is_some() && reasoning.is_some() && !prompt_text.trim_end().ends_with("</think>") {
+    if request.guide.is_some()
+        && reasoning.is_some()
+        && !prompt_text.trim_end().ends_with("</think>")
+    {
         request.guide_after = s.tokenizer.added_token("</think>");
     }
-    let mut job = Job::submit(s, prompt, &request, |_| TextPipeline::new(request.stop.clone(), request.skip_special_tokens, reasoning, tool_defs.clone()).with_min_tokens(request.min_tokens))?;
+    let mut job = Job::submit(s, &prompt, &request, &|_| {
+        TextPipeline::new(
+            request.stop.clone(),
+            request.skip_special_tokens,
+            reasoning,
+            tool_defs.clone(),
+        )
+        .with_min_tokens(request.min_tokens)
+    })?;
     let forced = forced.map(|f| f.0);
     job.forced = forced.clone();
     let id = s.id("chatcmpl");
     if request.stream {
-        Ok(stream(s.clone(), job, id, Style::Chat, request.include_usage, request.logprobs.is_some()))
+        Ok(stream(
+            s.clone(),
+            job,
+            id,
+            Style::Chat,
+            request.include_usage,
+            request.logprobs.is_some(),
+        ))
     } else {
         let done = job.collect(s).await?;
         let usage = done.usage;
@@ -417,7 +610,7 @@ async fn chat(s: &Arc<Server>, body: &Value) -> ApiResult<Response> {
                     "index": i,
                     "message": Value::Object(message),
                     "logprobs": logprobs,
-                    "finish_reason": finish_name(&c.finish, calls_finish(forced.as_ref(), &c.calls)),
+                    "finish_reason": finish_name(c.finish, calls_finish(forced.as_ref(), &c.calls)),
                     "stop_reason": null,
                 })
             })
@@ -450,7 +643,11 @@ fn finite(lp: f32) -> f64 {
 fn chat_logprobs(s: &Server, lps: &[Logprob]) -> Value {
     let entry = |id: u32, lp: f32| {
         let text = token_text(s, id);
-        let bytes: Vec<Value> = text.as_bytes().iter().map(|&b| Value::from(u64::from(b))).collect();
+        let bytes: Vec<Value> = text
+            .as_bytes()
+            .iter()
+            .map(|&b| Value::from(u64::from(b)))
+            .collect();
         (text, bytes, finite(lp))
     };
     let content: Vec<Value> = lps
@@ -474,7 +671,8 @@ fn chat_logprobs(s: &Server, lps: &[Logprob]) -> Value {
 /// Completions `logprobs` (`tokens`, `token_logprobs`, `top_logprobs`, `text_offset`), with
 /// offsets starting at `offset`; also returns the offset after the last token.
 fn completion_logprobs(s: &Server, lps: &[Logprob], mut offset: usize) -> (Value, usize) {
-    let (mut tokens, mut values, mut tops, mut offsets) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut tokens, mut values, mut tops, mut offsets) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for lp in lps {
         let text = token_text(s, lp.token);
         offsets.push(Value::from(offset as u64));
@@ -487,7 +685,10 @@ fn completion_logprobs(s: &Server, lps: &[Logprob], mut offset: usize) -> (Value
         }
         tops.push(Value::Object(top));
     }
-    (json!({"tokens": tokens, "token_logprobs": values, "top_logprobs": tops, "text_offset": offsets}), offset)
+    (
+        json!({"tokens": tokens, "token_logprobs": values, "top_logprobs": tops, "text_offset": offsets}),
+        offset,
+    )
 }
 
 /// A tool call in the `OpenAI` shape; `id` comes from the server's counter, so ids are unique per
@@ -510,7 +711,7 @@ fn calls_finish(forced: Option<&guided::Forced>, calls: &[ToolCall]) -> bool {
     !calls.is_empty() && !matches!(forced, Some(guided::Forced::Named(_)))
 }
 
-fn finish_name(reason: &Option<FinishReason>, tool_calls: bool) -> &'static str {
+fn finish_name(reason: Option<FinishReason>, tool_calls: bool) -> &'static str {
     match reason {
         _ if tool_calls => "tool_calls",
         Some(FinishReason::Length) => "length",
@@ -528,24 +729,42 @@ async fn completions(s: &Arc<Server>, body: &Value) -> ApiResult<Response> {
     let request = Generation::parse(s, body)?;
     let echo = f.bool("echo")?.unwrap_or(false);
     if echo && request.logprobs.is_some() {
-        return Err(ApiError::bad("echo with logprobs (prompt logprobs) is not supported"));
+        return Err(ApiError::bad(
+            "echo with logprobs (prompt logprobs) is not supported",
+        ));
     }
     let add_special = f.bool("add_special_tokens")?.unwrap_or(true);
     let prompt = match f.get("prompt") {
         Some(Value::String(text)) => s.tokenizer.encode(text, add_special),
-        Some(Value::Array(list)) if list.len() == 1 && list[0].is_string() => {
-            s.tokenizer.encode(list[0].as_str().unwrap_or_default(), add_special)
-        }
-        Some(v @ Value::Array(_)) => token_list(Some(v))
-            .ok_or_else(|| ApiError::bad("`prompt` must be a string, one string in a list, or token ids"))?,
+        Some(Value::Array(list)) if list.len() == 1 && list[0].is_string() => s
+            .tokenizer
+            .encode(list[0].as_str().unwrap_or_default(), add_special),
+        Some(v @ Value::Array(_)) => token_list(Some(v)).ok_or_else(|| {
+            ApiError::bad("`prompt` must be a string, one string in a list, or token ids")
+        })?,
         _ => return Err(ApiError::bad("`prompt` is required")),
     };
     let echoed = echo.then(|| s.tokenizer.decode(&prompt, request.skip_special_tokens));
-    let mut job = Job::submit(s, prompt, &request, |_| TextPipeline::new(request.stop.clone(), request.skip_special_tokens, None, None).with_min_tokens(request.min_tokens))?;
+    let mut job = Job::submit(s, &prompt, &request, &|_| {
+        TextPipeline::new(
+            request.stop.clone(),
+            request.skip_special_tokens,
+            None,
+            None,
+        )
+        .with_min_tokens(request.min_tokens)
+    })?;
     job.echo = echoed.clone();
     let id = s.id("cmpl");
     if request.stream {
-        return Ok(stream(s.clone(), job, id, Style::Completion, request.include_usage, request.logprobs.is_some()));
+        return Ok(stream(
+            s.clone(),
+            job,
+            id,
+            Style::Completion,
+            request.include_usage,
+            request.logprobs.is_some(),
+        ));
     }
     let done = job.collect(s).await?;
     let choices: Vec<Value> = done
@@ -553,7 +772,11 @@ async fn completions(s: &Arc<Server>, body: &Value) -> ApiResult<Response> {
         .into_iter()
         .enumerate()
         .map(|(i, c)| {
-            let logprobs = if request.logprobs.is_some() { completion_logprobs(s, &c.logprobs, 0).0 } else { Value::Null };
+            let logprobs = if request.logprobs.is_some() {
+                completion_logprobs(s, &c.logprobs, 0).0
+            } else {
+                Value::Null
+            };
             let text = match &echoed {
                 Some(p) => format!("{p}{}", c.text.content),
                 None => c.text.content,
@@ -562,7 +785,7 @@ async fn completions(s: &Arc<Server>, body: &Value) -> ApiResult<Response> {
                 "index": i,
                 "text": text,
                 "logprobs": logprobs,
-                "finish_reason": finish_name(&c.finish, false),
+                "finish_reason": finish_name(c.finish, false),
                 "stop_reason": null,
             })
         })
@@ -610,9 +833,9 @@ struct Job {
 impl Job {
     fn submit(
         s: &Server,
-        prompt: Vec<u32>,
+        prompt: &[u32],
         request: &Generation,
-        pipeline: impl Fn(usize) -> TextPipeline,
+        pipeline: &impl Fn(usize) -> TextPipeline,
     ) -> ApiResult<Self> {
         let max_len = s.options.max_model_len as usize;
         if prompt.is_empty() {
@@ -637,7 +860,8 @@ impl Job {
             None => room,
         };
         let (tx, events) = mpsc::unbounded_channel();
-        let aborted: Arc<Vec<AtomicBool>> = Arc::new((0..request.n).map(|_| AtomicBool::new(false)).collect());
+        let aborted: Arc<Vec<AtomicBool>> =
+            Arc::new((0..request.n).map(|_| AtomicBool::new(false)).collect());
         let eos: Arc<[u32]> = s.options.eos.clone().into();
         let vocab = request.guide.as_ref().map(|_| s.vocab());
         let prompt_tokens = prompt.len();
@@ -648,7 +872,7 @@ impl Job {
             let tx = tx.clone();
             let flags = aborted.clone();
             let job = EngineRequest {
-                prompt: prompt.clone(),
+                prompt: prompt.to_vec(),
                 kind: RequestKind::Generate {
                     params,
                     max_tokens,
@@ -658,10 +882,17 @@ impl Job {
                     logprobs: request.logprobs,
                 },
                 constraint: match (&request.guide, &vocab) {
-                    (Some(g), Some(v)) => Some(Box::new(guided::Guided::new(g, v.clone(), eos.clone(), request.guide_after))),
+                    (Some(g), Some(v)) => Some(Box::new(guided::Guided::new(
+                        g,
+                        v.clone(),
+                        eos.clone(),
+                        request.guide_after,
+                    ))),
                     _ => None,
                 },
-                sink: Box::new(move |e| !flags[i].load(Ordering::Relaxed) && tx.send((i, e)).is_ok()),
+                sink: Box::new(move |e| {
+                    !flags[i].load(Ordering::Relaxed) && tx.send((i, e)).is_ok()
+                }),
                 images: request.images.clone(),
             };
             if let Err(e) = s.engine.submit(job) {
@@ -673,7 +904,14 @@ impl Job {
                 return Err(ApiError::internal(e));
             }
         }
-        Ok(Self { events, aborted, pipelines: (0..request.n).map(pipeline).collect(), prompt_tokens, echo: None, forced: None })
+        Ok(Self {
+            events,
+            aborted,
+            pipelines: (0..request.n).map(pipeline).collect(),
+            prompt_tokens,
+            echo: None,
+            forced: None,
+        })
     }
 
     /// Abort everything still running (the client went away).
@@ -686,8 +924,14 @@ impl Job {
     /// Runs to the end, without streaming.
     async fn collect(mut self, s: &Server) -> ApiResult<Finished> {
         let n = self.pipelines.len();
-        let mut choices: Vec<Choice> =
-            (0..n).map(|_| Choice { text: Delta::default(), calls: Vec::new(), finish: None, logprobs: Vec::new() }).collect();
+        let mut choices: Vec<Choice> = (0..n)
+            .map(|_| Choice {
+                text: Delta::default(),
+                calls: Vec::new(),
+                finish: None,
+                logprobs: Vec::new(),
+            })
+            .collect();
         let mut tokens = vec![0usize; n];
         let mut open = n;
         while open > 0 {
@@ -735,7 +979,10 @@ impl Job {
             }
         }
         let completion: usize = tokens.iter().sum();
-        Ok(Finished { choices, usage: usage(self.prompt_tokens, completion) })
+        Ok(Finished {
+            choices,
+            usage: usage(self.prompt_tokens, completion),
+        })
     }
 }
 
@@ -751,11 +998,23 @@ enum Style {
 
 /// SSE response: a task turns engine events into chunks; dropping the response (client gone)
 /// aborts the engine requests.
-fn stream(s: Arc<Server>, mut job: Job, id: String, style: Style, include_usage: bool, logprobs: bool) -> Response {
+#[allow(clippy::too_many_lines)]
+fn stream(
+    s: Arc<Server>,
+    mut job: Job,
+    id: String,
+    style: Style,
+    include_usage: bool,
+    logprobs: bool,
+) -> Response {
     let (tx, rx) = mpsc::channel::<Sse>(64);
     let model = s.options.served_model_name.clone();
     let created = unix_time();
-    let object = if style == Style::Chat { "chat.completion.chunk" } else { "text_completion" };
+    let object = if style == Style::Chat {
+        "chat.completion.chunk"
+    } else {
+        "text_completion"
+    };
     let chunk = move |choice: Value, usage: Option<Value>| {
         let mut v = json!({"id": id, "object": object, "created": created, "model": model, "choices": [choice]});
         if let Some(u) = usage
@@ -782,28 +1041,31 @@ fn stream(s: Arc<Server>, mut job: Job, id: String, style: Style, include_usage:
                 }
                 json!({"index": i, "delta": Value::Object(delta), "logprobs": null, "finish_reason": finish})
             }
-            Style::Completion => json!({"index": i, "text": d.content, "logprobs": null, "finish_reason": finish}),
+            Style::Completion => {
+                json!({"index": i, "text": d.content, "logprobs": null, "finish_reason": finish})
+            }
         })
     };
     // Logprobs of the tokens since the last chunk go out with the next chunk of that choice.
-    let attach = move |s: &Server, mut v: Value, pending: &mut Vec<Logprob>, offset: &mut usize| -> Value {
-        if !logprobs || pending.is_empty() {
-            return v;
-        }
-        let lps = std::mem::take(pending);
-        let value = match style {
-            Style::Chat => chat_logprobs(s, &lps),
-            Style::Completion => {
-                let (value, next) = completion_logprobs(s, &lps, *offset);
-                *offset = next;
-                value
+    let attach =
+        move |s: &Server, mut v: Value, pending: &mut Vec<Logprob>, offset: &mut usize| -> Value {
+            if !logprobs || pending.is_empty() {
+                return v;
             }
+            let lps = std::mem::take(pending);
+            let value = match style {
+                Style::Chat => chat_logprobs(s, &lps),
+                Style::Completion => {
+                    let (value, next) = completion_logprobs(s, &lps, *offset);
+                    *offset = next;
+                    value
+                }
+            };
+            if let Some(o) = v.as_object_mut() {
+                o.insert("logprobs", value);
+            }
+            v
         };
-        if let Some(o) = v.as_object_mut() {
-            o.insert("logprobs", value);
-        }
-        v
-    };
     tokio::spawn(async move {
         let n = job.pipelines.len();
         let mut pending: Vec<Vec<Logprob>> = vec![Vec::new(); n];
@@ -820,7 +1082,8 @@ fn stream(s: Arc<Server>, mut job: Job, id: String, style: Style, include_usage:
         };
         if let Some(text) = job.echo.take() {
             for i in 0..n {
-                let first = json!({"index": i, "text": text, "logprobs": null, "finish_reason": null});
+                let first =
+                    json!({"index": i, "text": text, "logprobs": null, "finish_reason": null});
                 if !send(chunk(first, None)).await {
                     job.abort_all();
                     return;
@@ -837,7 +1100,9 @@ fn stream(s: Arc<Server>, mut job: Job, id: String, style: Style, include_usage:
             }
         }
         while open > 0 {
-            let Some((i, event)) = job.events.recv().await else { break };
+            let Some((i, event)) = job.events.recv().await else {
+                break;
+            };
             if finished[i] {
                 continue;
             }
@@ -889,11 +1154,22 @@ fn stream(s: Arc<Server>, mut job: Job, id: String, style: Style, include_usage:
                 let _ = send(chunk(attach(&s, p, &mut pending[i], &mut offsets[i]), None)).await;
             }
             if !calls.is_empty() {
-                let list: Vec<Value> = calls.iter().enumerate().map(|(k, c)| tool_call_json(c, &s.id("chatcmpl-tool"), k, true)).collect();
+                let list: Vec<Value> = calls
+                    .iter()
+                    .enumerate()
+                    .map(|(k, c)| tool_call_json(c, &s.id("chatcmpl-tool"), k, true))
+                    .collect();
                 let p = json!({"index": i, "delta": {"tool_calls": list}, "logprobs": null, "finish_reason": null});
                 let _ = send(chunk(p, None)).await;
             }
-            let end = piece(i, &Delta::default(), Some(finish_name(&Some(reason), calls_finish(forced.as_ref(), &calls))));
+            let end = piece(
+                i,
+                &Delta::default(),
+                Some(finish_name(
+                    Some(reason),
+                    calls_finish(forced.as_ref(), &calls),
+                )),
+            );
             if let Some(p) = end
                 && !send(chunk(attach(&s, p, &mut pending[i], &mut offsets[i]), None)).await
             {
@@ -928,7 +1204,11 @@ fn texts(v: Option<&Value>, field: &str) -> ApiResult<Vec<String>> {
                 .get("text")
                 .and_then(Value::as_str)
                 .map(str::to_string)
-                .ok_or_else(|| ApiError::bad(format!("`{field}` entries must be strings or {{\"text\": ...}}"))),
+                .ok_or_else(|| {
+                    ApiError::bad(format!(
+                        "`{field}` entries must be strings or {{\"text\": ...}}"
+                    ))
+                }),
             _ => Err(ApiError::bad(format!("`{field}` entries must be strings"))),
         }
     };
@@ -943,21 +1223,32 @@ fn texts(v: Option<&Value>, field: &str) -> ApiResult<Vec<String>> {
 /// vLLM's score/rerank for one-label cross-encoders. Pairs longer than `max_model_len` are
 /// refused unless `truncate_prompt_tokens` cuts them (the end of the document goes; the closing
 /// token stays).
-async fn pair_scores(s: &Arc<Server>, f: &Fields<'_>, pairs: &[(&str, &str)]) -> ApiResult<(Vec<f32>, usize)> {
+async fn pair_scores(
+    s: &Arc<Server>,
+    f: &Fields<'_>,
+    pairs: &[(&str, &str)],
+) -> ApiResult<(Vec<f32>, usize)> {
     if s.options.task != Task::Classify {
-        return Err(ApiError::bad("this model is not a cross-encoder (start it with --runner pooling --convert classify)"));
+        return Err(ApiError::bad(
+            "this model is not a cross-encoder (start it with --runner pooling --convert classify)",
+        ));
     }
     if let Some(model) = f.str("model")?
         && model != s.options.served_model_name
         && model != s.options.root
     {
-        return Err(ApiError { status: 404, message: format!("The model `{model}` does not exist.") });
+        return Err(ApiError {
+            status: 404,
+            message: format!("The model `{model}` does not exist."),
+        });
     }
     if pairs.is_empty() {
         return Err(ApiError::bad("nothing to score"));
     }
     let max_len = s.options.max_model_len as usize;
-    let truncate = f.u64("truncate_prompt_tokens")?.map(|t| (t as usize).min(max_len));
+    let truncate = f
+        .u64("truncate_prompt_tokens")?
+        .map(|t| (t as usize).min(max_len));
     let mut prompts = Vec::with_capacity(pairs.len());
     for (q, d) in pairs {
         let mut ids = s.tokenizer.encode_pair(q, d);
@@ -982,7 +1273,12 @@ async fn pair_scores(s: &Arc<Server>, f: &Fields<'_>, pairs: &[(&str, &str)]) ->
     let (tx, mut rx) = mpsc::unbounded_channel();
     for (i, prompt) in prompts.into_iter().enumerate() {
         let tx = tx.clone();
-        s.engine.submit(embed_request(prompt, Box::new(move |e| tx.send((i, e)).is_ok()))).map_err(ApiError::internal)?;
+        s.engine
+            .submit(embed_request(
+                prompt,
+                Box::new(move |e| tx.send((i, e)).is_ok()),
+            ))
+            .map_err(ApiError::internal)?;
     }
     drop(tx);
     let mut scores = vec![f32::NAN; pairs.len()];
@@ -990,7 +1286,10 @@ async fn pair_scores(s: &Arc<Server>, f: &Fields<'_>, pairs: &[(&str, &str)]) ->
         match event {
             Event::Embedding(v) => {
                 let [logit] = v[..] else {
-                    return Err(ApiError::bad(format!("scoring needs a one-label classifier; this one has {}", v.len())));
+                    return Err(ApiError::bad(format!(
+                        "scoring needs a one-label classifier; this one has {}",
+                        v.len()
+                    )));
                 };
                 scores[i] = 1.0 / (1.0 + (-logit).exp());
             }
@@ -1006,7 +1305,10 @@ async fn pair_scores(s: &Arc<Server>, f: &Fields<'_>, pairs: &[(&str, &str)]) ->
 /// -> results by descending relevance.
 async fn rerank(s: &Arc<Server>, body: &Value) -> ApiResult<Response> {
     let f = Fields(body);
-    let query = f.str("query")?.ok_or_else(|| ApiError::bad("`query` is required"))?.to_string();
+    let query = f
+        .str("query")?
+        .ok_or_else(|| ApiError::bad("`query` is required"))?
+        .to_string();
     let docs = texts(f.get("documents"), "documents")?;
     let pairs: Vec<(&str, &str)> = docs.iter().map(|d| (query.as_str(), d.as_str())).collect();
     let (scores, tokens) = pair_scores(s, &f, &pairs).await?;
@@ -1045,12 +1347,23 @@ async fn score(s: &Arc<Server>, body: &Value) -> ApiResult<Response> {
     let b = texts(f.get("text_2"), "text_2")?;
     let pairs: Vec<(&str, &str)> = match (a.len(), b.len()) {
         (1, _) => b.iter().map(|d| (a[0].as_str(), d.as_str())).collect(),
-        (n, m) if n == m => a.iter().zip(&b).map(|(x, y)| (x.as_str(), y.as_str())).collect(),
-        (n, m) => return Err(ApiError::bad(format!("text_1 has {n} entries and text_2 {m}: give one text_1 or as many as text_2"))),
+        (n, m) if n == m => a
+            .iter()
+            .zip(&b)
+            .map(|(x, y)| (x.as_str(), y.as_str()))
+            .collect(),
+        (n, m) => {
+            return Err(ApiError::bad(format!(
+                "text_1 has {n} entries and text_2 {m}: give one text_1 or as many as text_2"
+            )));
+        }
     };
     let (scores, tokens) = pair_scores(s, &f, &pairs).await?;
-    let data: Vec<Value> =
-        scores.iter().enumerate().map(|(i, &v)| json!({"index": i, "object": "score", "score": f64::from(v)})).collect();
+    let data: Vec<Value> = scores
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| json!({"index": i, "object": "score", "score": f64::from(v)}))
+        .collect();
     Ok(json_response(
         200,
         &json!({
@@ -1068,9 +1381,16 @@ async fn score(s: &Arc<Server>, body: &Value) -> ApiResult<Response> {
 
 /// A pooled (embedding or score) request for the engine.
 fn embed_request(prompt: Vec<u32>, sink: bellows_engine::Sink) -> EngineRequest {
-    EngineRequest { prompt, kind: RequestKind::Embed, constraint: None, images: Vec::new(), sink }
+    EngineRequest {
+        prompt,
+        kind: RequestKind::Embed,
+        constraint: None,
+        images: Vec::new(),
+        sink,
+    }
 }
 
+#[allow(clippy::too_many_lines)]
 async fn embeddings(s: &Arc<Server>, body: &Value) -> ApiResult<Response> {
     if s.options.task != Task::Embed {
         return Err(ApiError::bad(match s.options.task {
@@ -1083,21 +1403,32 @@ async fn embeddings(s: &Arc<Server>, body: &Value) -> ApiResult<Response> {
         && model != s.options.served_model_name
         && model != s.options.root
     {
-        return Err(ApiError { status: 404, message: format!("The model `{model}` does not exist.") });
+        return Err(ApiError {
+            status: 404,
+            message: format!("The model `{model}` does not exist."),
+        });
     }
     let inputs: Vec<Vec<u32>> = match f.get("input") {
         Some(Value::String(t)) => vec![s.tokenizer.encode(t, true)],
-        Some(Value::Array(list)) if list.iter().all(Value::is_string) && !list.is_empty() => {
-            list.iter().map(|t| s.tokenizer.encode(t.as_str().unwrap_or_default(), true)).collect()
-        }
+        Some(Value::Array(list)) if list.iter().all(Value::is_string) && !list.is_empty() => list
+            .iter()
+            .map(|t| s.tokenizer.encode(t.as_str().unwrap_or_default(), true))
+            .collect(),
         Some(Value::Array(list)) if list.iter().all(Value::is_number) && !list.is_empty() => {
-            vec![token_list(f.get("input")).ok_or_else(|| ApiError::bad("bad token ids in `input`"))?]
+            vec![
+                token_list(f.get("input"))
+                    .ok_or_else(|| ApiError::bad("bad token ids in `input`"))?,
+            ]
         }
         Some(Value::Array(list)) if list.iter().all(Value::is_array) && !list.is_empty() => list
             .iter()
             .map(|l| token_list(Some(l)).ok_or_else(|| ApiError::bad("bad token ids in `input`")))
             .collect::<ApiResult<_>>()?,
-        _ => return Err(ApiError::bad("`input` must be a string, a list of strings, or token ids")),
+        _ => {
+            return Err(ApiError::bad(
+                "`input` must be a string, a list of strings, or token ids",
+            ));
+        }
     };
     let base64 = match f.str("encoding_format")? {
         None | Some("float") => false,
@@ -1120,7 +1451,12 @@ async fn embeddings(s: &Arc<Server>, body: &Value) -> ApiResult<Response> {
     let count = inputs.len();
     for (i, prompt) in inputs.into_iter().enumerate() {
         let tx = tx.clone();
-        s.engine.submit(embed_request(prompt, Box::new(move |e| tx.send((i, e)).is_ok()))).map_err(ApiError::internal)?;
+        s.engine
+            .submit(embed_request(
+                prompt,
+                Box::new(move |e| tx.send((i, e)).is_ok()),
+            ))
+            .map_err(ApiError::internal)?;
     }
     drop(tx);
     let mut vectors: Vec<Option<Vec<f32>>> = vec![None; count];
@@ -1129,7 +1465,10 @@ async fn embeddings(s: &Arc<Server>, body: &Value) -> ApiResult<Response> {
             Event::Embedding(mut v) => {
                 if let Some(d) = dimensions {
                     if d == 0 || d > v.len() {
-                        return Err(ApiError::bad(format!("dimensions must be 1 to {}", v.len())));
+                        return Err(ApiError::bad(format!(
+                            "dimensions must be 1 to {}",
+                            v.len()
+                        )));
                     }
                     v.truncate(d);
                 }
@@ -1167,13 +1506,17 @@ async fn embeddings(s: &Arc<Server>, body: &Value) -> ApiResult<Response> {
     ))
 }
 
-/// Little-endian f32 bytes in standard base64 (what the OpenAI SDK asks for by default).
+/// Little-endian f32 bytes in standard base64 (what the `OpenAI` SDK asks for by default).
 fn base64_f32(v: &[f32]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
-        let b = [chunk[0], chunk.get(1).copied().unwrap_or(0), chunk.get(2).copied().unwrap_or(0)];
+        let b = [
+            chunk[0],
+            chunk.get(1).copied().unwrap_or(0),
+            chunk.get(2).copied().unwrap_or(0),
+        ];
         let n = u32::from(b[0]) << 16 | u32::from(b[1]) << 8 | u32::from(b[2]);
         for k in 0..4 {
             if k <= chunk.len() {
@@ -1230,7 +1573,10 @@ mod image_tests {
             min_pixels: 0,
             max_pixels: u64::MAX,
         };
-        let img = |h: u32, w: u32| VisionInput { patches: Vec::new(), grid: [1, h, w] };
+        let img = |h: u32, w: u32| VisionInput {
+            patches: Vec::new(),
+            grid: [1, h, w],
+        };
         let prompt = [1, 7, 9, 8, 2, 7, 9, 8];
         let out = expand_image_pads(&prompt, &[img(2, 4), img(4, 4)], &vision).unwrap();
         assert_eq!(out, [1, 7, 9, 9, 8, 2, 7, 9, 9, 9, 9, 8]);
@@ -1247,10 +1593,30 @@ mod image_tests {
             {"role": "user", "content": [{"type": "image", "image": "data:b"}, {"type": "image_url", "image_url": {"url": "data:c"}}]},
         ]);
         assert_eq!(image_urls(&m), ["data:a", "data:b", "data:c"]);
-        assert!(load_image("https://example.com/x.png", &bellows_model::vision::VisionConfig {
-            depth: 1, hidden: 8, heads: 1, intermediate: 8, out_hidden: 8, patch: 16, temporal: 2, merge: 2,
-            channels: 3, positions: 4, image_token: 9, vision_start: 7, vision_end: 8, mean: [0.5; 3],
-            std: [0.5; 3], min_pixels: 0, max_pixels: u64::MAX,
-        }).is_err());
+        assert!(
+            load_image(
+                "https://example.com/x.png",
+                &bellows_model::vision::VisionConfig {
+                    depth: 1,
+                    hidden: 8,
+                    heads: 1,
+                    intermediate: 8,
+                    out_hidden: 8,
+                    patch: 16,
+                    temporal: 2,
+                    merge: 2,
+                    channels: 3,
+                    positions: 4,
+                    image_token: 9,
+                    vision_start: 7,
+                    vision_end: 8,
+                    mean: [0.5; 3],
+                    std: [0.5; 3],
+                    min_pixels: 0,
+                    max_pixels: u64::MAX,
+                }
+            )
+            .is_err()
+        );
     }
 }

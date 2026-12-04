@@ -20,8 +20,9 @@ impl Vocab {
     pub fn new(tokenizer: &Tokenizer) -> Self {
         // `vocab_size` covers added tokens too; logit rows past it (padded embeddings) are
         // empty, as `get` returns for them.
-        let mut bytes: Vec<Vec<u8>> =
-            (0..tokenizer.vocab_size() as u32).map(|id| tokenizer.decode_bytes(&[id], true)).collect();
+        let mut bytes: Vec<Vec<u8>> = (0..tokenizer.vocab_size() as u32)
+            .map(|id| tokenizer.decode_bytes(&[id], true))
+            .collect();
         while bytes.last().is_some_and(Vec::is_empty) {
             bytes.pop();
         }
@@ -44,8 +45,18 @@ pub struct Guided {
 }
 
 impl Guided {
-    pub fn new(grammar: &Arc<Grammar>, vocab: Arc<Vocab>, eos: Arc<[u32]>, wait_for: Option<u32>) -> Self {
-        Self { matcher: grammar.start(), vocab, eos, wait_for }
+    pub fn new(
+        grammar: &Arc<Grammar>,
+        vocab: Arc<Vocab>,
+        eos: Arc<[u32]>,
+        wait_for: Option<u32>,
+    ) -> Self {
+        Self {
+            matcher: grammar.start(),
+            vocab,
+            eos,
+            wait_for,
+        }
     }
 }
 
@@ -82,10 +93,12 @@ impl Constraint for Guided {
 fn schema_grammar(schema: &Value) -> ApiResult<Arc<Grammar>> {
     let schema = match schema {
         // guided_json may be the schema's JSON text.
-        Value::String(text) => quench_serde::json::parse(text).map_err(|e| ApiError::bad(format!("bad JSON schema: {e}")))?,
+        Value::String(text) => quench_serde::json::parse(text)
+            .map_err(|e| ApiError::bad(format!("bad JSON schema: {e}")))?,
         other => other.clone(),
     };
-    Grammar::json_schema(&schema).map_err(|e| ApiError::bad(format!("unsupported JSON schema: {e}")))
+    Grammar::json_schema(&schema)
+        .map_err(|e| ApiError::bad(format!("unsupported JSON schema: {e}")))
 }
 
 fn choice_grammar(v: &Value) -> ApiResult<Arc<Grammar>> {
@@ -108,14 +121,23 @@ pub fn requested(body: &Value) -> ApiResult<Option<Arc<Grammar>>> {
                 let schema = rf
                     .get("json_schema")
                     .and_then(|j| j.get("schema"))
-                    .ok_or_else(|| ApiError::bad("response_format json_schema needs `json_schema.schema`"))?;
+                    .ok_or_else(|| {
+                        ApiError::bad("response_format json_schema needs `json_schema.schema`")
+                    })?;
                 return schema_grammar(schema).map(Some);
             }
-            Some(other) => return Err(ApiError::bad(format!("response_format type `{other}` is not supported"))),
+            Some(other) => {
+                return Err(ApiError::bad(format!(
+                    "response_format type `{other}` is not supported"
+                )));
+            }
         }
     }
     let so = f.object("structured_outputs")?;
-    let pick = |vllm: &str, so_key: &str| f.get(vllm).or_else(|| so.and_then(|o| o.get(so_key)).filter(|v| !v.is_null()));
+    let pick = |vllm: &str, so_key: &str| {
+        f.get(vllm)
+            .or_else(|| so.and_then(|o| o.get(so_key)).filter(|v| !v.is_null()))
+    };
     if let Some(schema) = pick("guided_json", "json") {
         return schema_grammar(schema).map(Some);
     }
@@ -124,7 +146,9 @@ pub fn requested(body: &Value) -> ApiResult<Option<Arc<Grammar>>> {
     }
     for (vllm, so_key) in [("guided_regex", "regex"), ("guided_grammar", "grammar")] {
         if pick(vllm, so_key).is_some() {
-            return Err(ApiError::bad(format!("`{vllm}` / structured_outputs.{so_key} is not supported (JSON schemas and choices are)")));
+            return Err(ApiError::bad(format!(
+                "`{vllm}` / structured_outputs.{so_key} is not supported (JSON schemas and choices are)"
+            )));
         }
     }
     Ok(None)
@@ -140,10 +164,17 @@ pub enum Forced {
 }
 
 /// The grammar of a forcing `tool_choice`, or None for `auto`/`none`.
-pub fn tool_choice(choice: Option<&Value>, tools: Option<&Value>) -> ApiResult<Option<(Forced, Arc<Grammar>)>> {
+pub fn tool_choice(
+    choice: Option<&Value>,
+    tools: Option<&Value>,
+) -> ApiResult<Option<(Forced, Arc<Grammar>)>> {
     let tools: &[Value] = tools.and_then(Value::as_array).map_or(&[], Vec::as_slice);
     let function = |t: &Value| t.get("function").cloned().unwrap_or(Value::Null);
-    let params = |f: &Value| f.get("parameters").cloned().unwrap_or_else(|| json!({"type": "object"}));
+    let params = |f: &Value| {
+        f.get("parameters")
+            .cloned()
+            .unwrap_or_else(|| json!({"type": "object"}))
+    };
     match choice {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) if s == "auto" || s == "none" => Ok(None),
@@ -175,8 +206,15 @@ pub fn tool_choice(choice: Option<&Value>, tools: Option<&Value>) -> ApiResult<O
             let tool = tools
                 .iter()
                 .find(|t| function(t).get("name").and_then(Value::as_str) == Some(name))
-                .ok_or_else(|| ApiError::bad(format!("tool_choice names `{name}`, which is not in `tools`")))?;
-            Ok(Some((Forced::Named(name.to_string()), schema_grammar(&params(&function(tool)))?)))
+                .ok_or_else(|| {
+                    ApiError::bad(format!(
+                        "tool_choice names `{name}`, which is not in `tools`"
+                    ))
+                })?;
+            Ok(Some((
+                Forced::Named(name.to_string()),
+                schema_grammar(&params(&function(tool)))?,
+            )))
         }
     }
 }
@@ -185,13 +223,17 @@ pub fn tool_choice(choice: Option<&Value>, tools: Option<&Value>) -> ApiResult<O
 pub fn forced_calls(forced: &Forced, text: &str) -> Vec<bellows_chat::tools::ToolCall> {
     use bellows_chat::tools::ToolCall;
     match forced {
-        Forced::Named(name) => vec![ToolCall { name: name.clone(), arguments: text.trim().to_string() }],
+        Forced::Named(name) => vec![ToolCall {
+            name: name.clone(),
+            arguments: text.trim().to_string(),
+        }],
         Forced::Required => match quench_serde::json::parse(text.trim()) {
             Ok(Value::Array(list)) => list
                 .iter()
                 .filter_map(|c| {
                     let name = c.get("name")?.as_str()?.to_string();
-                    let arguments = quench_serde::json::to_string(c.get("parameters").unwrap_or(&Value::Null));
+                    let arguments =
+                        quench_serde::json::to_string(c.get("parameters").unwrap_or(&Value::Null));
                     Some(ToolCall { name, arguments })
                 })
                 .collect(),

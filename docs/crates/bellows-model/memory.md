@@ -1,7 +1,7 @@
 ---
 title: Memory
 parent: bellows-model
-nav_order: 15
+nav_order: 16
 ---
 
 How `DenseModel::load` and `EncoderModel::load` size device memory, and how a forward pass uses it. All device memory is allocated at load time; `DenseModel::forward` allocates nothing. The vision tower's `encode` does allocate per image (its scratch scales with the image, up to the preprocessor's `max_pixels`); it first compares the bytes it needs with the free memory the driver reports and refuses the image (`an image of N patches needs X GiB of scratch, only Y GiB is free`) rather than fail midway. Without a live budget there is no check. Code: `src/dense.rs` (`device_room`, `check_weights_fit`, `DenseModel::load`, `Weight`, `forward`).
@@ -60,6 +60,8 @@ Activations and per-batch inputs, sized for the largest batch (`rows = max_batch
 | logits | device | `min(seqs, rows) * vocab` (one row per sequence, never more than the batch's rows) |
 | attention scratch | device | `attention_scratch_bytes(heads, head_dim)` bytes (split-attention partial softmax states) |
 | logits copy, hidden copy | readback | `min(seqs, rows) * vocab`, `rows * h` |
+
+With `fp8_activations` on, a device with float8 matrices (`Kernels::has_fp8_act`) and at least one weight that can take the float8 GEMM (a single FP8 part with per-channel or per-tensor scales, `Weight::fp8_act_k`), two more device buffers hold the quantized activations: `fp8_act_rows(rows) * k_max` bytes and `fp8_act_rows(rows)` floats, `fp8_act_rows` rounding up to a multiple of 256 and `k_max` the largest such weight's input size. Qwen3.5-9B-FP8-dynamic with 8192 rows: 8192 * 12288 bytes = 96 MiB. They are allocated with the rest of the workspace, so they come out of the KV pool.
 
 Example, Qwen3.5-0.8B with the defaults (2048 rows): `qkv_w = (8 + 4 + 8) * 256 = 5120`, so the qkv buffer alone is 2048 * 5120 * 4 bytes = 40 MiB; the `DeltaNet` projection buffer is 2048 * (6144 + 2048 + 32) * 4 bytes = 64.25 MiB. *Unverified:* computed from the code and the model's `config.json`, not measured.
 

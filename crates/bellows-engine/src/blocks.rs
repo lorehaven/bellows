@@ -111,7 +111,10 @@ impl BlockAllocator {
     /// Records that `block` (full, computed) holds the prefix with `hash`. A block already
     /// registered, or a hash some other block already holds, is left alone.
     pub fn register(&mut self, block: u32, hash: u128) {
-        if !self.caching || self.hash_of[block as usize].is_some() || self.cached.contains_key(&hash) {
+        if !self.caching
+            || self.hash_of[block as usize].is_some()
+            || self.cached.contains_key(&hash)
+        {
             return;
         }
         self.cached.insert(hash, block);

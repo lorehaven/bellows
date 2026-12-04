@@ -16,6 +16,11 @@ nav_order: 2
 | `HOME` | model resolution | Used as `$HOME/.cache/huggingface/hub` when neither of the above is set. |
 | `BELLOWS_DEVICE` | device selection (`bellows-vk`) | A Vulkan device index used when no `--device` index is given. An index past the device count is an error; a value that is not a number is ignored. |
 | `BELLOWS_VULKAN_LIBRARY` | `bellows-vk` | A Vulkan loader library to `dlopen` before trying `libvulkan.so.1` and `libvulkan.so`. |
+| `VLLM_CPU_OMP_THREADS_BIND` | `--device cpu` | vLLM's CPU list (`0-15`, `0-7,16-23`, `0,2,4`): its count is the thread count when `--cpu-threads` is not given. `auto`, `all`, `nobind` and unreadable lists are ignored. Threads are not pinned. |
+| `VLLM_CPU_KVCACHE_SPACE` | `--device cpu` | GiB for the KV cache when `--cpu-kv-cache-space` is not given. Not a number: an error. |
+| `BELLOWS_FP8_ACT` | model load (GPU) | `0` turns off FP8 activations: FP8 weights with per-channel or per-tensor scales then go through the f16 GEMM with unquantized activations, as on devices without float8 matrices. By default, on a device with e4m3 cooperative matrices (RDNA4), the rows are quantized to e4m3 per row (as vLLM does for FP8-dynamic checkpoints) and multiplied on the float8 units: Qwen3.5-9B-FP8-dynamic prefill on an R9700 went from about 4,800 to 6,950 tok/s. For comparing results; nothing else reads it. |
+| `BELLOWS_CPU_BF16` | `--device cpu` | `0` turns off the AVX-512 BF16 matrix kernels (used when the CPU has `avx512bf16`); the f32 kernels run instead, about half as fast. For comparing results; nothing else reads it. |
+| `BELLOWS_CPU_PROFILE` | `--device cpu` | When set, the CPU model times each part of its forward passes (matmul, attention, norms, ...) and prints the totals to stderr when it is dropped (at shutdown, or the end of `bench`). |
 
 The Vulkan loader's own variables (`VK_ICD_FILENAMES`, `VK_DRIVER_FILES`, `VK_LOADER_DEBUG`, ...) and Mesa's (`RADV_DEBUG`, `MESA_SHADER_CACHE_DIR`, ...) apply as for any Vulkan program; bellows does not read them itself.
 

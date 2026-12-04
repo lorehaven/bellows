@@ -40,7 +40,8 @@ fn fill_and_copy() {
     let b = ctx.buffer(64, MemoryKind::Readback).unwrap();
     let mut rec = ctx.record().unwrap();
     rec.fill(a.all(), 0xdead_beef).unwrap();
-    rec.copy(a.slice(0, 32).unwrap(), b.slice(32, 32).unwrap()).unwrap();
+    rec.copy(a.slice(0, 32).unwrap(), b.slice(32, 32).unwrap())
+        .unwrap();
     rec.fill(b.slice(0, 32).unwrap(), 0x0102_0304).unwrap();
     assert_eq!(rec.len(), 3);
     rec.submit().unwrap();
@@ -50,9 +51,12 @@ fn fill_and_copy() {
 
     // Overlapping ranges of one buffer are refused; disjoint ranges of one buffer are fine.
     let mut rec = ctx.record().unwrap();
-    let e = rec.copy(a.slice(0, 32).unwrap(), a.slice(16, 32).unwrap()).unwrap_err();
+    let e = rec
+        .copy(a.slice(0, 32).unwrap(), a.slice(16, 32).unwrap())
+        .unwrap_err();
     assert!(e.to_string().contains("overlapping"), "{e}");
-    rec.copy(a.slice(0, 32).unwrap(), a.slice(32, 32).unwrap()).unwrap();
+    rec.copy(a.slice(0, 32).unwrap(), a.slice(32, 32).unwrap())
+        .unwrap();
     rec.submit().unwrap();
     // More storage buffers than Vulkan guarantees push descriptors for.
     let mut magic = vec![0u8; 20];
@@ -93,10 +97,15 @@ fn a_submission_past_the_timeout_marks_the_device_lost() {
 #[test]
 fn the_memory_budget_counts_our_buffers() {
     let Some(ctx) = context() else { return };
-    let Some(before) = ctx.memory_budget() else { return };
+    let Some(before) = ctx.memory_budget() else {
+        return;
+    };
     assert!(before.budget <= before.heap);
     let buf = ctx.buffer(512 << 20, MemoryKind::Device).unwrap();
     let after = ctx.memory_budget().unwrap();
-    assert!(after.usage >= before.usage + (500 << 20), "{before:?} -> {after:?}");
+    assert!(
+        after.usage >= before.usage + (500 << 20),
+        "{before:?} -> {after:?}"
+    );
     drop(buf);
 }

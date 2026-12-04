@@ -7,10 +7,20 @@ use bellows_vk::{Context, ContextOptions, MemoryKind, Priority, QueueKind};
 use std::time::{Duration, Instant};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let seconds: u64 = std::env::args().nth(1).and_then(|s| s.parse().ok()).unwrap_or(20);
-    let ctx = Context::with_options(ContextOptions { priority: Priority::Medium, queue: QueueKind::Graphics, ..ContextOptions::default() })?;
+    let seconds: u64 = std::env::args()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(20);
+    let ctx = Context::with_options(ContextOptions {
+        priority: Priority::Medium,
+        queue: QueueKind::Graphics,
+        ..ContextOptions::default()
+    })?;
     let info = ctx.info();
-    eprintln!("probe: {} queue family {} (compute only: {})", info.name, info.queue_family, info.compute_only_queue);
+    eprintln!(
+        "probe: {} queue family {} (compute only: {})",
+        info.name, info.queue_family, info.compute_only_queue
+    );
     let buf = ctx.buffer(4096, MemoryKind::Device)?;
     let mut waits = Vec::new();
     let end = Instant::now() + Duration::from_secs(seconds);

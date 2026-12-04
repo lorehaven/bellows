@@ -23,6 +23,8 @@ for d in bellows_vk::devices()? {
 1: AMD Ryzen 9 9950X 16-Core Processor (RADV RAPHAEL_MENDOCINO) discrete=false 43475 MiB push_descriptor=true coop_f16=[]
 ```
 
+`coop_fp8` lists the float8 (e4m3) matrix shapes the same way: empty on this RDNA3 card, `[[16, 16, 16]]` on an RDNA4 one (Radeon AI PRO R9700), where `Context::new` also enables `VK_EXT_shader_float8`.
+
 Pitfalls:
 
 * `devices()` creates and destroys its own Vulkan instance each call (about 14 ms in this run).

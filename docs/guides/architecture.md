@@ -17,7 +17,7 @@ bellows (CLI) ──► bellows-server ──► bellows-engine ──► bellow
 
 | Crate | Responsibility |
 |---|---|
-| [bellows-vk](../crates/bellows-vk/index.md) | Vulkan through hand-written FFI: the loader is opened with `dlopen`, entry points are loaded by name, and a safe API (`Context`, `Buffer`, `Kernel`, `Recorder`) sits on top. Memory budget, queue priority, hang timeout. The only crate with `unsafe`. |
+| [bellows-vk](../crates/bellows-vk/index.md) | Vulkan through hand-written FFI: the loader is opened with `dlopen`, entry points are loaded by name, and a safe API (`Context`, `Buffer`, `Kernel`, `Recorder`) sits on top. Memory budget, queue priority, hang timeout. The crate with `unsafe` (besides one call in bellows-core's CPU kernels). |
 | [bellows-core](../crates/bellows-core/index.md) | Number formats (bf16, f16, FP8) and CPU reference implementations of every operation, used by tests and the CPU reference model. |
 | [bellows-kernels](../crates/bellows-kernels/index.md) | The GLSL compute shaders, compiled to SPIR-V ahead of time, and one launcher per kernel that checks shapes and records the dispatch. |
 | [bellows-tokenizer](../crates/bellows-tokenizer/index.md) | Byte-level BPE and SentencePiece tokenizers from `tokenizer.json`, or from a GGUF file's vocabulary. |

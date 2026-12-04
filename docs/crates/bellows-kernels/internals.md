@@ -42,6 +42,7 @@ Kernels whose block count can exceed the x limit (matmul column blocks, norm row
 * the shared push-constant block `m, n, k, accumulate, bn, bk, kblocks, has_bias, ystride` (36 bytes; the MoE kernels add `cap, xdiv`, 44 bytes);
 * `W_RAW wload(n, j)`: the raw load of the 8 weights `k = 8j .. 8j + 7` of row `n` (one `uvec4` of bf16, one `uvec2` of fp8, one `uint` of int4; for GGUF the 4 words `gguf_load` needs);
 * `wdecode(raw, n, j, out lo, out hi)`: the 8 weights as two `vec4`s, scaled;
+* for fp8 only, `fp8_late_scale()`: whether the scale is constant along `k` (`bk >= k` and `bn == 1` or `bn >= n`), and `fp8_column_scale(n)` = 256 x the scale of output `n`. The matvec then takes `fp8x4_raw` (no scale, no 2^8) and scales each output once, and the f16 GEMM stages the e4m3 bits moved into f16 bits (`fp8x4_half` in `common.glsl`, exact: the value x 2^-8) and scales in the epilogue. Scaling every weight, with two integer divisions per 8 weights to find its scale, held the GEMM to about a third of the bandwidth at decode batch sizes. 128 x 128 block scales keep `wdecode`;
 * `W_ZERO`, and `y_out(yi, n, v)`: adds `bias[n]` when `has_bias`, then `y[yi]` when `accumulate`.
 
 Loads and decodes are split so the matvec can issue several independent loads before it decodes any (latency hiding). Output rows are `ystride` floats apart, which is what `matmul_strided` sets; the other launchers pass `ystride = n`. The per-format decoding is on [Weight formats](weight-formats.md).
@@ -50,8 +51,9 @@ Loads and decodes are split so the matvec can issue several independent loads be
 
 `matmul`, `matmul_strided` and `matmul_with(MatmulKind::Auto, ...)` resolve the kernel as follows:
 
+0. FP8 weight with a scale constant along `k`, `m >= 3`, float8 builds present (`has_fp8_act()`), scratch set and large enough, `n % 16 == 0`, a float8 build whose slice divides `k` -> **`quant_fp8` + float8 GEMM** (below).
 1. `k % 8 != 0` -> **Basic** (`matmul_bf16.comp`; bf16, no bias, `ystride == n` only).
-2. `m <= 8` -> **Matvec**, the build for `NR` = the smallest of 1, 2, 4, 8 that is `>= m`.
+2. `m <= 8` (FP8 weights: `m <= 2`) -> **Matvec**, the build for `NR` = the smallest of 1, 2, 4, 8 that is `>= m`.
 3. `has_coop()` and `k % 32 == 0` -> **Coop**, the first GEMM build that fits (below).
 4. otherwise **Matvec** with `NR = 8`, `ceil(m / 8)` row blocks in z.
 
@@ -67,7 +69,20 @@ Loads and decodes are split so the matvec can issue several independent loads be
 | Stack | 1 x 2 | subgroups x 1 | 128 | 16·subgroups x 32 | `m <= 16·subgroups` and `k % 128 == 0` |
 | Block | 4 x max(8 / (subgroups / 2), 1) | 2 x subgroups / 2 | 32 | 128 x 128 | any `m` (`k % 32 == 0`) |
 
-The first row whose condition holds is used. The source comment, from measurements on RDNA3 with `examples/matmul_bench.rs`: the narrow builds keep enough workgroups in flight to stream the weight at near full bandwidth for few rows; the block build reuses fragments for compute-bound prefill. Each GEMM workgroup has 256 threads; x is converted to f16 and the weight decoded to f16 into shared memory `BK` columns at a time, with the next slice fetched into registers during the multiply. Grid: `spread(ceil(n / BN))` in x/y, `ceil(m / BM)` in z.
+The first row whose condition holds is used. The source comment, from measurements on RDNA3 with `examples/matmul_bench.rs`: the narrow builds keep enough workgroups in flight to stream the weight at near full bandwidth for few rows; the block build reuses fragments for compute-bound prefill. Each GEMM workgroup has 256 threads; x is converted to f16 and the weight decoded to f16 into shared memory `BK` columns at a time, with the next slice fetched into registers during the multiply. Grid: `spread(ceil(m / BM) * ceil(n / BN))` in x/y, z = 1.
+
+**Tile order.** The tiles are numbered in groups of `GROUP = 8` row tiles; within a group the row tiles vary fastest. The workgroups in flight together then share their weight tiles and activation rows, and each weight is read from memory about once. The earlier order (column tiles fastest, row tiles in z) re-read the whole weight for every 128 rows once the weight outgrew the cache. On the R9700, bf16, m = 1024: lm_head 151936 x 2048 12.05 -> 5.48 ms, gate_up 24576 x 4096 3.58 -> 2.12 ms; the long-K down 4096 x 12288 went 1.09 -> 1.19 ms, the one shape that lost. Double-buffering the shared tiles (one barrier per slice) was tried and was slower: doubling shared memory cost more occupancy than the barrier saved.
+
+### Float8 builds
+
+With `has_fp8_act()`, `matmul_coop_f8` is built twice (spec `WM, WN, SGM, SGN, BK, GROUP`, `GROUP` = `FP8_ACT_GROUP` = 8), measured on an R9700 (wave64, 4 subgroups) with `examples/coop_sweep.rs`:
+
+| Build | WM x WN | SGM x SGN | BK (bytes) | Tile | Chosen for |
+|---|---|---|---|---|---|
+| `matmul_coop_f8_stack` | 1 x 1 | subgroups x 1 | 256 | 16·subgroups x 16 | `m <= 16·subgroups` and `k % 256 == 0` |
+| `matmul_coop_f8_block` | 4 x 4 | 2 x subgroups / 2 | 128 | 128 x 128 | any `m`, `k % 128 == 0` |
+
+The tile order is grouped as above (group sizes 1 to 64 measured; 8 and 16 were best). `Auto` quantizes `x` into the scratch with `quant_fp8` before each such matmul; inputs shared by several matmuls are quantized again each time (6 to 80 us, a few percent of the GEMM).
 
 ## Paged attention: splits and builds
 

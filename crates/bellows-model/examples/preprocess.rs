@@ -4,8 +4,11 @@
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
-    let [_, dir, image, out] = &args[..] else { return Err("usage: preprocess <model dir> <image> <out prefix>".into()) };
-    let config = bellows_model::vision::VisionConfig::from_dir(std::path::Path::new(dir))?.ok_or("no vision config")?;
+    let [_, dir, image, out] = &args[..] else {
+        return Err("usage: preprocess <model dir> <image> <out prefix>".into());
+    };
+    let config = bellows_model::vision::VisionConfig::from_dir(std::path::Path::new(dir))?
+        .ok_or("no vision config")?;
     let img = quench_image::decode(&std::fs::read(image)?).map_err(|e| format!("{e:?}"))?;
     std::fs::write(format!("{out}.rgba"), &img.rgba)?;
     let input = bellows_model::vision::preprocess(&img.rgba, img.width, img.height, &config)?;

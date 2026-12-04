@@ -1,7 +1,7 @@
 ---
 title: Configuration
 parent: bellows-model
-nav_order: 11
+nav_order: 12
 ---
 
 The crate has no feature flags and reads no configuration file of its own. It is configured by [`ModelOptions`](#modeloptions) (passed to `DenseModel::load` and `EncoderModel::load`), by the model's own files, and by three environment variables in [`resolve`](api.md#resolve).
@@ -20,6 +20,7 @@ pub struct ModelOptions {
     pub kv: KvFormat,
     pub vision: bool,
     pub reserve_bytes: u64,
+    pub fp8_activations: bool,
 }
 ```
 
@@ -34,6 +35,7 @@ pub struct ModelOptions {
 | `kv` | `KvFormat::F16` | Element type of the KV cache: `F16` (2 bytes) or `Fp8` (1 byte, e4m3, scale 1). | encoders: `F16` only | `--kv-cache-dtype` (`auto`, `fp8`, `fp8_e4m3`) |
 | `vision` | `true` | Load the vision tower when the checkpoint has one (images in prompts). | | `--limit-mm-per-prompt` (`image=0` turns it off) |
 | `reserve_bytes` | `1 << 30` (1 GiB) | Device memory left free for other processes (the desktop, other models), where the driver reports what they hold (`VK_EXT_memory_budget`). Ignored when the driver has no live budget. | | `--gpu-memory-reserve` (GiB, default 1) |
+| `fp8_activations` | `true` | FP8 weights scaled per output channel or per tensor: quantize the activations to e4m3 row by row and multiply on the float8 matrix units, on devices that have them (RDNA4), as vLLM does for FP8-dynamic checkpoints. Off (or no float8 matrices, or no such weights): those weights go through the f16 GEMM with unquantized activations. `BELLOWS_FP8_ACT=0` in the environment turns it off whatever this says. See [Memory](memory.md#workspace) for the scratch it takes. | | none (`serve` sets `true`; `BELLOWS_FP8_ACT=0`) |
 
 `DenseModel::load` refuses zero `block_size`, `max_batch_tokens`, `max_seqs` or `max_model_len` with `Error::Format("bad options {options:?}")`. `EncoderModel::load` does not check them. The flag column is the mapping in `crates/bellows/src/main.rs` (`serve`); `bench`, `embed` and `generate` set fewer fields (for example `generate` uses `max_seqs: 1`). How the fields turn into allocations is in [Memory](memory.md).
 

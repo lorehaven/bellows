@@ -76,7 +76,9 @@ impl GenerationDefaults {
         let Ok(text) = std::fs::read_to_string(dir.join("generation_config.json")) else {
             return Self::default();
         };
-        let Ok(v) = quench_serde::json::parse(&text) else { return Self::default() };
+        let Ok(v) = quench_serde::json::parse(&text) else {
+            return Self::default();
+        };
         let mut params = SamplingParams::default();
         let f = |k: &str| v.get(k).and_then(Value::as_f64).map(|x| x as f32);
         if v.get("do_sample").and_then(Value::as_bool) == Some(false) {
@@ -97,7 +99,11 @@ impl GenerationDefaults {
             params.repetition_penalty = p;
         }
         let eos = match v.get("eos_token_id") {
-            Some(Value::Array(ids)) => ids.iter().filter_map(Value::as_u64).map(|n| n as u32).collect(),
+            Some(Value::Array(ids)) => ids
+                .iter()
+                .filter_map(Value::as_u64)
+                .map(|n| n as u32)
+                .collect(),
             Some(id) => id.as_u64().map(|n| vec![n as u32]).unwrap_or_default(),
             None => Vec::new(),
         };
@@ -123,7 +129,9 @@ pub struct Server {
 
 impl std::fmt::Debug for Server {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Server").field("options", &self.options).finish_non_exhaustive()
+        f.debug_struct("Server")
+            .field("options", &self.options)
+            .finish_non_exhaustive()
     }
 }
 
@@ -149,7 +157,9 @@ impl Server {
     }
 
     fn vocab(&self) -> Arc<guided::Vocab> {
-        self.vocab.get_or_init(|| Arc::new(guided::Vocab::new(&self.tokenizer))).clone()
+        self.vocab
+            .get_or_init(|| Arc::new(guided::Vocab::new(&self.tokenizer)))
+            .clone()
     }
 
     /// A fresh response id (`chatcmpl-...`, `cmpl-...`, `embd-...`).
@@ -167,12 +177,19 @@ pub(crate) fn unix_time() -> u64 {
 
 /// The routes, ready to serve.
 pub fn router(server: Arc<Server>) -> Router {
-    let mut b = Router::builder();
-    let route = |b: &mut RouterBuilder, method, path: &'static str, kind| {
-        b.route(method, path, Arc::new(handlers::Handler { server: server.clone(), kind }));
-    };
     use handlers::Kind;
     use quench_http::http::Method;
+    let mut b = Router::builder();
+    let route = move |b: &mut RouterBuilder, method, path: &'static str, kind| {
+        b.route(
+            method,
+            path,
+            Arc::new(handlers::Handler {
+                server: server.clone(),
+                kind,
+            }),
+        );
+    };
     route(&mut b, Method::GET, "/health", Kind::Health);
     route(&mut b, Method::GET, "/ping", Kind::Health);
     route(&mut b, Method::GET, "/version", Kind::Version);

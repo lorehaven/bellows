@@ -29,12 +29,14 @@ use std::sync::Mutex;
 
 use bellows_core::{f32_bytes, f32_to_f16, ops, u32_bytes};
 pub use bellows_kernels::KvFormat;
-use bellows_kernels::{AttentionShape, DeltaShape, Kernels, MoeShape, QkvLayout, WeightFormat, WeightRef};
+use bellows_kernels::{
+    AttentionShape, DeltaShape, Kernels, MoeShape, QkvLayout, WeightFormat, WeightRef,
+};
 use bellows_vk::{Buffer, Context, MemoryKind};
 
 use crate::config::{LayerKind, LinearAttention, ModelConfig};
-use crate::vision::{ImagePrompt, VisionConfig, VisionInput, VisionTower};
 use crate::safetensors::{Checkpoint, Linear, LinearFormat};
+use crate::vision::{ImagePrompt, VisionConfig, VisionInput, VisionTower};
 use crate::{Error, Result};
 
 /// Sizing of a loaded model.
@@ -59,6 +61,11 @@ pub struct ModelOptions {
     /// Device memory left free for other processes (the desktop, other models), where the
     /// driver reports what they hold (`VK_EXT_memory_budget`).
     pub reserve_bytes: u64,
+    /// FP8 weights scaled per output channel or per tensor: quantize the activations to e4m3
+    /// row by row and multiply on the float8 matrix units, on devices that have them (RDNA4),
+    /// as vLLM does for FP8-dynamic checkpoints. Otherwise (and with `BELLOWS_FP8_ACT=0`,
+    /// whatever this says) such weights go through the f16 GEMM with unquantized activations.
+    pub fp8_activations: bool,
 }
 
 /// Bytes the model may still allocate: up to `gpu_memory_utilization` of the heap, and, where
@@ -75,7 +82,9 @@ pub(crate) fn device_room(ctx: &Context, o: &ModelOptions, what: &str) -> Result
             gib(cap)
         )));
     };
-    let Some(live) = ctx.memory_budget() else { return Ok(cap_room) };
+    let Some(live) = ctx.memory_budget() else {
+        return Ok(cap_room);
+    };
     let others = live.heap.saturating_sub(live.budget);
     live.available().checked_sub(o.reserve_bytes).map(|r| r.min(cap_room)).ok_or_else(|| {
         Error::Format(format!(
@@ -101,6 +110,7 @@ impl Default for ModelOptions {
             kv: KvFormat::F16,
             vision: true,
             reserve_bytes: 1 << 30,
+            fp8_activations: true,
         }
     }
 }
@@ -168,7 +178,11 @@ pub(crate) struct Weight {
 
 impl Weight {
     /// Uploads the runs of [`Linear::stack_runs`] (bias over all their rows).
-    pub(crate) fn upload_runs(ctx: &Context, runs: &[Linear], bias: Option<&[f32]>) -> Result<Self> {
+    pub(crate) fn upload_runs(
+        ctx: &Context,
+        runs: &[Linear],
+        bias: Option<&[f32]>,
+    ) -> Result<Self> {
         let mut parts = Vec::with_capacity(runs.len());
         let mut at = 0;
         for r in runs {
@@ -177,7 +191,9 @@ impl Weight {
             at += n;
         }
         let mut parts = parts.into_iter();
-        let mut first = parts.next().ok_or_else(|| Error::Format("a weight of no parts".into()))?;
+        let mut first = parts
+            .next()
+            .ok_or_else(|| Error::Format("a weight of no parts".into()))?;
         first.more = parts.collect();
         Ok(first)
     }
@@ -206,15 +222,22 @@ impl Weight {
             col += part.rows;
         }
         if col != n {
-            return Err(Error::Format(format!("weight parts of {col} rows for {n} outputs")));
+            return Err(Error::Format(format!(
+                "weight parts of {col} rows for {n} outputs"
+            )));
         }
         Ok(())
     }
     pub(crate) fn upload(ctx: &Context, w: &Linear, bias: Option<&[f32]>) -> Result<Self> {
         let format = match w.format {
             LinearFormat::Bf16 => WeightFormat::Bf16,
-            LinearFormat::Fp8 { bn, bk } => WeightFormat::Fp8 { bn: bn as u32, bk: bk as u32 },
-            LinearFormat::Int4 { group } => WeightFormat::Int4 { group: group as u32 },
+            LinearFormat::Fp8 { bn, bk } => WeightFormat::Fp8 {
+                bn: bn as u32,
+                bk: bk as u32,
+            },
+            LinearFormat::Int4 { group } => WeightFormat::Int4 {
+                group: group as u32,
+            },
             LinearFormat::Gguf(ty) => WeightFormat::Gguf { ty: ty.id() },
         };
         let scales = match (&w.scales, w.format) {
@@ -224,7 +247,9 @@ impl Weight {
                     .as_chunks::<2>()
                     .0
                     .iter()
-                    .map(|[scale, zero]| u32::from(f32_to_f16(*scale)) | (u32::from(f32_to_f16(*zero)) << 16))
+                    .map(|[scale, zero]| {
+                        u32::from(f32_to_f16(*scale)) | (u32::from(f32_to_f16(*zero)) << 16)
+                    })
                     .collect();
                 Some(ctx.buffer_from(&u32_bytes(&words))?)
             }
@@ -235,13 +260,36 @@ impl Weight {
             Some(b) => Some(ctx.buffer_from(&f32_bytes(b))?),
             None => None,
         };
-        Ok(Self { data: ctx.buffer_from(&w.bytes)?, scales, format, bias, rows: w.shape[0] as u32, more: Vec::new() })
+        Ok(Self {
+            data: ctx.buffer_from(&w.bytes)?,
+            scales,
+            format,
+            bias,
+            rows: w.shape[0] as u32,
+            more: Vec::new(),
+        })
+    }
+
+    /// The input size `k` if this weight can take the float8 GEMM: a single FP8 part whose scale
+    /// is constant along `k` (per output channel or per tensor).
+    fn fp8_act_k(&self) -> Option<u32> {
+        let WeightFormat::Fp8 { bn, bk } = self.format else {
+            return None;
+        };
+        if !self.more.is_empty() || self.rows == 0 {
+            return None;
+        }
+        let k = (self.data.size() / u64::from(self.rows)) as u32;
+        (bk >= k && (bn == 1 || bn >= self.rows)).then_some(k)
     }
 
     /// The weight for a single-kernel matmul; weights of several parts go through
     /// [`matmul`](Self::matmul).
     pub(crate) fn get(&self) -> WeightRef<'_> {
-        debug_assert!(self.more.is_empty(), "a weight of several parts used as one");
+        debug_assert!(
+            self.more.is_empty(),
+            "a weight of several parts used as one"
+        );
         self.part()
     }
 
@@ -269,7 +317,11 @@ enum Ffn {
     Dense { gate_up: Weight, down: Weight },
     /// Router `[experts, hidden]`; every expert's gate and up stacked `[experts * 2 * moe_inter,
     /// hidden]` (expert e's gate then up), every expert's down `[experts * hidden, moe_inter]`.
-    Moe { router: Weight, gate_up: Weight, down: Weight },
+    Moe {
+        router: Weight,
+        gate_up: Weight,
+        down: Weight,
+    },
 }
 
 enum Mixer {
@@ -430,7 +482,9 @@ impl DenseModel {
         let upload = |name: &str, shape: &[usize]| -> Result<Buffer> {
             let (bytes, got) = ckpt.bf16(name)?;
             if got != shape {
-                return Err(Error::Format(format!("{name}: shape {got:?}, expected {shape:?}")));
+                return Err(Error::Format(format!(
+                    "{name}: shape {got:?}, expected {shape:?}"
+                )));
             }
             Ok(ctx.buffer_from(&bytes)?)
         };
@@ -438,47 +492,67 @@ impl DenseModel {
         let lin_sizes = match c.linear {
             Some(l) => {
                 let d = bellows_kernels::DELTA_HEAD_DIM as usize;
-                if l.k_dim != d || l.v_dim != d || l.conv_kernel != bellows_kernels::CONV_KERNEL as usize || !l.v_heads.is_multiple_of(l.k_heads) {
-                    return Err(Error::Unsupported(format!("linear attention of shape {l:?}")));
+                if l.k_dim != d
+                    || l.v_dim != d
+                    || l.conv_kernel != bellows_kernels::CONV_KERNEL as usize
+                    || !l.v_heads.is_multiple_of(l.k_heads)
+                {
+                    return Err(Error::Unsupported(format!(
+                        "linear attention of shape {l:?}"
+                    )));
                 }
                 Some(l)
             }
             None => None,
         };
         if c.rotary_dim > c.head_dim || !c.rotary_dim.is_multiple_of(2) {
-            return Err(Error::Unsupported(format!("rotary dim {} of head dim {}", c.rotary_dim, c.head_dim)));
+            return Err(Error::Unsupported(format!(
+                "rotary dim {} of head dim {}",
+                c.rotary_dim, c.head_dim
+            )));
         }
         let f32_buf = |name: &str, len: usize| -> Result<Buffer> {
             let v = ckpt.f32(name)?;
             if v.len() != len {
-                return Err(Error::Format(format!("{name}: {} values, expected {len}", v.len())));
+                return Err(Error::Format(format!(
+                    "{name}: {} values, expected {len}",
+                    v.len()
+                )));
             }
             Ok(ctx.buffer_from(&f32_bytes(&v))?)
         };
         // Linear weights in their stored format; several stacked along the output dimension
         // become one matmul.
         // Biases stack the same way; a part without one adds zeros.
-        let read_linear = |parts: &[(String, [usize; 2])]| -> Result<(Vec<Linear>, Option<Vec<f32>>)> {
-            let mut read = Vec::with_capacity(parts.len());
-            let mut biases = Vec::with_capacity(parts.len());
-            for (name, shape) in parts {
-                let w = ckpt.linear(name)?;
-                if w.shape != shape {
-                    return Err(Error::Format(format!("{name}: shape {:?}, expected {shape:?}", w.shape)));
+        let read_linear =
+            |parts: &[(String, [usize; 2])]| -> Result<(Vec<Linear>, Option<Vec<f32>>)> {
+                let mut read = Vec::with_capacity(parts.len());
+                let mut biases = Vec::with_capacity(parts.len());
+                for (name, shape) in parts {
+                    let w = ckpt.linear(name)?;
+                    if w.shape != shape {
+                        return Err(Error::Format(format!(
+                            "{name}: shape {:?}, expected {shape:?}",
+                            w.shape
+                        )));
+                    }
+                    let b = ckpt.bias_of(name)?;
+                    if b.as_ref().is_some_and(|b| b.len() != shape[0]) {
+                        return Err(Error::Format(format!(
+                            "{name}: bias does not match {shape:?}"
+                        )));
+                    }
+                    biases.push((b, shape[0]));
+                    read.push(w);
                 }
-                let b = ckpt.bias_of(name)?;
-                if b.as_ref().is_some_and(|b| b.len() != shape[0]) {
-                    return Err(Error::Format(format!("{name}: bias does not match {shape:?}")));
-                }
-                biases.push((b, shape[0]));
-                read.push(w);
-            }
-            let bias: Option<Vec<f32>> = biases
-                .iter()
-                .any(|b| b.0.is_some())
-                .then(|| biases.iter().flat_map(|(b, n)| b.clone().unwrap_or_else(|| vec![0.0; *n])).collect());
-            Ok((Linear::stack_runs(read)?, bias))
-        };
+                let bias: Option<Vec<f32>> = biases.iter().any(|b| b.0.is_some()).then(|| {
+                    biases
+                        .iter()
+                        .flat_map(|(b, n)| b.clone().unwrap_or_else(|| vec![0.0; *n]))
+                        .collect()
+                });
+                Ok((Linear::stack_runs(read)?, bias))
+            };
         let linear = |parts: &[(String, [usize; 2])]| -> Result<Weight> {
             let (w, bias) = read_linear(parts)?;
             Weight::upload_runs(ctx, &w, bias.as_deref())
@@ -490,12 +564,16 @@ impl DenseModel {
                 Some(m) if c.moe_layers[l] => {
                     let mi = m.intermediate;
                     let ex = |e: usize, s: &str| n(&format!("mlp.experts.{e}.{s}_proj.weight"));
-                    let gate_up: Vec<(String, [usize; 2])> =
-                        (0..m.experts).flat_map(|e| [(ex(e, "gate"), [mi, h]), (ex(e, "up"), [mi, h])]).collect();
-                    let down: Vec<(String, [usize; 2])> = (0..m.experts).map(|e| (ex(e, "down"), [h, mi])).collect();
+                    let gate_up: Vec<(String, [usize; 2])> = (0..m.experts)
+                        .flat_map(|e| [(ex(e, "gate"), [mi, h]), (ex(e, "up"), [mi, h])])
+                        .collect();
+                    let down: Vec<(String, [usize; 2])> =
+                        (0..m.experts).map(|e| (ex(e, "down"), [h, mi])).collect();
                     // The MoE kernels index experts in one buffer of one format: experts whose
                     // tensors differ in type (possible in GGUF) would be several parts.
-                    let expert_weight = |parts: &[(String, [usize; 2])], what: &str| -> Result<Weight> {
+                    let expert_weight = |parts: &[(String, [usize; 2])],
+                                         what: &str|
+                     -> Result<Weight> {
                         let w = linear(parts)?;
                         if !w.more.is_empty() {
                             return Err(Error::Unsupported(format!(
@@ -532,12 +610,21 @@ impl DenseModel {
                     PendingMixer::Attention {
                         qkv: Weight::upload_runs(ctx, &qkv.0, qkv.1.as_deref())?,
                         o: linear(&[(n("self_attn.o_proj.weight"), [h, qd])])?,
-                        q_norm: if c.qk_norm { Some(upload(&n("self_attn.q_norm.weight"), &[c.head_dim])?) } else { None },
-                        k_norm: if c.qk_norm { Some(upload(&n("self_attn.k_norm.weight"), &[c.head_dim])?) } else { None },
+                        q_norm: if c.qk_norm {
+                            Some(upload(&n("self_attn.q_norm.weight"), &[c.head_dim])?)
+                        } else {
+                            None
+                        },
+                        k_norm: if c.qk_norm {
+                            Some(upload(&n("self_attn.k_norm.weight"), &[c.head_dim])?)
+                        } else {
+                            None
+                        },
                     }
                 }
                 LayerKind::Linear => {
-                    let la = lin_sizes.ok_or_else(|| Error::Format("linear layer without sizes".into()))?;
+                    let la = lin_sizes
+                        .ok_or_else(|| Error::Format("linear layer without sizes".into()))?;
                     let (cd, vd, nv) = (la.conv_dim(), la.value_dim(), la.v_heads);
                     let proj = read_linear(&[
                         (n("linear_attn.in_proj_qkv.weight"), [cd, h]),
@@ -563,16 +650,32 @@ impl DenseModel {
             ));
         }
         let embed = upload(&format!("{p}embed_tokens.weight"), &[c.vocab, h])?;
-        let lm_head = if c.tie_embeddings { None } else { Some(linear(&[("lm_head.weight".into(), [c.vocab, h])])?) };
+        let lm_head = if c.tie_embeddings {
+            None
+        } else {
+            Some(linear(&[("lm_head.weight".into(), [c.vocab, h])])?)
+        };
         let final_norm = upload(&format!("{p}norm.weight"), &[h])?;
-        let rope = ctx.buffer_from(&f32_bytes(&ops::rope_table_scaled(o.max_model_len as usize, c.rotary_dim, c.rope_theta, c.rope_scaling)))?;
+        let rope = ctx.buffer_from(&f32_bytes(&ops::rope_table_scaled(
+            o.max_model_len as usize,
+            c.rotary_dim,
+            c.rope_theta,
+            c.rope_scaling,
+        )))?;
         let mut kernels = Kernels::new(ctx)?;
         kernels.prepare_gguf(&ckpt.gguf_types(), c.moe.is_some())?;
-        let vision_config = if crate::gguf_model::is_gguf(dir) { None } else { VisionConfig::from_dir(dir)? };
+        let vision_config = if crate::gguf_model::is_gguf(dir) {
+            None
+        } else {
+            VisionConfig::from_dir(dir)?
+        };
         let vision = match vision_config {
             Some(vc) if o.vision && ckpt.has("model.visual.patch_embed.proj.weight") => {
                 if vc.out_hidden != h {
-                    return Err(Error::Format(format!("vision output {} for hidden size {h}", vc.out_hidden)));
+                    return Err(Error::Format(format!(
+                        "vision output {} for hidden size {h}",
+                        vc.out_hidden
+                    )));
                 }
                 Some(VisionTower::load(ctx, &ckpt, vc)?)
             }
@@ -595,7 +698,11 @@ impl DenseModel {
         let alloc = |bytes: u64, kind: MemoryKind| -> Result<Buffer> {
             let room = device_room(ctx, o, "the weights and workspace")?;
             if bytes > room {
-                return Err(too_big(format!("a {:.2} GiB buffer, {:.2} GiB left", gib(bytes), gib(room))));
+                return Err(too_big(format!(
+                    "a {:.2} GiB buffer, {:.2} GiB left",
+                    gib(bytes),
+                    gib(room)
+                )));
             }
             ctx.buffer(bytes, kind).map_err(|e| match e {
                 bellows_vk::Error::Vk { code: -1 | -2, .. } => too_big(e.to_string()),
@@ -626,7 +733,10 @@ impl DenseModel {
             act: dev(rows * c.intermediate as u64)?,
             gathered: dev(rows * h as u64)?,
             logits: dev(logit_rows(o) * c.vocab as u64)?,
-            attn_scratch: alloc(bellows_kernels::attention_scratch_bytes(c.heads as u32, c.head_dim as u32), MemoryKind::Device)?,
+            attn_scratch: alloc(
+                bellows_kernels::attention_scratch_bytes(c.heads as u32, c.head_dim as u32),
+                MemoryKind::Device,
+            )?,
             ids: up(rows)?,
             positions: up(rows)?,
             info: up(rows * 2)?,
@@ -644,12 +754,54 @@ impl DenseModel {
             hidden_host: alloc(rows * h as u64 * 4, MemoryKind::Readback)?,
         };
 
+        // Quantized activations for the float8 GEMM (see `Kernels::set_fp8_act_scratch`), sized
+        // for the largest input of a weight that can take it; none without float8 matrices on
+        // the device or such weights, or when turned off (`ModelOptions::fp8_activations`).
+        if o.fp8_activations
+            && kernels.has_fp8_act()
+            && std::env::var_os("BELLOWS_FP8_ACT").is_none_or(|v| v != "0")
+        {
+            let mut fp8_k = lm_head.as_ref().and_then(Weight::fp8_act_k);
+            for (_, _, mixer, ffn) in &weights {
+                let mut ws: Vec<&Weight> = match mixer {
+                    PendingMixer::Attention { qkv, o, .. } => vec![qkv, o],
+                    PendingMixer::Linear { proj, out, .. } => vec![proj, out],
+                };
+                match ffn {
+                    Ffn::Dense { gate_up, down } => ws.extend([gate_up, down]),
+                    Ffn::Moe { router, .. } => ws.push(router),
+                }
+                fp8_k = ws
+                    .into_iter()
+                    .filter_map(Weight::fp8_act_k)
+                    .chain(fp8_k)
+                    .max();
+            }
+            if let Some(kmax) = fp8_k {
+                let r = u64::from(Kernels::fp8_act_rows(o.max_batch_tokens));
+                kernels.set_fp8_act_scratch(
+                    alloc(r * u64::from(kmax), MemoryKind::Device)?,
+                    alloc(r * 4, MemoryKind::Device)?,
+                );
+            }
+        }
+
         // Recurrent state of linear layers: one slot per sequence of a batch. Refused up front
         // when it leaves no room for one sequence's KV cache, naming a --max-num-seqs that fits.
         if let Some(la) = lin_sizes {
-            let linear_layers = c.layer_kinds.iter().filter(|k| **k == LayerKind::Linear).count() as u64;
-            let per_seq = 4 * linear_layers * ((la.conv_kernel - 1) * la.conv_dim() + la.v_heads * la.k_dim * la.v_dim) as u64;
-            let attention_layers = c.layer_kinds.iter().filter(|k| **k == LayerKind::Attention).count() as u64;
+            let linear_layers = c
+                .layer_kinds
+                .iter()
+                .filter(|k| **k == LayerKind::Linear)
+                .count() as u64;
+            let per_seq = 4
+                * linear_layers
+                * ((la.conv_kernel - 1) * la.conv_dim() + la.v_heads * la.k_dim * la.v_dim) as u64;
+            let attention_layers = c
+                .layer_kinds
+                .iter()
+                .filter(|k| **k == LayerKind::Attention)
+                .count() as u64;
             let one_seq_kv = u64::from(max_blocks_per_seq)
                 * u64::from(o.block_size)
                 * kvd as u64
@@ -682,7 +834,11 @@ impl DenseModel {
             }
         }
         // KV cache: K and V, every attention layer.
-        let attention_layers = c.layer_kinds.iter().filter(|k| **k == LayerKind::Attention).count();
+        let attention_layers = c
+            .layer_kinds
+            .iter()
+            .filter(|k| **k == LayerKind::Attention)
+            .count();
         let block_bytes_per_buffer = u64::from(o.block_size) * kvd as u64 * o.kv.bytes();
         let block_bytes = block_bytes_per_buffer * 2 * attention_layers.max(1) as u64;
         let free = device_room(ctx, o, "the weights and workspace")?;
@@ -716,7 +872,12 @@ impl DenseModel {
         let mut states = states.into_iter();
         for (input_norm, post_norm, mixer, ffn) in weights {
             let mixer = match mixer {
-                PendingMixer::Attention { qkv, o, q_norm, k_norm } => Mixer::Attention(AttentionLayer {
+                PendingMixer::Attention {
+                    qkv,
+                    o,
+                    q_norm,
+                    k_norm,
+                } => Mixer::Attention(AttentionLayer {
                     qkv,
                     o,
                     q_norm,
@@ -724,12 +885,35 @@ impl DenseModel {
                     k_cache: ctx.buffer(pool, MemoryKind::Device)?,
                     v_cache: ctx.buffer(pool, MemoryKind::Device)?,
                 }),
-                PendingMixer::Linear { proj, conv, a_log, dt_bias, norm, out } => {
-                    let (conv_state, state) = states.next().ok_or_else(|| Error::Format("state count".into()))?;
-                    Mixer::Linear(DeltaLayer { proj, conv, a_log, dt_bias, norm, out, conv_state, state })
+                PendingMixer::Linear {
+                    proj,
+                    conv,
+                    a_log,
+                    dt_bias,
+                    norm,
+                    out,
+                } => {
+                    let (conv_state, state) = states
+                        .next()
+                        .ok_or_else(|| Error::Format("state count".into()))?;
+                    Mixer::Linear(DeltaLayer {
+                        proj,
+                        conv,
+                        a_log,
+                        dt_bias,
+                        norm,
+                        out,
+                        conv_state,
+                        state,
+                    })
                 }
             };
-            layers.push(Layer { input_norm, post_norm, mixer, ffn });
+            layers.push(Layer {
+                input_norm,
+                post_norm,
+                mixer,
+                ffn,
+            });
         }
         Ok(Self {
             config,
@@ -779,7 +963,10 @@ impl DenseModel {
     /// Runs the vision tower over a prompt's images (in order) and places the results: each
     /// image takes the next run of `image_token` tokens, which must have its embedding count.
     pub fn prepare_images(&self, prompt: &[u32], images: &[VisionInput]) -> Result<ImagePrompt> {
-        let tower = self.vision.as_ref().ok_or_else(|| Error::Unsupported("this model takes no images".into()))?;
+        let tower = self
+            .vision
+            .as_ref()
+            .ok_or_else(|| Error::Unsupported("this model takes no images".into()))?;
         let vc = &tower.config;
         let mut embeds = Vec::with_capacity(images.len());
         let mut at = 0;
@@ -788,16 +975,26 @@ impl DenseModel {
                 .iter()
                 .position(|&t| t == vc.image_token)
                 .map(|i| at + i)
-                .ok_or_else(|| Error::Format("more images than placeholders in the prompt".into()))?;
+                .ok_or_else(|| {
+                    Error::Format("more images than placeholders in the prompt".into())
+                })?;
             let n = img.tokens(vc.merge);
-            if prompt.len() < first + n || prompt[first..first + n].iter().any(|&t| t != vc.image_token) {
-                return Err(Error::Format(format!("an image needs {n} placeholder tokens in the prompt")));
+            if prompt.len() < first + n
+                || prompt[first..first + n]
+                    .iter()
+                    .any(|&t| t != vc.image_token)
+            {
+                return Err(Error::Format(format!(
+                    "an image needs {n} placeholder tokens in the prompt"
+                )));
             }
             embeds.push((first, tower.encode(&self.kernels, img)?));
             at = first + n;
         }
         if prompt[at..].contains(&vc.image_token) {
-            return Err(Error::Format("more placeholders than images in the prompt".into()));
+            return Err(Error::Format(
+                "more placeholders than images in the prompt".into(),
+            ));
         }
         let (positions, delta) = match self.config.mrope_section {
             Some(_) => {
@@ -806,7 +1003,11 @@ impl DenseModel {
             }
             None => (Vec::new(), 0),
         };
-        Ok(ImagePrompt { embeds, positions, delta })
+        Ok(ImagePrompt {
+            embeds,
+            positions,
+            delta,
+        })
     }
 
     /// Whether layers keep per-sequence recurrent state ([`Batch::states`] is needed).
@@ -814,16 +1015,29 @@ impl DenseModel {
         self.config.linear.is_some()
     }
 
+    #[allow(clippy::too_many_lines)]
     fn check(&self, batch: &Batch) -> Result<()> {
         let o = &self.options;
         let bad = |m: String| Err(Error::Format(m));
         if batch.rows.is_empty() || batch.rows.len() > o.max_batch_tokens as usize {
-            return bad(format!("{} rows (1..={} allowed)", batch.rows.len(), o.max_batch_tokens));
+            return bad(format!(
+                "{} rows (1..={} allowed)",
+                batch.rows.len(),
+                o.max_batch_tokens
+            ));
         }
         if batch.tables.len() > o.max_seqs as usize {
-            return bad(format!("{} sequences (max {})", batch.tables.len(), o.max_seqs));
+            return bad(format!(
+                "{} sequences (max {})",
+                batch.tables.len(),
+                o.max_seqs
+            ));
         }
-        let logits = batch.outputs.iter().filter(|(_, k)| *k == Output::Logits).count();
+        let logits = batch
+            .outputs
+            .iter()
+            .filter(|(_, k)| *k == Output::Logits)
+            .count();
         if logits > o.max_seqs as usize {
             return bad(format!("{logits} logits outputs (max {})", o.max_seqs));
         }
@@ -842,29 +1056,55 @@ impl DenseModel {
             if r.token as usize >= self.config.vocab {
                 return bad(format!("token {} is outside the vocabulary", r.token));
             }
-            if r.position >= o.max_model_len || (r.position / o.block_size) as usize >= table.len() {
-                return bad(format!("position {} not covered by its block table", r.position));
+            if r.position >= o.max_model_len || (r.position / o.block_size) as usize >= table.len()
+            {
+                return bad(format!(
+                    "position {} not covered by its block table",
+                    r.position
+                ));
             }
         }
-        if let Some((i, _)) = batch.outputs.iter().find(|(i, _)| *i as usize >= batch.rows.len()) {
+        if let Some((i, _)) = batch
+            .outputs
+            .iter()
+            .find(|(i, _)| *i as usize >= batch.rows.len())
+        {
             return bad(format!("output row {i} out of range"));
         }
-        let n_logits = batch.outputs.iter().filter(|(_, k)| *k == Output::Logits).count() as u64;
+        let n_logits = batch
+            .outputs
+            .iter()
+            .filter(|(_, k)| *k == Output::Logits)
+            .count() as u64;
         if n_logits > logit_rows(o) {
-            return bad(format!("{n_logits} logits outputs; at most {} per pass", logit_rows(o)));
+            return bad(format!(
+                "{n_logits} logits outputs; at most {} per pass",
+                logit_rows(o)
+            ));
         }
         if !batch.rope3.is_empty() && batch.rope3.len() != batch.rows.len() {
-            return bad(format!("{} multimodal positions for {} rows", batch.rope3.len(), batch.rows.len()));
+            return bad(format!(
+                "{} multimodal positions for {} rows",
+                batch.rope3.len(),
+                batch.rows.len()
+            ));
         }
         let h = self.config.hidden;
         for (first, e) in &batch.embeds {
-            if e.is_empty() || e.len() % h != 0 || *first as usize + e.len() / h > batch.rows.len() {
-                return bad(format!("embeddings for rows {first}.. do not fit the batch"));
+            if e.is_empty() || e.len() % h != 0 || *first as usize + e.len() / h > batch.rows.len()
+            {
+                return bad(format!(
+                    "embeddings for rows {first}.. do not fit the batch"
+                ));
             }
         }
         if self.recurrent() {
             if batch.states.len() != batch.tables.len() {
-                return bad(format!("{} state slots for {} sequences", batch.states.len(), batch.tables.len()));
+                return bad(format!(
+                    "{} state slots for {} sequences",
+                    batch.states.len(),
+                    batch.tables.len()
+                ));
             }
             let mut seen = vec![false; o.max_seqs as usize];
             for &s in &batch.states {
@@ -898,13 +1138,21 @@ impl DenseModel {
     #[allow(clippy::too_many_lines)]
     pub fn forward(&self, batch: &Batch) -> Result<BatchOutput> {
         self.check(batch)?;
-        let w = self.work.lock().map_err(|_| Error::Format("workspace lock poisoned".into()))?;
+        let w = self
+            .work
+            .lock()
+            .map_err(|_| Error::Format("workspace lock poisoned".into()))?;
         let c = &self.config;
         let k = &self.kernels;
         let bs = self.options.block_size;
         let rows = batch.rows.len() as u32;
-        let (h, hq, hkv, d, inter) =
-            (c.hidden as u32, c.heads as u32, c.kv_heads as u32, c.head_dim as u32, c.intermediate as u32);
+        let (h, hq, hkv, d, inter) = (
+            c.hidden as u32,
+            c.heads as u32,
+            c.kv_heads as u32,
+            c.head_dim as u32,
+            c.intermediate as u32,
+        );
         let b = |n: u32| u64::from(n) * 4;
 
         // Per-batch inputs.
@@ -934,17 +1182,33 @@ impl DenseModel {
         }
         let ids: Vec<u32> = batch.rows.iter().map(|r| r.token).collect();
         let positions: Vec<u32> = batch.rows.iter().map(|r| r.position).collect();
-        let info: Vec<u32> = batch.rows.iter().flat_map(|r| [r.seq, r.position]).collect();
+        let info: Vec<u32> = batch
+            .rows
+            .iter()
+            .flat_map(|r| [r.seq, r.position])
+            .collect();
         let slots: Vec<u32> = batch
             .rows
             .iter()
-            .map(|r| batch.tables[r.seq as usize][(r.position / bs) as usize] * bs + r.position % bs)
+            .map(|r| {
+                batch.tables[r.seq as usize][(r.position / bs) as usize] * bs + r.position % bs
+            })
             .collect();
         // Logits rows first, then hidden rows.
-        let mut out_rows: Vec<u32> =
-            batch.outputs.iter().filter(|(_, k)| *k == Output::Logits).map(|(i, _)| *i).collect();
+        let mut out_rows: Vec<u32> = batch
+            .outputs
+            .iter()
+            .filter(|(_, k)| *k == Output::Logits)
+            .map(|(i, _)| *i)
+            .collect();
         let n_logits = out_rows.len() as u32;
-        out_rows.extend(batch.outputs.iter().filter(|(_, k)| *k == Output::Hidden).map(|(i, _)| *i));
+        out_rows.extend(
+            batch
+                .outputs
+                .iter()
+                .filter(|(_, k)| *k == Output::Hidden)
+                .map(|(i, _)| *i),
+        );
         let n_out = out_rows.len() as u32;
         self.ctx.upload(&w.ids, 0, &u32_bytes(&ids))?;
         self.ctx.upload(&w.positions, 0, &u32_bytes(&positions))?;
@@ -957,9 +1221,11 @@ impl DenseModel {
             self.ctx.upload(&w.out_rows, 0, &u32_bytes(&out_rows))?;
         }
         let pairs: Vec<(u32, u32)> = batch.rows.iter().map(|r| (r.seq, r.position)).collect();
-        let (attn_blocks, attn_rows) = bellows_kernels::attention_plan(&pairs, k.flash_block_rows(d, self.options.kv));
+        let (attn_blocks, attn_rows) =
+            bellows_kernels::attention_plan(&pairs, k.flash_block_rows(d, self.options.kv));
         if !attn_blocks.is_empty() {
-            self.ctx.upload(&w.attn_blocks, 0, &u32_bytes(&attn_blocks))?;
+            self.ctx
+                .upload(&w.attn_blocks, 0, &u32_bytes(&attn_blocks))?;
         }
         if !attn_rows.is_empty() {
             self.ctx.upload(&w.attn_rowmap, 0, &u32_bytes(&attn_rows))?;
@@ -967,7 +1233,8 @@ impl DenseModel {
         let n_blocks = (attn_blocks.len() / 4) as u32;
         let n_mapped = attn_rows.len() as u32;
         // Decode-only batches map every row to itself: skip the indirection.
-        let rowmap = (n_blocks > 0).then(|| -> Result<_> { Ok((w.attn_rowmap.slice(0, b(n_mapped.max(1)))?, n_mapped)) });
+        let rowmap = (n_blocks > 0)
+            .then(|| -> Result<_> { Ok((w.attn_rowmap.slice(0, b(n_mapped.max(1)))?, n_mapped)) });
         let rowmap = rowmap.transpose()?;
 
         let hs = w.h.slice(0, b(rows * h))?;
@@ -998,17 +1265,29 @@ impl DenseModel {
             (self.rope.all(), pos)
         } else {
             let section = c.mrope_section.unwrap_or([c.rotary_dim / 2, 0, 0]);
-            let table = crate::vision::mrope_table(&batch.rope3, c.rotary_dim, c.rope_theta, section);
+            let table =
+                crate::vision::mrope_table(&batch.rope3, c.rotary_dim, c.rope_theta, section);
             self.ctx.upload(&w.rope_rows, 0, &f32_bytes(&table))?;
-            self.ctx.upload(&w.rope_ids, 0, &u32_bytes(&(0..rows).collect::<Vec<u32>>()))?;
-            (w.rope_rows.slice(0, b(rows * rot))?, w.rope_ids.slice(0, b(rows))?)
+            self.ctx
+                .upload(&w.rope_ids, 0, &u32_bytes(&(0..rows).collect::<Vec<u32>>()))?;
+            (
+                w.rope_rows.slice(0, b(rows * rot))?,
+                w.rope_ids.slice(0, b(rows))?,
+            )
         };
         for (first, e) in &batch.embeds {
             self.ctx.upload(&w.embeds, b(first * h), &f32_bytes(e))?;
         }
 
         let mut rec = self.ctx.record()?;
-        k.embed(&mut rec, w.ids.slice(0, b(rows))?, self.embed.all(), hs, rows, h)?;
+        k.embed(
+            &mut rec,
+            w.ids.slice(0, b(rows))?,
+            self.embed.all(),
+            hs,
+            rows,
+            h,
+        )?;
         for (first, e) in &batch.embeds {
             let at = b(first * h);
             let len = e.len() as u64 * 4;
@@ -1021,7 +1300,16 @@ impl DenseModel {
             if i > 0 && i % group == 0 {
                 rec = rec.resubmit()?;
             }
-            k.rmsnorm_offset(&mut rec, hs, layer.input_norm.all(), xn, rows, h, c.rms_eps, norm_off)?;
+            k.rmsnorm_offset(
+                &mut rec,
+                hs,
+                layer.input_norm.all(),
+                xn,
+                rows,
+                h,
+                c.rms_eps,
+                norm_off,
+            )?;
             match &layer.mixer {
                 Mixer::Attention(a) => {
                     a.qkv.matmul(k, &mut rec, xn, qkv, rows, qkv_w, h, false)?;
@@ -1041,7 +1329,11 @@ impl DenseModel {
                         hkv,
                         d,
                         self.options.kv,
-                        QkvLayout { rot, stride: qkv_w, norm_offset: norm_off },
+                        QkvLayout {
+                            rot,
+                            stride: qkv_w,
+                            norm_offset: norm_off,
+                        },
                     )?;
                     if n_blocks > 0 {
                         k.flash_attention(
@@ -1075,7 +1367,11 @@ impl DenseModel {
                 }
                 Mixer::Linear(dl) => {
                     let la = c.linear.expect("linear sizes");
-                    let (pw, cd, vd) = (proj_width(&la) as u32, la.conv_dim() as u32, la.value_dim() as u32);
+                    let (pw, cd, vd) = (
+                        proj_width(&la) as u32,
+                        la.conv_dim() as u32,
+                        la.value_dim() as u32,
+                    );
                     let nv = la.v_heads as u32;
                     let proj = w.proj.slice(0, b(rows * pw))?;
                     let conv = w.conv.slice(0, b(rows * cd))?;
@@ -1084,7 +1380,14 @@ impl DenseModel {
                     dl.proj.matmul(k, &mut rec, xn, proj, rows, pw, h, false)?;
                     k.conv1d(
                         &mut rec,
-                        [proj, dl.conv.all(), dl.conv_state.all(), w.conv_info.slice(0, b(rows * 3))?, pos, conv],
+                        [
+                            proj,
+                            dl.conv.all(),
+                            dl.conv_state.all(),
+                            w.conv_info.slice(0, b(rows * 3))?,
+                            pos,
+                            conv,
+                        ],
                         rows,
                         cd,
                         pw,
@@ -1103,24 +1406,51 @@ impl DenseModel {
                     };
                     k.gated_delta(
                         &mut rec,
-                        [conv, proj, dl.a_log.all(), dl.dt_bias.all(), dl.norm.all(), dl.state.all(), runs, delta],
+                        [
+                            conv,
+                            proj,
+                            dl.a_log.all(),
+                            dl.dt_bias.all(),
+                            dl.norm.all(),
+                            dl.state.all(),
+                            runs,
+                            delta,
+                        ],
                         n_runs,
                         shape,
                     )?;
                     dl.out.matmul(k, &mut rec, delta, hs, rows, h, vd, true)?;
                 }
             }
-            k.rmsnorm_offset(&mut rec, hs, layer.post_norm.all(), xn, rows, h, c.rms_eps, norm_off)?;
+            k.rmsnorm_offset(
+                &mut rec,
+                hs,
+                layer.post_norm.all(),
+                xn,
+                rows,
+                h,
+                c.rms_eps,
+                norm_off,
+            )?;
             match &layer.ffn {
                 Ffn::Dense { gate_up, down } => {
                     gate_up.matmul(k, &mut rec, xn, gu, rows, 2 * inter, h, false)?;
                     k.silu_mul(&mut rec, gu, act, rows, inter)?;
                     down.matmul(k, &mut rec, act, hs, rows, h, inter, true)?;
                 }
-                Ffn::Moe { router, gate_up, down } => {
+                Ffn::Moe {
+                    router,
+                    gate_up,
+                    down,
+                } => {
                     let m = c.moe.expect("moe sizes");
                     let (ne, tk, mi) = (m.experts as u32, m.top_k as u32, m.intermediate as u32);
-                    let shape = MoeShape { rows, experts: ne, top_k: tk, cap: rows };
+                    let shape = MoeShape {
+                        rows,
+                        experts: ne,
+                        top_k: tk,
+                        cap: rows,
+                    };
                     let logits = w.router.slice(0, b(rows * ne))?;
                     let weights = w.moe_weights.slice(0, b(rows * tk))?;
                     let lists = w.moe_lists.slice(0, b(rows * ne))?;
@@ -1131,9 +1461,31 @@ impl DenseModel {
                     let my = w.moe_y.slice(0, b(pairs * h))?;
                     k.matmul(&mut rec, xn, router.get(), logits, rows, ne, h, false)?;
                     k.moe_route(&mut rec, logits, weights, lists, counts, shape, m.norm_topk)?;
-                    k.moe_matmul(&mut rec, xn, gate_up.get(), mgu, [lists, counts], shape, 2 * mi, h, tk, false)?;
+                    k.moe_matmul(
+                        &mut rec,
+                        xn,
+                        gate_up.get(),
+                        mgu,
+                        [lists, counts],
+                        shape,
+                        2 * mi,
+                        h,
+                        tk,
+                        false,
+                    )?;
                     k.silu_mul(&mut rec, mgu, mact, pairs, mi)?;
-                    k.moe_matmul(&mut rec, mact, down.get(), my, [lists, counts], shape, h, mi, 1, false)?;
+                    k.moe_matmul(
+                        &mut rec,
+                        mact,
+                        down.get(),
+                        my,
+                        [lists, counts],
+                        shape,
+                        h,
+                        mi,
+                        1,
+                        false,
+                    )?;
                     k.moe_combine(&mut rec, hs, my, weights, rows, h, tk)?;
                 }
             }
@@ -1144,18 +1496,49 @@ impl DenseModel {
             return Ok(out);
         }
         let gathered = w.gathered.slice(0, b(n_out * h))?;
-        k.gather_rows(&mut rec, hs, w.out_rows.slice(0, b(n_out))?, gathered, n_out, h)?;
-        k.rmsnorm_offset(&mut rec, gathered, self.final_norm.all(), gathered, n_out, h, c.rms_eps, norm_off)?;
+        k.gather_rows(
+            &mut rec,
+            hs,
+            w.out_rows.slice(0, b(n_out))?,
+            gathered,
+            n_out,
+            h,
+        )?;
+        k.rmsnorm_offset(
+            &mut rec,
+            gathered,
+            self.final_norm.all(),
+            gathered,
+            n_out,
+            h,
+            c.rms_eps,
+            norm_off,
+        )?;
         let vocab = c.vocab as u32;
         if n_logits > 0 {
-            let head = self.lm_head.as_ref().map_or_else(|| WeightRef::from(self.embed.all()), Weight::get);
+            let head = self
+                .lm_head
+                .as_ref()
+                .map_or_else(|| WeightRef::from(self.embed.all()), Weight::get);
             let logits = w.logits.slice(0, b(n_logits * vocab))?;
-            k.matmul(&mut rec, w.gathered.slice(0, b(n_logits * h))?, head, logits, n_logits, vocab, h, false)?;
+            k.matmul(
+                &mut rec,
+                w.gathered.slice(0, b(n_logits * h))?,
+                head,
+                logits,
+                n_logits,
+                vocab,
+                h,
+                false,
+            )?;
             rec.copy(logits, w.logits_host.slice(0, b(n_logits * vocab))?)?;
         }
         let n_hidden = n_out - n_logits;
         if n_hidden > 0 {
-            rec.copy(w.gathered.slice(b(n_logits * h), b(n_hidden * h))?, w.hidden_host.slice(0, b(n_hidden * h))?)?;
+            rec.copy(
+                w.gathered.slice(b(n_logits * h), b(n_hidden * h))?,
+                w.hidden_host.slice(0, b(n_hidden * h))?,
+            )?;
         }
         rec.submit()?;
         if n_logits > 0 {
@@ -1170,8 +1553,20 @@ impl DenseModel {
 
 /// A layer's token mixer between reading the weights and allocating the caches.
 enum PendingMixer {
-    Attention { qkv: Weight, o: Weight, q_norm: Option<Buffer>, k_norm: Option<Buffer> },
-    Linear { proj: Weight, conv: Buffer, a_log: Buffer, dt_bias: Buffer, norm: Buffer, out: Weight },
+    Attention {
+        qkv: Weight,
+        o: Weight,
+        q_norm: Option<Buffer>,
+        k_norm: Option<Buffer>,
+    },
+    Linear {
+        proj: Weight,
+        conv: Buffer,
+        a_log: Buffer,
+        dt_bias: Buffer,
+        norm: Buffer,
+        out: Weight,
+    },
 }
 
 /// Floats per row of the stacked attention projection.
@@ -1187,12 +1582,22 @@ fn proj_width(l: &LinearAttention) -> usize {
 
 /// Gated attention's projection: `q_proj` holds `[query, gate]` per head; reordered to
 /// `[queries | k | v | gates]` so q/k/v sit where the ungated layout has them.
-fn gated_qkv(ckpt: &Checkpoint, n: &impl Fn(&str) -> String, c: &ModelConfig) -> Result<(Vec<Linear>, Option<Vec<f32>>)> {
+fn gated_qkv(
+    ckpt: &Checkpoint,
+    n: &impl Fn(&str) -> String,
+    c: &ModelConfig,
+) -> Result<(Vec<Linear>, Option<Vec<f32>>)> {
     let (h, d, hq) = (c.hidden, c.head_dim, c.heads);
-    let names = [n("self_attn.q_proj.weight"), n("self_attn.k_proj.weight"), n("self_attn.v_proj.weight")];
+    let names = [
+        n("self_attn.q_proj.weight"),
+        n("self_attn.k_proj.weight"),
+        n("self_attn.v_proj.weight"),
+    ];
     for name in &names {
         if ckpt.bias_of(name)?.is_some() {
-            return Err(Error::Unsupported(format!("{name}: bias with a gated attention output")));
+            return Err(Error::Unsupported(format!(
+                "{name}: bias with a gated attention output"
+            )));
         }
     }
     let q = ckpt.linear(&names[0])?;
@@ -1200,7 +1605,10 @@ fn gated_qkv(ckpt: &Checkpoint, n: &impl Fn(&str) -> String, c: &ModelConfig) ->
     let v = ckpt.linear(&names[2])?;
     let kvd = c.kv_heads * d;
     if q.shape != [2 * hq * d, h] || k.shape != [kvd, h] || v.shape != [kvd, h] {
-        return Err(Error::Format(format!("gated attention shapes {:?} {:?} {:?}", q.shape, k.shape, v.shape)));
+        return Err(Error::Format(format!(
+            "gated attention shapes {:?} {:?} {:?}",
+            q.shape, k.shape, v.shape
+        )));
     }
     let mut parts = Vec::with_capacity(2 * hq + 2);
     for i in 0..hq {

@@ -39,10 +39,15 @@ impl TensorInfo {
 pub enum LinearFormat {
     Bf16,
     /// float8 e4m3 with a scale per `bn x bk` block.
-    Fp8 { bn: usize, bk: usize },
+    Fp8 {
+        bn: usize,
+        bk: usize,
+    },
     /// Unsigned 4-bit, eight per little-endian u32 along k (k = 8j + i at bits 4i), with a
     /// scale and a zero point per row and group of `group` along k: `w = (q - zero) * scale`.
-    Int4 { group: usize },
+    Int4 {
+        group: usize,
+    },
     /// GGUF blocks, each row `k / block_elems` blocks in 4-byte slots
     /// ([`GgmlType::slot_bytes`]).
     Gguf(GgmlType),
@@ -64,7 +69,9 @@ impl Linear {
     /// float8 parts must share their block shape, with each part's rows a whole number of
     /// blocks; per-tensor scales are spread per channel to make that so.
     pub fn stack(parts: Vec<Linear>) -> Result<Linear> {
-        let Some(first) = parts.first() else { return Err(Error::Format("stack of no weights".into())) };
+        let Some(first) = parts.first() else {
+            return Err(Error::Format("stack of no weights".into()));
+        };
         let k = first.shape.get(1).copied().unwrap_or(0);
         if parts.iter().any(|p| p.shape.len() != 2 || p.shape[1] != k) {
             return Err(Error::Format("stacked weights differ in input size".into()));
@@ -73,19 +80,36 @@ impl Linear {
         let quantized = parts.iter().any(|p| p.format != LinearFormat::Bf16);
         if let format @ LinearFormat::Gguf(_) = first.format {
             if parts.iter().any(|p| p.format != format) {
-                return Err(Error::Unsupported("stacked GGUF weights of different types (see stack_runs)".into()));
+                return Err(Error::Unsupported(
+                    "stacked GGUF weights of different types (see stack_runs)".into(),
+                ));
             }
             let bytes = parts.into_iter().flat_map(|p| p.bytes).collect();
-            return Ok(Linear { bytes, shape: vec![n, k], scales: None, format });
+            return Ok(Linear {
+                bytes,
+                shape: vec![n, k],
+                scales: None,
+                format,
+            });
         }
         if !quantized {
             let bytes = parts.into_iter().flat_map(|p| p.bytes).collect();
-            return Ok(Linear { bytes, shape: vec![n, k], scales: None, format: LinearFormat::Bf16 });
+            return Ok(Linear {
+                bytes,
+                shape: vec![n, k],
+                scales: None,
+                format: LinearFormat::Bf16,
+            });
         }
         if parts.iter().any(|p| p.format == LinearFormat::Bf16) {
-            return Err(Error::Unsupported("stacking quantized with bf16 weights".into()));
+            return Err(Error::Unsupported(
+                "stacking quantized with bf16 weights".into(),
+            ));
         }
-        let parts: Vec<Linear> = parts.into_iter().map(Linear::per_channel_if_tensor).collect();
+        let parts: Vec<Linear> = parts
+            .into_iter()
+            .map(Linear::per_channel_if_tensor)
+            .collect();
         let format = parts[0].format;
         // Rows per scale block: int4 scales are per row.
         let bn = match format {
@@ -93,8 +117,14 @@ impl Linear {
             _ => 1,
         };
         let last = parts.len() - 1;
-        if parts.iter().enumerate().any(|(i, p)| p.format != format || (i < last && p.shape[0] % bn != 0)) {
-            return Err(Error::Unsupported("stacked quantized weights with different blocks".into()));
+        if parts
+            .iter()
+            .enumerate()
+            .any(|(i, p)| p.format != format || (i < last && p.shape[0] % bn != 0))
+        {
+            return Err(Error::Unsupported(
+                "stacked quantized weights with different blocks".into(),
+            ));
         }
         let mut bytes = Vec::with_capacity(n * k);
         let mut scales = Vec::new();
@@ -102,14 +132,26 @@ impl Linear {
             bytes.extend(p.bytes);
             scales.extend(p.scales.unwrap_or_default());
         }
-        Ok(Linear { bytes, shape: vec![n, k], scales: Some(scales), format })
+        Ok(Linear {
+            bytes,
+            shape: vec![n, k],
+            scales: Some(scales),
+            format,
+        })
     }
 
     /// [`stack`](Self::stack) where GGUF parts may differ in type (a GGUF file picks the type
     /// per tensor): consecutive parts of one type are stacked, giving one weight per run.
     pub fn stack_runs(parts: Vec<Linear>) -> Result<Vec<Linear>> {
-        if !parts.iter().any(|p| matches!(p.format, LinearFormat::Gguf(_))) {
-            return Ok(vec![if parts.len() == 1 { parts.into_iter().next().expect("one part") } else { Self::stack(parts)? }]);
+        if !parts
+            .iter()
+            .any(|p| matches!(p.format, LinearFormat::Gguf(_)))
+        {
+            return Ok(vec![if parts.len() == 1 {
+                parts.into_iter().next().expect("one part")
+            } else {
+                Self::stack(parts)?
+            }]);
         }
         let mut runs: Vec<Vec<Linear>> = Vec::new();
         for p in parts {
@@ -118,15 +160,31 @@ impl Linear {
                 _ => runs.push(vec![p]),
             }
         }
-        runs.into_iter().map(|r| if r.len() == 1 { Ok(r.into_iter().next().expect("one part")) } else { Self::stack(r) }).collect()
+        runs.into_iter()
+            .map(|r| {
+                if r.len() == 1 {
+                    Ok(r.into_iter().next().expect("one part"))
+                } else {
+                    Self::stack(r)
+                }
+            })
+            .collect()
     }
 
     /// The weight as f32 `[n, k]` (dequantized).
     pub fn to_f32(&self) -> Result<Vec<f32>> {
-        let [n, k] = self.shape[..] else { return Err(Error::Format(format!("linear of shape {:?}", self.shape))) };
+        let [n, k] = self.shape[..] else {
+            return Err(Error::Format(format!("linear of shape {:?}", self.shape)));
+        };
         let scales = self.scales.as_deref().unwrap_or_default();
         Ok(match self.format {
-            LinearFormat::Bf16 => self.bytes.as_chunks::<2>().0.iter().map(|c| bf16_to_f32(u16::from_le_bytes(*c))).collect(),
+            LinearFormat::Bf16 => self
+                .bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| bf16_to_f32(u16::from_le_bytes(*c)))
+                .collect(),
             LinearFormat::Fp8 { bn, bk } => {
                 let kblocks = k.div_ceil(bk);
                 self.bytes
@@ -140,7 +198,11 @@ impl Linear {
                 (0..n * k)
                     .map(|i| {
                         let (r, c) = (i / k, i % k);
-                        let word = u32::from_le_bytes(self.bytes[4 * (i / 8)..][..4].try_into().unwrap_or_default());
+                        let word = u32::from_le_bytes(
+                            self.bytes[4 * (i / 8)..][..4]
+                                .try_into()
+                                .unwrap_or_default(),
+                        );
                         let q = ((word >> (4 * (c % 8))) & 15) as f32;
                         let at = 2 * (r * groups + c / group);
                         (q - scales[at + 1]) * scales[at]
@@ -149,7 +211,11 @@ impl Linear {
             }
             LinearFormat::Gguf(ty) => {
                 let (bb, sb) = (ty.block_bytes(), ty.slot_bytes());
-                let raw: Vec<u8> = self.bytes.chunks_exact(sb).flat_map(|s| s[..bb].iter().copied()).collect();
+                let raw: Vec<u8> = self
+                    .bytes
+                    .chunks_exact(sb)
+                    .flat_map(|s| s[..bb].iter().copied())
+                    .collect();
                 ty.dequantize(&raw)?
             }
         })
@@ -157,9 +223,14 @@ impl Linear {
 
     /// Output rows `start..start + len` (float8 blocks must not be cut).
     pub fn rows(&self, start: usize, len: usize) -> Result<Linear> {
-        let [n, k] = self.shape[..] else { return Err(Error::Format(format!("linear of shape {:?}", self.shape))) };
+        let [n, k] = self.shape[..] else {
+            return Err(Error::Format(format!("linear of shape {:?}", self.shape)));
+        };
         if start + len > n || len == 0 {
-            return Err(Error::Format(format!("rows {start}..{} of {n}", start + len)));
+            return Err(Error::Format(format!(
+                "rows {start}..{} of {n}",
+                start + len
+            )));
         }
         let me = self.clone().per_channel_if_tensor();
         let row_bytes = me.bytes.len() / n;
@@ -168,7 +239,10 @@ impl Linear {
             (LinearFormat::Bf16 | LinearFormat::Gguf(_), _) | (_, None) => None,
             (LinearFormat::Fp8 { bn, bk }, Some(sc)) => {
                 if !start.is_multiple_of(bn) || (!len.is_multiple_of(bn) && start + len != n) {
-                    return Err(Error::Unsupported(format!("rows {start}..{} cut float8 blocks of {bn}", start + len)));
+                    return Err(Error::Unsupported(format!(
+                        "rows {start}..{} cut float8 blocks of {bn}",
+                        start + len
+                    )));
                 }
                 let kb = k.div_ceil(bk);
                 Some(sc[start / bn * kb..(start + len).div_ceil(bn) * kb].to_vec())
@@ -178,14 +252,25 @@ impl Linear {
                 Some(sc[start * per_row..(start + len) * per_row].to_vec())
             }
         };
-        Ok(Linear { bytes, shape: vec![len, k], scales, format: me.format })
+        Ok(Linear {
+            bytes,
+            shape: vec![len, k],
+            scales,
+            format: me.format,
+        })
     }
 
     fn per_channel_if_tensor(self) -> Linear {
         match (self.format, &self.scales) {
-            (LinearFormat::Fp8 { bn, bk }, Some(s)) if s.len() == 1 && self.shape.len() == 2 && bn == self.shape[0] => {
+            (LinearFormat::Fp8 { bn, bk }, Some(s))
+                if s.len() == 1 && self.shape.len() == 2 && bn == self.shape[0] =>
+            {
                 let n = self.shape[0];
-                Linear { scales: Some(vec![s[0]; n]), format: LinearFormat::Fp8 { bn: 1, bk }, ..self }
+                Linear {
+                    scales: Some(vec![s[0]; n]),
+                    format: LinearFormat::Fp8 { bn: 1, bk },
+                    ..self
+                }
             }
             _ => self,
         }
@@ -218,7 +303,8 @@ impl Checkpoint {
         } else {
             let index = dir.join("model.safetensors.index.json");
             let text = std::fs::read_to_string(&index).map_err(|e| io(&index, &e))?;
-            let v = quench_serde::json::parse(&text).map_err(|e| Error::Format(format!("{}: {e}", index.display())))?;
+            let v = quench_serde::json::parse(&text)
+                .map_err(|e| Error::Format(format!("{}: {e}", index.display())))?;
             let mut names: Vec<String> = v
                 .get("weight_map")
                 .and_then(Value::as_object)
@@ -234,7 +320,9 @@ impl Checkpoint {
         for (fi, path) in files.iter().enumerate() {
             read_header(path, fi, &mut tensors)?;
         }
-        let config = std::fs::read_to_string(dir.join("config.json")).ok().and_then(|t| quench_serde::json::parse(&t).ok());
+        let config = std::fs::read_to_string(dir.join("config.json"))
+            .ok()
+            .and_then(|t| quench_serde::json::parse(&t).ok());
         let fp8_block = config
             .as_ref()
             .and_then(|c| c.pointer("/quantization_config/weight_block_size"))
@@ -244,12 +332,20 @@ impl Checkpoint {
                 _ => None,
             })
             .filter(|&(n, k)| n > 0 && k > 0);
-        Ok(Self { files, tensors, fp8_block })
+        Ok(Self {
+            files,
+            tensors,
+            fp8_block,
+        })
     }
 
     /// Total size of the checkpoint's files (an upper bound on its weights' device memory).
     pub fn file_bytes(&self) -> u64 {
-        self.files.iter().filter_map(|f| f.metadata().ok()).map(|m| m.len()).sum()
+        self.files
+            .iter()
+            .filter_map(|f| f.metadata().ok())
+            .map(|m| m.len())
+            .sum()
     }
 
     fn open_gguf(path: &Path) -> Result<Self> {
@@ -265,20 +361,43 @@ impl Checkpoint {
                 start += e as u64 * each;
                 end = start + each;
             }
-            let dtype = if t.ty == GgmlType::BF16 { DType::BF16 } else { DType::F32 };
-            tensors.insert(hf, TensorInfo { dtype, shape, file: t.file, start, end, gguf: Some((t.ty, transform)) });
+            let dtype = if t.ty == GgmlType::BF16 {
+                DType::BF16
+            } else {
+                DType::F32
+            };
+            tensors.insert(
+                hf,
+                TensorInfo {
+                    dtype,
+                    shape,
+                    file: t.file,
+                    start,
+                    end,
+                    gguf: Some((t.ty, transform)),
+                },
+            );
         }
-        Ok(Self { files: g.files, tensors, fp8_block: None })
+        Ok(Self {
+            files: g.files,
+            tensors,
+            fp8_block: None,
+        })
     }
 
     /// Bytes of a GGUF tensor as the HF tensor's rows (reordered when the transform says so).
     fn gguf_raw(&self, name: &str) -> Result<(Vec<u8>, GgmlType, Transform)> {
         let t = &self.tensors[name];
-        let Some((ty, transform)) = t.gguf.clone() else { return Err(Error::Format(format!("{name} is not a GGUF tensor"))) };
+        let Some((ty, transform)) = t.gguf.clone() else {
+            return Err(Error::Format(format!("{name} is not a GGUF tensor")));
+        };
         let mut raw = self.bytes(name)?;
         if let Transform::Rows(perm) = &transform {
             let row = raw.len() / perm.len().max(1);
-            raw = perm.iter().flat_map(|&r| raw[r * row..(r + 1) * row].iter().copied()).collect();
+            raw = perm
+                .iter()
+                .flat_map(|&r| raw[r * row..(r + 1) * row].iter().copied())
+                .collect();
         }
         Ok((raw, ty, transform))
     }
@@ -297,8 +416,13 @@ impl Checkpoint {
 
     /// The block-quantized GGUF types (ggml ids) among the tensors (empty for safetensors).
     pub fn gguf_types(&self) -> Vec<u32> {
-        let mut ids: Vec<u32> =
-            self.tensors.values().filter_map(|t| t.gguf.as_ref()).filter(|(ty, _)| ty.quantized()).map(|(ty, _)| ty.id()).collect();
+        let mut ids: Vec<u32> = self
+            .tensors
+            .values()
+            .filter_map(|t| t.gguf.as_ref())
+            .filter(|(ty, _)| ty.quantized())
+            .map(|(ty, _)| ty.id())
+            .collect();
         ids.sort_unstable();
         ids.dedup();
         ids
@@ -315,7 +439,11 @@ impl Checkpoint {
     /// The bias next to a linear weight (`<prefix>.bias` for `<prefix>.weight`), as f32.
     pub fn bias_of(&self, weight: &str) -> Result<Option<Vec<f32>>> {
         let name = format!("{}.bias", weight.strip_suffix(".weight").unwrap_or(weight));
-        if self.has(&name) { self.f32(&name).map(Some) } else { Ok(None) }
+        if self.has(&name) {
+            self.f32(&name).map(Some)
+        } else {
+            Ok(None)
+        }
     }
 
     pub fn names(&self) -> impl Iterator<Item = &str> {
@@ -324,7 +452,10 @@ impl Checkpoint {
 
     /// Raw little-endian bytes of a tensor.
     pub fn bytes(&self, name: &str) -> Result<Vec<u8>> {
-        let t = self.tensors.get(name).ok_or_else(|| Error::Format(format!("checkpoint has no tensor {name}")))?;
+        let t = self
+            .tensors
+            .get(name)
+            .ok_or_else(|| Error::Format(format!("checkpoint has no tensor {name}")))?;
         let path = &self.files[t.file];
         let mut f = File::open(path).map_err(|e| io(path, &e))?;
         f.seek(SeekFrom::Start(t.start)).map_err(|e| io(path, &e))?;
@@ -335,9 +466,16 @@ impl Checkpoint {
 
     /// A tensor as bf16 bytes (converted from f32/f16 if needed), with its shape.
     pub fn bf16(&self, name: &str) -> Result<(Vec<u8>, Vec<usize>)> {
-        let t = self.tensors.get(name).ok_or_else(|| Error::Format(format!("checkpoint has no tensor {name}")))?;
+        let t = self
+            .tensors
+            .get(name)
+            .ok_or_else(|| Error::Format(format!("checkpoint has no tensor {name}")))?;
         if t.gguf.is_some() {
-            let bytes = self.gguf_f32(name)?.into_iter().flat_map(|v| bellows_core::f32_to_bf16(v).to_le_bytes()).collect();
+            let bytes = self
+                .gguf_f32(name)?
+                .into_iter()
+                .flat_map(|v| bellows_core::f32_to_bf16(v).to_le_bytes())
+                .collect();
             return Ok((bytes, t.shape.clone()));
         }
         let raw = self.bytes(name)?;
@@ -348,7 +486,11 @@ impl Checkpoint {
                 .into_iter()
                 .flat_map(|v| bellows_core::f32_to_bf16(v).to_le_bytes())
                 .collect(),
-            other => return Err(Error::Unsupported(format!("{name}: {other:?} weights (supported: bf16, f16, f32, FP8 with scales, int4 pack-quantized or AWQ)"))),
+            other => {
+                return Err(Error::Unsupported(format!(
+                    "{name}: {other:?} weights (supported: bf16, f16, f32, FP8 with scales, int4 pack-quantized or AWQ)"
+                )));
+            }
         };
         Ok((bytes, t.shape.clone()))
     }
@@ -358,8 +500,10 @@ impl Checkpoint {
     pub fn f32(&self, name: &str) -> Result<Vec<f32>> {
         match self.tensors.get(name) {
             Some(t) if t.gguf.is_some() => self.gguf_f32(name),
-            Some(t) if t.dtype != DType::F8E4M3 => bellows_core::dtype::to_f32(t.dtype, &self.bytes(name)?)
-                .ok_or_else(|| Error::Unsupported(format!("{name}: {:?} to f32", t.dtype))),
+            Some(t) if t.dtype != DType::F8E4M3 => {
+                bellows_core::dtype::to_f32(t.dtype, &self.bytes(name)?)
+                    .ok_or_else(|| Error::Unsupported(format!("{name}: {:?} to f32", t.dtype)))
+            }
             _ => self.linear(name)?.to_f32(),
         }
     }
@@ -368,6 +512,7 @@ impl Checkpoint {
     /// f32/f16), float8 bytes with f32 scales from `<name>_scale` (compressed-tensors) or
     /// `<name>_scale_inv` (block-quantized FP8 checkpoints), or 4-bit weights from
     /// compressed-tensors `pack-quantized` (`<name>_packed`) or AWQ (`<prefix>.qweight`).
+    #[allow(clippy::too_many_lines)]
     pub fn linear(&self, name: &str) -> Result<Linear> {
         if !self.tensors.contains_key(name)
             && let Some(prefix) = name.strip_suffix(".weight")
@@ -385,30 +530,53 @@ impl Checkpoint {
                 return self.int4_awq(prefix);
             }
         }
-        let t = self.tensors.get(name).ok_or_else(|| Error::Format(format!("checkpoint has no tensor {name}")))?;
+        let t = self
+            .tensors
+            .get(name)
+            .ok_or_else(|| Error::Format(format!("checkpoint has no tensor {name}")))?;
         if let Some((ty, _)) = &t.gguf
             && ty.quantized()
         {
             let [n, k] = t.shape[..] else {
-                return Err(Error::Format(format!("{name}: GGUF linear of shape {:?}", t.shape)));
+                return Err(Error::Format(format!(
+                    "{name}: GGUF linear of shape {:?}",
+                    t.shape
+                )));
             };
             if !k.is_multiple_of(ty.block_elems()) {
-                return Err(Error::Format(format!("{name}: {k} columns are not whole {ty:?} blocks")));
+                return Err(Error::Format(format!(
+                    "{name}: {k} columns are not whole {ty:?} blocks"
+                )));
             }
             let (raw, ty, _) = self.gguf_raw(name)?;
-            return Ok(Linear { bytes: ty.to_slots(&raw), shape: vec![n, k], scales: None, format: LinearFormat::Gguf(ty) });
+            return Ok(Linear {
+                bytes: ty.to_slots(&raw),
+                shape: vec![n, k],
+                scales: None,
+                format: LinearFormat::Gguf(ty),
+            });
         }
         if t.dtype != DType::F8E4M3 || t.gguf.is_some() {
             let (bytes, shape) = self.bf16(name)?;
-            return Ok(Linear { bytes, shape, scales: None, format: LinearFormat::Bf16 });
+            return Ok(Linear {
+                bytes,
+                shape,
+                scales: None,
+                format: LinearFormat::Bf16,
+            });
         }
         let [n, k] = t.shape[..] else {
-            return Err(Error::Format(format!("{name}: float8 tensor of shape {:?}", t.shape)));
+            return Err(Error::Format(format!(
+                "{name}: float8 tensor of shape {:?}",
+                t.shape
+            )));
         };
         let scale_name = [format!("{name}_scale"), format!("{name}_scale_inv")]
             .into_iter()
             .find(|s| self.tensors.contains_key(s))
-            .ok_or_else(|| Error::Format(format!("{name}: float8 weight without a scale tensor")))?;
+            .ok_or_else(|| {
+                Error::Format(format!("{name}: float8 weight without a scale tensor"))
+            })?;
         let st = &self.tensors[&scale_name];
         let scales = bellows_core::dtype::to_f32(st.dtype, &self.bytes(&scale_name)?)
             .ok_or_else(|| Error::Unsupported(format!("{scale_name}: {:?} scales", st.dtype)))?;
@@ -421,7 +589,8 @@ impl Checkpoint {
                 // dimension is not a multiple of the block (300 rows in 128-row blocks is a grid
                 // of 3, the same as 100-row blocks), so another size is refused.
                 [gn, gk] if gn > 0 && gk > 0 => {
-                    let fits = |(bn, bk): (usize, usize)| n.div_ceil(bn) == gn && k.div_ceil(bk) == gk;
+                    let fits =
+                        |(bn, bk): (usize, usize)| n.div_ceil(bn) == gn && k.div_ceil(bk) == gk;
                     match self.fp8_block {
                         Some(b) if fits(b) => b,
                         Some((bn, bk)) => {
@@ -437,29 +606,58 @@ impl Checkpoint {
                         }
                     }
                 }
-                _ => return Err(Error::Format(format!("{scale_name}: scale shape {:?} for {n} x {k}", st.shape))),
+                _ => {
+                    return Err(Error::Format(format!(
+                        "{scale_name}: scale shape {:?} for {n} x {k}",
+                        st.shape
+                    )));
+                }
             },
         };
         if bk % 8 != 0 || n.div_ceil(bn) * k.div_ceil(bk) != scales.len() {
-            return Err(Error::Unsupported(format!("{name}: float8 blocks {bn} x {bk} for {n} x {k}")));
+            return Err(Error::Unsupported(format!(
+                "{name}: float8 blocks {bn} x {bk} for {n} x {k}"
+            )));
         }
-        Ok(Linear { bytes: self.bytes(name)?, shape: t.shape.clone(), scales: Some(scales), format: LinearFormat::Fp8 { bn, bk } })
+        Ok(Linear {
+            bytes: self.bytes(name)?,
+            shape: t.shape.clone(),
+            scales: Some(scales),
+            format: LinearFormat::Fp8 { bn, bk },
+        })
     }
 }
 
 impl Checkpoint {
     /// Little-endian 32-bit words of an I32 tensor, with its shape.
     fn words(&self, name: &str) -> Result<(Vec<u32>, Vec<usize>)> {
-        let t = self.tensors.get(name).ok_or_else(|| Error::Format(format!("checkpoint has no tensor {name}")))?;
+        let t = self
+            .tensors
+            .get(name)
+            .ok_or_else(|| Error::Format(format!("checkpoint has no tensor {name}")))?;
         if t.dtype != DType::I32 {
-            return Err(Error::Format(format!("{name}: {:?}, expected packed int32", t.dtype)));
+            return Err(Error::Format(format!(
+                "{name}: {:?}, expected packed int32",
+                t.dtype
+            )));
         }
         let bytes = self.bytes(name)?;
-        Ok((bytes.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect(), t.shape.clone()))
+        Ok((
+            bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| u32::from_le_bytes(*c))
+                .collect(),
+            t.shape.clone(),
+        ))
     }
 
     fn floats(&self, name: &str) -> Result<(Vec<f32>, Vec<usize>)> {
-        let t = self.tensors.get(name).ok_or_else(|| Error::Format(format!("checkpoint has no tensor {name}")))?;
+        let t = self
+            .tensors
+            .get(name)
+            .ok_or_else(|| Error::Format(format!("checkpoint has no tensor {name}")))?;
         let v = bellows_core::dtype::to_f32(t.dtype, &self.bytes(name)?)
             .ok_or_else(|| Error::Unsupported(format!("{name}: {:?} scales", t.dtype)))?;
         Ok((v, t.shape.clone()))
@@ -471,29 +669,43 @@ impl Checkpoint {
     /// weights have zero 8. Activation-ordered groups (`_g_idx`) are not supported.
     fn int4_compressed(&self, name: &str) -> Result<Linear> {
         if self.tensors.contains_key(&format!("{name}_g_idx")) {
-            return Err(Error::Unsupported(format!("{name}: activation-ordered groups (g_idx)")));
+            return Err(Error::Unsupported(format!(
+                "{name}: activation-ordered groups (g_idx)"
+            )));
         }
         let (packed, pshape) = self.words(&format!("{name}_packed"))?;
-        let [n, k8] = pshape[..] else { return Err(Error::Format(format!("{name}_packed: shape {pshape:?}"))) };
+        let [n, k8] = pshape[..] else {
+            return Err(Error::Format(format!("{name}_packed: shape {pshape:?}")));
+        };
         let k = k8 * 8;
         let (scales, sshape) = self.floats(&format!("{name}_scale"))?;
         let groups = match sshape[..] {
             [sn, g] if sn == n && g > 0 && k.is_multiple_of(g) => g,
-            _ => return Err(Error::Format(format!("{name}_scale: shape {sshape:?} for {n} x {k}"))),
+            _ => {
+                return Err(Error::Format(format!(
+                    "{name}_scale: shape {sshape:?} for {n} x {k}"
+                )));
+            }
         };
         let group = k / groups;
         if !group.is_multiple_of(8) {
             return Err(Error::Unsupported(format!("{name}: int4 group {group}")));
         }
         let zp_name = format!("{name}_zero_point");
-        let zp = if self.tensors.contains_key(&zp_name) { Some(self.words(&zp_name)?) } else { None };
+        let zp = if self.tensors.contains_key(&zp_name) {
+            Some(self.words(&zp_name)?)
+        } else {
+            None
+        };
         let mut sz = Vec::with_capacity(2 * n * groups);
         for r in 0..n {
             for g in 0..groups {
                 let z = match &zp {
                     Some((w, shape)) => {
                         if shape[..] != [n.div_ceil(8), groups] {
-                            return Err(Error::Format(format!("{name}_zero_point: shape {shape:?}")));
+                            return Err(Error::Format(format!(
+                                "{name}_zero_point: shape {shape:?}"
+                            )));
                         }
                         ((w[(r / 8) * groups + g] >> (4 * (r % 8))) & 15) as f32
                     }
@@ -504,7 +716,12 @@ impl Checkpoint {
             }
         }
         let bytes = packed.iter().flat_map(|w| w.to_le_bytes()).collect();
-        Ok(Linear { bytes, shape: vec![n, k], scales: Some(sz), format: LinearFormat::Int4 { group } })
+        Ok(Linear {
+            bytes,
+            shape: vec![n, k],
+            scales: Some(sz),
+            format: LinearFormat::Int4 { group },
+        })
     }
 
     /// AWQ (GEMM version): `qweight` i32 `[k, n / 8]` and `qzeros` i32 `[groups, n / 8]` packed
@@ -513,13 +730,21 @@ impl Checkpoint {
     fn int4_awq(&self, prefix: &str) -> Result<Linear> {
         const ORDER: [usize; 8] = [0, 2, 4, 6, 1, 3, 5, 7];
         let (qw, qshape) = self.words(&format!("{prefix}.qweight"))?;
-        let [k, n8] = qshape[..] else { return Err(Error::Format(format!("{prefix}.qweight: shape {qshape:?}"))) };
+        let [k, n8] = qshape[..] else {
+            return Err(Error::Format(format!("{prefix}.qweight: shape {qshape:?}")));
+        };
         let n = n8 * 8;
         let (qz, zshape) = self.words(&format!("{prefix}.qzeros"))?;
         let (scales, sshape) = self.floats(&format!("{prefix}.scales"))?;
         let groups = zshape.first().copied().unwrap_or(0);
-        if groups == 0 || !k.is_multiple_of(groups) || zshape[..] != [groups, n8] || sshape[..] != [groups, n] {
-            return Err(Error::Format(format!("{prefix}: AWQ shapes {qshape:?} {zshape:?} {sshape:?}")));
+        if groups == 0
+            || !k.is_multiple_of(groups)
+            || zshape[..] != [groups, n8]
+            || sshape[..] != [groups, n]
+        {
+            return Err(Error::Format(format!(
+                "{prefix}: AWQ shapes {qshape:?} {zshape:?} {sshape:?}"
+            )));
         }
         let group = k / groups;
         if !group.is_multiple_of(8) || !k.is_multiple_of(8) {
@@ -549,7 +774,12 @@ impl Checkpoint {
             }
         }
         let bytes = packed.iter().flat_map(|w| w.to_le_bytes()).collect();
-        Ok(Linear { bytes, shape: vec![n, k], scales: Some(sz), format: LinearFormat::Int4 { group } })
+        Ok(Linear {
+            bytes,
+            shape: vec![n, k],
+            scales: Some(sz),
+            format: LinearFormat::Int4 { group },
+        })
     }
 }
 
@@ -560,13 +790,20 @@ fn read_header(path: &Path, file: usize, out: &mut HashMap<String, TensorInfo>) 
     f.read_exact(&mut len).map_err(|e| io(path, &e))?;
     let len = u64::from_le_bytes(len);
     if len > 100 << 20 || 8 + len > size {
-        return Err(Error::Format(format!("{}: bad header length {len}", path.display())));
+        return Err(Error::Format(format!(
+            "{}: bad header length {len}",
+            path.display()
+        )));
     }
     let mut header = vec![0u8; len as usize];
     f.read_exact(&mut header).map_err(|e| io(path, &e))?;
-    let v = quench_serde::json::parse_slice(&header).map_err(|e| Error::Format(format!("{}: {e}", path.display())))?;
+    let v = quench_serde::json::parse_slice(&header)
+        .map_err(|e| Error::Format(format!("{}: {e}", path.display())))?;
     let base = 8 + len;
-    for (name, t) in v.as_object().ok_or_else(|| Error::Format("header is not an object".into()))? {
+    for (name, t) in v
+        .as_object()
+        .ok_or_else(|| Error::Format("header is not an object".into()))?
+    {
         if name == "__metadata__" {
             continue;
         }
@@ -581,17 +818,35 @@ fn read_header(path: &Path, file: usize, out: &mut HashMap<String, TensorInfo>) 
             .iter()
             .map(|d| d.as_u64().map(|d| d as usize).ok_or_else(bad))
             .collect::<Result<_>>()?;
-        let offsets = t.get("data_offsets").and_then(Value::as_array).ok_or_else(bad)?;
-        let (Some(s), Some(e)) = (offsets.first().and_then(Value::as_u64), offsets.get(1).and_then(Value::as_u64)) else {
+        let offsets = t
+            .get("data_offsets")
+            .and_then(Value::as_array)
+            .ok_or_else(bad)?;
+        let (Some(s), Some(e)) = (
+            offsets.first().and_then(Value::as_u64),
+            offsets.get(1).and_then(Value::as_u64),
+        ) else {
             return Err(bad());
         };
         // Checked: offsets and shapes come from the file, and a wrapped sum or product would
         // pass the bounds check.
-        let bytes = shape.iter().try_fold(dtype.size() as u64, |n, &d| n.checked_mul(d as u64));
+        let bytes = shape
+            .iter()
+            .try_fold(dtype.size() as u64, |n, &d| n.checked_mul(d as u64));
         if e < s || base.checked_add(e).is_none_or(|end| end > size) || bytes != Some(e - s) {
             return Err(bad());
         }
-        out.insert(name.clone(), TensorInfo { dtype, shape, file, start: base + s, end: base + e, gguf: None });
+        out.insert(
+            name.clone(),
+            TensorInfo {
+                dtype,
+                shape,
+                file,
+                start: base + s,
+                end: base + e,
+                gguf: None,
+            },
+        );
     }
     Ok(())
 }

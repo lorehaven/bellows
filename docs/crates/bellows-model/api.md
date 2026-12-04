@@ -21,7 +21,7 @@ pub mod safetensors; // API: safetensors
 pub mod vision;      // API: vision
 ```
 
-Pages: [config](api-config.md), [dense](api-dense.md), [encoder](api-encoder.md), [gguf](api-gguf.md), [gguf_model](api-gguf-model.md), [reference](api-reference.md), [safetensors](api-safetensors.md), [vision](api-vision.md).
+Pages: [config](api-config.md), [cpu](api-cpu.md), [dense](api-dense.md), [encoder](api-encoder.md), [gguf](api-gguf.md), [gguf_model](api-gguf-model.md), [reference](api-reference.md), [safetensors](api-safetensors.md), [vision](api-vision.md).
 
 ## `Error`
 

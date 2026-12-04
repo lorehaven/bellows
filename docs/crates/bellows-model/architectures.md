@@ -1,7 +1,7 @@
 ---
 title: Architectures
 parent: bellows-model
-nav_order: 13
+nav_order: 14
 ---
 
 What `bellows-model` runs, which `config.json` keys each architecture reads, the tensor names it loads, and what it refuses. GGUF files are first turned into the same `config.json` keys and tensor names (see [Formats: GGUF](formats.md#gguf)), so everything here applies to them too.

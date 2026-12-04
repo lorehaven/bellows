@@ -12,12 +12,16 @@ pub struct Detokenizer {
 
 impl Detokenizer {
     pub fn new(skip_special: bool) -> Self {
-        Self { pending: Vec::new(), skip_special }
+        Self {
+            pending: Vec::new(),
+            skip_special,
+        }
     }
 
     /// The new text after `token` (possibly empty while a character is incomplete).
     pub fn push(&mut self, tokenizer: &Tokenizer, token: u32) -> String {
-        self.pending.extend(tokenizer.decode_bytes(&[token], self.skip_special));
+        self.pending
+            .extend(tokenizer.decode_bytes(&[token], self.skip_special));
         self.release()
     }
 

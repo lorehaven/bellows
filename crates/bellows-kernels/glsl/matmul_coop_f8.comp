@@ -1,0 +1,173 @@
+#version 450
+// y[m, n] (+)= sx[m] * sw[n] * sum_k q[m, k] * W[n, k] with float8 e4m3 cooperative matrices
+// on both sides (RDNA4 WMMA), f32 accumulation. q, sx: the activations from quant_fp8.comp,
+// e4m3 bytes [rows, K] with rows padded to a multiple of BM (zero rows, sx = 0) and a scale
+// per row. W: e4m3 [N, K] (HF Linear layout) with f32 scales per output channel (bn = 1) or
+// per tensor (bn >= N), constant along K. N % 16 == 0, K % BK == 0.
+//
+// The weights reach the matrix unit as they are stored: no decode, no conversion. A workgroup
+// computes a BM x BN tile of y; the subgroups form an SGM x SGN grid, each owning WM x WN
+// 16x16 accumulators. Both operands are staged in shared memory as bytes, BK at a time (a
+// quarter of the f16 GEMM's footprint for the same tile), the next slice fetched into
+// registers while the current one is multiplied. The shared tiles are uvec4 arrays read as
+// e4m3 matrices: offsets and strides count uvec4 (16 bytes).
+//
+// Push constants as weights.glsl (m, n, k, accumulate, bn, bk, kblocks, has_bias, ystride).
+// Grid: x*y covers the ceil(M / BM) * ceil(N / BN) tiles, in groups of GROUP row tiles: within
+// a group the row tiles vary fastest. The workgroups in flight together then share both their
+// weight tiles and their activation rows, so each is read from memory about once. (Column
+// tiles first re-read the whole weight for every row tile once it outgrew the cache; row
+// tiles first did the same with the activations of a long K.)
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_float_e4m3 : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_KHR_shader_subgroup_basic : require
+layout(constant_id = 0) const uint WM = 2;
+layout(constant_id = 1) const uint WN = 2;
+layout(constant_id = 2) const uint SGM = 2;
+layout(constant_id = 3) const uint SGN = 2;
+layout(constant_id = 4) const uint BK = 64;
+layout(constant_id = 5) const uint GROUP = 8;
+const uint T = 16;
+const uint BM = SGM * WM * T;
+const uint BN = SGN * WN * T;
+const uint THREADS = 256;
+// Row pitch of the shared tiles in uvec4 (BK / 16 plus one against bank conflicts).
+const uint LD = BK / 16 + 1;
+const uint XN = BM * BK / 16;             // uvec4 of q per slice
+const uint WN16 = BN * BK / 16;           // uvec4 of W per slice
+const uint XV = (XN + THREADS - 1) / THREADS;
+const uint WV = (WN16 + THREADS - 1) / THREADS;
+layout(local_size_x = THREADS) in;
+layout(std430, binding = 0) readonly buffer Q { uvec4 q[]; };
+layout(std430, binding = 1) readonly buffer W { uvec4 w[]; };
+layout(std430, binding = 2) buffer Y { float y[]; };
+layout(std430, binding = 3) readonly buffer WS { float wscale[]; };
+layout(std430, binding = 4) readonly buffer B { float bias[]; };
+layout(std430, binding = 5) readonly buffer XS { float xscale[]; };
+layout(push_constant) uniform P {
+    uint m; uint n; uint k; uint accumulate;
+    uint bn; uint bk; uint kblocks; uint has_bias;
+    uint ystride;
+} p;
+shared uvec4 as[BM * LD];             // q slice, row-major [BM][BK]
+shared uvec4 bs[BN * LD];             // W slice, [BN][BK] = column-major K x N
+shared float cs[SGM * SGN][T * T];    // per-subgroup staging for edge tiles
+
+uvec4 xr[XV];
+uvec4 wr[WV];
+
+// q rows are padded to BM; W rows past N re-read row N - 1 (never stored).
+void fetch(uint kb, uint m0, uint n0) {
+    uint tid = gl_LocalInvocationID.x;
+    uint k16 = p.k / 16;
+    for (uint i = 0; i < XV; i++) {
+        uint e = tid + i * THREADS;
+        if (e < XN) xr[i] = q[(m0 + e / (BK / 16)) * k16 + kb / 16 + e % (BK / 16)];
+    }
+    for (uint i = 0; i < WV; i++) {
+        uint e = tid + i * THREADS;
+        if (e < WN16) wr[i] = w[min(n0 + e / (BK / 16), p.n - 1) * k16 + kb / 16 + e % (BK / 16)];
+    }
+}
+
+void stage() {
+    uint tid = gl_LocalInvocationID.x;
+    for (uint i = 0; i < XV; i++) {
+        uint e = tid + i * THREADS;
+        if (e < XN) as[(e / (BK / 16)) * LD + e % (BK / 16)] = xr[i];
+    }
+    for (uint i = 0; i < WV; i++) {
+        uint e = tid + i * THREADS;
+        if (e < WN16) bs[(e / (BK / 16)) * LD + e % (BK / 16)] = wr[i];
+    }
+}
+
+void main() {
+    uint tile = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    uint m_tiles = (p.m + BM - 1) / BM;
+    uint n_tiles = (p.n + BN - 1) / BN;
+    uint group = tile / (GROUP * n_tiles);
+    uint in_group = tile % (GROUP * n_tiles);
+    uint rows = min(GROUP, m_tiles - min(group * GROUP, m_tiles));
+    if (rows == 0u) return;
+    uint m0 = (group * GROUP + in_group % rows) * BM;
+    uint n0 = (in_group / rows) * BN;
+    if (n0 >= p.n) return;
+    uint sg = gl_SubgroupID;
+    uint sm = sg / SGN;
+    uint sn = sg % SGN;
+
+    coopmat<float, gl_ScopeSubgroup, T, T, gl_MatrixUseAccumulator> acc[WM * WN];
+    for (uint i = 0; i < WM * WN; i++) acc[i] = coopmat<float, gl_ScopeSubgroup, T, T, gl_MatrixUseAccumulator>(0.0);
+    fetch(0, m0, n0);
+    for (uint kb = 0; kb < p.k; kb += BK) {
+        barrier();
+        stage();
+        barrier();
+        if (kb + BK < p.k) fetch(kb + BK, m0, n0);
+        for (uint kk = 0; kk < BK / 16; kk++) {
+            coopmat<floate4m3_t, gl_ScopeSubgroup, T, T, gl_MatrixUseA> a[WM];
+            coopmat<floate4m3_t, gl_ScopeSubgroup, T, T, gl_MatrixUseB> b[WN];
+            for (uint i = 0; i < WM; i++) {
+                coopMatLoad(a[i], as, ((sm * WM + i) * T) * LD + kk, LD, gl_CooperativeMatrixLayoutRowMajor);
+            }
+            for (uint j = 0; j < WN; j++) {
+                coopMatLoad(b[j], bs, ((sn * WN + j) * T) * LD + kk, LD, gl_CooperativeMatrixLayoutColumnMajor);
+            }
+            for (uint i = 0; i < WM; i++) {
+                for (uint j = 0; j < WN; j++) {
+                    acc[i * WN + j] = coopMatMulAdd(a[i], b[j], acc[i * WN + j]);
+                }
+            }
+        }
+    }
+
+    uint lane = gl_SubgroupInvocationID;
+    bool per_channel = p.bn == 1u;
+    for (uint i = 0; i < WM; i++) {
+        for (uint j = 0; j < WN; j++) {
+            uint gm0 = m0 + (sm * WM + i) * T;
+            uint gn0 = n0 + (sn * WN + j) * T;
+            if (gm0 >= p.m || gn0 >= p.n) continue;
+            coopmat<float, gl_ScopeSubgroup, T, T, gl_MatrixUseAccumulator> r = acc[i * WN + j];
+            // Stride 0: column-major, every column reads xscale[gm0 ..]; row-major, every row
+            // reads wscale[gn0 ..].
+            coopmat<float, gl_ScopeSubgroup, T, T, gl_MatrixUseAccumulator> sx;
+            coopMatLoad(sx, xscale, gm0, 0, gl_CooperativeMatrixLayoutColumnMajor);
+            r = r * sx;
+            if (per_channel) {
+                coopmat<float, gl_ScopeSubgroup, T, T, gl_MatrixUseAccumulator> sw;
+                coopMatLoad(sw, wscale, gn0, 0, gl_CooperativeMatrixLayoutRowMajor);
+                r = r * sw;
+            } else {
+                r = r * wscale[0];
+            }
+            if (p.has_bias != 0u) {
+                coopmat<float, gl_ScopeSubgroup, T, T, gl_MatrixUseAccumulator> bt;
+                coopMatLoad(bt, bias, gn0, 0, gl_CooperativeMatrixLayoutRowMajor);
+                r = r + bt;
+            }
+            if (gm0 + T <= p.m) {
+                if (p.accumulate != 0u) {
+                    coopmat<float, gl_ScopeSubgroup, T, T, gl_MatrixUseAccumulator> old;
+                    coopMatLoad(old, y, gm0 * p.ystride + gn0, p.ystride, gl_CooperativeMatrixLayoutRowMajor);
+                    r = r + old;
+                }
+                coopMatStore(r, y, gm0 * p.ystride + gn0, p.ystride, gl_CooperativeMatrixLayoutRowMajor);
+            } else {
+                coopMatStore(r, cs[sg], 0, T, gl_CooperativeMatrixLayoutRowMajor);
+                subgroupMemoryBarrierShared();
+                for (uint e = lane; e < T * T; e += gl_SubgroupSize) {
+                    uint gm = gm0 + e / T;
+                    if (gm < p.m) {
+                        uint yi = gm * p.ystride + gn0 + e % T;
+                        y[yi] = p.accumulate != 0u ? y[yi] + cs[sg][e] : cs[sg][e];
+                    }
+                }
+                subgroupMemoryBarrierShared();
+            }
+        }
+    }
+}

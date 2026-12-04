@@ -42,7 +42,11 @@ pub fn matmul_t(x: &[f32], w: &[f32], m: usize, n: usize, k: usize) -> Vec<f32> 
 /// for `norm_plus_one`.
 pub fn rmsnorm(x: &[f32], w: &[f32], dim: usize, eps: f32) -> Vec<f32> {
     assert_eq!(w.len(), dim);
-    assert!(dim > 0 && x.len().is_multiple_of(dim), "rmsnorm: {} values are not rows of {dim}", x.len());
+    assert!(
+        dim > 0 && x.len().is_multiple_of(dim),
+        "rmsnorm: {} values are not rows of {dim}",
+        x.len()
+    );
     let mut out = Vec::with_capacity(x.len());
     for row in x.chunks(dim) {
         let mean = row.iter().map(|v| v * v).sum::<f32>() / dim as f32;
@@ -59,18 +63,40 @@ pub enum RopeScaling {
     None,
     /// Positions divided by `factor`.
     Linear { factor: f64 },
-    /// YaRN: frequencies between `beta_fast` and `beta_slow` rotations over the original context
+    /// `YaRN`: frequencies between `beta_fast` and `beta_slow` rotations over the original context
     /// blend from extrapolated to interpolated; cos/sin are scaled by `attention_factor`.
-    Yarn { factor: f64, original_max: f64, beta_fast: f64, beta_slow: f64, attention_factor: f64, truncate: bool },
+    Yarn {
+        factor: f64,
+        original_max: f64,
+        beta_fast: f64,
+        beta_slow: f64,
+        attention_factor: f64,
+        truncate: bool,
+    },
     /// Llama 3.1: long wavelengths divided by `factor`, a smooth blend between the two bands.
-    Llama3 { factor: f64, low_freq_factor: f64, high_freq_factor: f64, original_max: f64 },
+    Llama3 {
+        factor: f64,
+        low_freq_factor: f64,
+        high_freq_factor: f64,
+        original_max: f64,
+    },
 }
 
 impl RopeScaling {
-    /// YaRN's default attention factor for `factor` (HF `get_mscale`), optionally the
-    /// DeepSeek ratio of two mscales.
-    pub fn yarn_attention_factor(factor: f64, mscale: Option<f64>, mscale_all_dim: Option<f64>) -> f64 {
-        let get = |m: f64| if factor <= 1.0 { 1.0 } else { 0.1 * m * factor.ln() + 1.0 };
+    /// `YaRN`'s default attention factor for `factor` (HF `get_mscale`), optionally the
+    /// `DeepSeek` ratio of two mscales.
+    pub fn yarn_attention_factor(
+        factor: f64,
+        mscale: Option<f64>,
+        mscale_all_dim: Option<f64>,
+    ) -> f64 {
+        let get = |m: f64| {
+            if factor <= 1.0 {
+                1.0
+            } else {
+                0.1 * m * factor.ln() + 1.0
+            }
+        };
         match (mscale, mscale_all_dim) {
             (Some(m), Some(a)) if m != 0.0 && a != 0.0 => get(m) / get(a),
             _ => get(1.0),
@@ -81,12 +107,24 @@ impl RopeScaling {
     pub fn inv_freq(self, dim: usize, theta: f64) -> (Vec<f64>, f64) {
         let half = dim / 2;
         // HF computes inv_freq in f32; match that.
-        let base: Vec<f64> = (0..half).map(|i| f64::from((1.0 / theta.powf((2 * i) as f64 / dim as f64)) as f32)).collect();
+        let base: Vec<f64> = (0..half)
+            .map(|i| f64::from((1.0 / theta.powf((2 * i) as f64 / dim as f64)) as f32))
+            .collect();
         match self {
             Self::None => (base, 1.0),
             Self::Linear { factor } => (base.iter().map(|f| f / factor).collect(), 1.0),
-            Self::Yarn { factor, original_max, beta_fast, beta_slow, attention_factor, truncate } => {
-                let corr = |rot: f64| (dim as f64 * (original_max / (rot * 2.0 * std::f64::consts::PI)).ln()) / (2.0 * theta.ln());
+            Self::Yarn {
+                factor,
+                original_max,
+                beta_fast,
+                beta_slow,
+                attention_factor,
+                truncate,
+            } => {
+                let corr = |rot: f64| {
+                    (dim as f64 * (original_max / (rot * 2.0 * std::f64::consts::PI)).ln())
+                        / (2.0 * theta.ln())
+                };
                 let (mut low, mut high) = (corr(beta_fast), corr(beta_slow));
                 if truncate {
                     low = low.floor();
@@ -107,7 +145,12 @@ impl RopeScaling {
                     .collect();
                 (freqs, attention_factor)
             }
-            Self::Llama3 { factor, low_freq_factor, high_freq_factor, original_max } => {
+            Self::Llama3 {
+                factor,
+                low_freq_factor,
+                high_freq_factor,
+                original_max,
+            } => {
                 let low_wavelen = original_max / low_freq_factor;
                 let high_wavelen = original_max / high_freq_factor;
                 let freqs = base
@@ -119,7 +162,8 @@ impl RopeScaling {
                         } else if wavelen > low_wavelen {
                             f / factor
                         } else {
-                            let smooth = (original_max / wavelen - low_freq_factor) / (high_freq_factor - low_freq_factor);
+                            let smooth = (original_max / wavelen - low_freq_factor)
+                                / (high_freq_factor - low_freq_factor);
                             (1.0 - smooth) * f / factor + smooth * f
                         }
                     })
@@ -136,7 +180,12 @@ pub fn rope_table(positions: usize, dim: usize, theta: f64) -> Vec<f32> {
 }
 
 /// [`rope_table`] with `rope_scaling`.
-pub fn rope_table_scaled(positions: usize, dim: usize, theta: f64, scaling: RopeScaling) -> Vec<f32> {
+pub fn rope_table_scaled(
+    positions: usize,
+    dim: usize,
+    theta: f64,
+    scaling: RopeScaling,
+) -> Vec<f32> {
     let (inv_freq, attention) = scaling.inv_freq(dim, theta);
     let mut table = Vec::with_capacity(positions * dim);
     for pos in 0..positions {
@@ -151,7 +200,11 @@ pub fn rope_table_scaled(positions: usize, dim: usize, theta: f64, scaling: Rope
 
 /// Rotate-half rotary embedding in place on `x [rows, heads, dim]`.
 pub fn rope(x: &mut [f32], positions: &[u32], heads: usize, dim: usize, table: &[f32]) {
-    assert_eq!(x.len(), positions.len() * heads * dim, "rope: x is not [rows, heads, dim]");
+    assert_eq!(
+        x.len(),
+        positions.len() * heads * dim,
+        "rope: x is not [rows, heads, dim]"
+    );
     let half = dim / 2;
     for (row, &pos) in positions.iter().enumerate() {
         for h in 0..heads {
@@ -212,10 +265,20 @@ fn attention_with(
     scale: f32,
     keys_of: impl Fn(usize) -> usize,
 ) -> Vec<f32> {
-    assert!(hkv > 0 && hq.is_multiple_of(hkv), "attention: {hq} query heads are not groups of {hkv} KV heads");
-    assert_eq!(q.len(), rows * hq * dim, "attention: q is not [rows, hq, dim]");
+    assert!(
+        hkv > 0 && hq.is_multiple_of(hkv),
+        "attention: {hq} query heads are not groups of {hkv} KV heads"
+    );
+    assert_eq!(
+        q.len(),
+        rows * hq * dim,
+        "attention: q is not [rows, hq, dim]"
+    );
     assert_eq!(k.len(), v.len(), "attention: k and v differ in length");
-    assert!(k.len().is_multiple_of(hkv * dim.max(1)), "attention: k is not [positions, hkv, dim]");
+    assert!(
+        k.len().is_multiple_of(hkv * dim.max(1)),
+        "attention: k is not [positions, hkv, dim]"
+    );
     let group = hq / hkv;
     let mut out = vec![0.0f32; rows * hq * dim];
     for r in 0..rows {
@@ -310,7 +373,7 @@ pub fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
         .map(|(x, y)| match (x.is_nan(), y.is_nan()) {
             (true, true) => 0.0,
             (true, false) | (false, true) => f32::INFINITY,
-            _ if x == y => 0.0, // equal infinities
+            _ if x.to_bits() == y.to_bits() => 0.0, // equal infinities
             _ => (x - y).abs(),
         })
         .fold(0.0, f32::max)
@@ -318,14 +381,24 @@ pub fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
 
 /// Layer norm of rows of `dim`: `(x - mean) / sqrt(var + eps) * w + b`.
 pub fn layernorm(x: &[f32], w: &[f32], b: &[f32], dim: usize, eps: f32) -> Vec<f32> {
-    assert!(w.len() == dim && b.len() == dim, "layernorm: weight and bias must have {dim} values");
-    assert!(dim > 0 && x.len().is_multiple_of(dim), "layernorm: {} values are not rows of {dim}", x.len());
+    assert!(
+        w.len() == dim && b.len() == dim,
+        "layernorm: weight and bias must have {dim} values"
+    );
+    assert!(
+        dim > 0 && x.len().is_multiple_of(dim),
+        "layernorm: {} values are not rows of {dim}",
+        x.len()
+    );
     x.chunks(dim)
         .flat_map(|row| {
             let mean = row.iter().sum::<f32>() / dim as f32;
             let var = row.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / dim as f32;
             let scale = 1.0 / (var + eps).sqrt();
-            row.iter().zip(w).zip(b).map(move |((v, w), b)| (v - mean) * scale * w + b)
+            row.iter()
+                .zip(w)
+                .zip(b)
+                .map(move |((v, w), b)| (v - mean) * scale * w + b)
         })
         .collect()
 }
@@ -351,7 +424,9 @@ pub fn erf(x: f64) -> f64 {
             + t * (0.374_091_96
                 + t * (0.096_784_18
                     + t * (-0.186_288_06
-                        + t * (0.278_868_07 + t * (-1.135_203_98 + t * (1.488_515_87 + t * (-0.822_152_23 + t * 0.170_872_77))))))));
+                        + t * (0.278_868_07
+                            + t * (-1.135_203_98
+                                + t * (1.488_515_87 + t * (-0.822_152_23 + t * 0.170_872_77))))))));
     let erfc = t * poly.exp();
     if x >= 0.0 { 1.0 - erfc } else { erfc - 1.0 }
 }

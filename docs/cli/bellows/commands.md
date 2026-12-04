@@ -15,15 +15,17 @@ bellows devices
 
 Lists the Vulkan devices the loader reports, one line each, in the driver's order (the index is what `--device` and `BELLOWS_DEVICE` take). No flags.
 
-Each line: index, name, `discrete` or `other`, the Vulkan API version, device-local memory in GiB, shared memory per workgroup in KiB, and the capabilities bellows checks: push descriptors, f16 arithmetic, int8 arithmetic, 16-bit/8-bit storage, the f16 cooperative-matrix shapes, bf16 cooperative matrices and integer dot products.
+Each line: index, name, `discrete` or `other`, the Vulkan API version, device-local memory in GiB, shared memory per workgroup in KiB, and the capabilities bellows checks: push descriptors, f16 arithmetic, int8 arithmetic, 16-bit/8-bit storage, the f16 cooperative-matrix shapes, the float8 (e4m3) cooperative-matrix shapes, bf16 cooperative matrices and integer dot products.
 
 ```text
 $ bellows devices
-0: AMD Radeon RX 7900 XTX (RADV NAVI31) (discrete, Vulkan 1.4.363, 24.0 GiB, 64 KiB shared, push descriptors: true, f16: true, int8: true, 16/8-bit storage: true/true, f16 matrix shapes: [[16, 16, 16]], bf16: false, int dot: true)
-1: AMD Ryzen 9 9950X 16-Core Processor (RADV RAPHAEL_MENDOCINO) (other, Vulkan 1.4.363, 42.5 GiB, 64 KiB shared, push descriptors: true, f16: true, int8: true, 16/8-bit storage: true/true, f16 matrix shapes: [], bf16: false, int dot: true)
+0: AMD Radeon RX 7900 XTX (RADV NAVI31) (discrete, Vulkan 1.4.363, 24.0 GiB, 64 KiB shared, push descriptors: true, f16: true, int8: true, 16/8-bit storage: true/true, f16 matrix shapes: [[16, 16, 16]], fp8 matrix shapes: [], bf16: false, int dot: true)
+1: AMD Ryzen 9 9950X 16-Core Processor (RADV RAPHAEL_MENDOCINO) (other, Vulkan 1.4.363, 42.5 GiB, 64 KiB shared, push descriptors: true, f16: true, int8: true, 16/8-bit storage: true/true, f16 matrix shapes: [], fp8 matrix shapes: [], bf16: false, int dot: true)
 ```
 
-When no device is named, every command picks the first discrete GPU, else the first integrated GPU, else device 0. Push descriptors are required; the cooperative-matrix GEMM is used when the device has the f16 16x16x16 shape, otherwise matrix products use the matrix-vector kernels only.
+On ossiriand's RDNA4 card the first line reads `0: AMD Radeon AI PRO R9700 (RADV GFX1201) (discrete, Vulkan 1.4.363, 31.9 GiB, 64 KiB shared, ..., f16 matrix shapes: [[16, 16, 16]], fp8 matrix shapes: [[16, 16, 16]], bf16: true, int dot: true)`.
+
+When no device is named, every command picks the first discrete GPU, else the first integrated GPU, else device 0. Push descriptors are required; the cooperative-matrix GEMM is used when the device has the f16 16x16x16 shape, otherwise matrix products use the matrix-vector kernels only. With the fp8 16x16x16 shape (RDNA4), FP8 checkpoints with per-channel or per-tensor scales also quantize their activations to e4m3 and run on the float8 matrix units (`BELLOWS_FP8_ACT=0` turns that off).
 
 ## bellows serve
 
@@ -91,7 +93,9 @@ How these combine is described in [GPU memory and resource guards](../../guides/
 
 | Flag | Type | Default | Meaning |
 |---|---|---|---|
-| `--device <D>` | index or name | the first discrete GPU | A Vulkan device index (see `bellows devices`), or vLLM's `auto`, `cuda`, `rocm`, `gpu` (and `vulkan`) for the default GPU. `cpu` is refused: `bellows runs on a GPU (Vulkan); --device cpu is not supported`. |
+| `--device <D>` | index or name | the first discrete GPU | A Vulkan device index (see `bellows devices`), vLLM's `auto`, `cuda`, `rocm`, `gpu` (and `vulkan`) for the default GPU, or `cpu`. Anything else: `--device <D>: expected a device index, a GPU backend or cpu`. |
+| `--cpu-threads <N>` | `usize` | `VLLM_CPU_OMP_THREADS_BIND`'s count, else one per physical core | Threads of the CPU backend (`--device cpu` only). One per physical core is faster than one per hardware thread. `0` is refused. |
+| `--cpu-kv-cache-space <GiB>` | `f32` | `VLLM_CPU_KVCACHE_SPACE`, else `4` | RAM for the CPU backend's KV cache (bf16). A cache that cannot hold one `--max-model-len` sequence is refused at load with the GiB per 1000 tokens it needs. |
 | `--gpu-priority <P>` | `low`, `medium` (`default`), `high` | `low` | Queue priority against other programs (`VK_KHR/EXT_global_priority`). `low` lets the desktop go first. `high` needs privileges; when the driver refuses, the device is opened without a priority. |
 | `--gpu-timeout <S>` | `u64` seconds | `60` | How long one GPU submission may take before the GPU counts as hung. Then the engine fails all requests and the process exits with code `70`. Must be at least 1. |
 

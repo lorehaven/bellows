@@ -87,10 +87,16 @@ fn pair(a: u32, b: u32) -> Option<u32> {
     if (L_BASE..L_BASE + L_COUNT).contains(&a) && (V_BASE..V_BASE + V_COUNT).contains(&b) {
         return Some(S_BASE + ((a - L_BASE) * V_COUNT + (b - V_BASE)) * T_COUNT);
     }
-    if (S_BASE..S_BASE + S_COUNT).contains(&a) && (a - S_BASE).is_multiple_of(T_COUNT) && (T_BASE + 1..T_BASE + T_COUNT).contains(&b) {
+    if (S_BASE..S_BASE + S_COUNT).contains(&a)
+        && (a - S_BASE).is_multiple_of(T_COUNT)
+        && (T_BASE + 1..T_BASE + T_COUNT).contains(&b)
+    {
         return Some(a + (b - T_BASE));
     }
-    COMPOSE.binary_search_by_key(&(a, b), |&(x, y, _)| (x, y)).ok().map(|i| COMPOSE[i].2)
+    COMPOSE
+        .binary_search_by_key(&(a, b), |&(x, y, _)| (x, y))
+        .ok()
+        .map(|i| COMPOSE[i].2)
 }
 
 /// Canonical composition: each character combines with the last starter unless a character
@@ -133,8 +139,16 @@ mod tests {
         for case in cases {
             let pair = case.as_array().unwrap();
             let (input, want) = (pair[0].as_str().unwrap(), pair[1].as_str().unwrap());
-            assert_eq!(super::nfc(input), want, "{:?}", input.chars().map(|c| c as u32).collect::<Vec<_>>());
+            assert_eq!(
+                super::nfc(input),
+                want,
+                "{:?}",
+                input.chars().map(|c| c as u32).collect::<Vec<_>>()
+            );
         }
-        assert!(matches!(super::nfc("plain ascii ąę"), std::borrow::Cow::Borrowed(_)));
+        assert!(matches!(
+            super::nfc("plain ascii ąę"),
+            std::borrow::Cow::Borrowed(_)
+        ));
     }
 }

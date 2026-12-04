@@ -19,6 +19,8 @@ Decoding (`fp8x4`): the 7 magnitude bits of each byte are placed at f16 bits 13.
 
 Scales: f32 `wscale[(n / bn) * kblocks + (8j) / bk]`, `kblocks = ceil(k / bk)`; a weight is `fp8 * scale`. Per tensor `bn = n, bk = k` (one scale), per output channel `bn = 1, bk = k`, DeepSeek/Qwen-style blocks `bn = bk = 128`. `bk % 8 == 0` so a group of 8 never straddles two scale blocks.
 
+When the scale is constant along `k` (per tensor, or per channel: `bk >= k` and `bn == 1` or `bn >= n`), the matvec and the f16 GEMM do not scale each weight: they decode without the 2^8 (`fp8x4_raw`, or the f16 bits of `fp8x4_half` staged as they are) and multiply each output once by `256 * scale` (`fp8_late_scale`, `fp8_column_scale`). The same weights can also go, unconverted, to the float8 matrix units on RDNA4 with quantized activations ([the float8 path](api-matmul.md#the-float8-path-fp8-weights-on-rdna4)). Block scales vary along `k` and keep the per-weight decode.
+
 ## Unsigned int4 (`WeightFormat::Int4 { group }`, `W_INT4`)
 
 Eight 4-bit values per u32 along `k`: weight `k = 8j + i` is bits `4i .. 4i + 3` of u32 `n * (k / 8) + j`. Size `n * k / 2` bytes.

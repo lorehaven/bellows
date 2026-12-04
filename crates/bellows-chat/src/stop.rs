@@ -1,7 +1,7 @@
-//! OpenAI `stop` strings over streamed text.
+//! `OpenAI` `stop` strings over streamed text.
 
 /// Feeds streamed text and releases it, holding back any tail that could be the start of a
-/// stop string. The stop string itself is not included in the output (OpenAI behaviour).
+/// stop string. The stop string itself is not included in the output (`OpenAI` behaviour).
 #[derive(Debug, Default, Clone)]
 pub struct StopMatcher {
     stops: Vec<String>,
@@ -11,7 +11,11 @@ pub struct StopMatcher {
 
 impl StopMatcher {
     pub fn new(stops: Vec<String>) -> Self {
-        Self { stops: stops.into_iter().filter(|s| !s.is_empty()).collect(), held: String::new(), stopped: false }
+        Self {
+            stops: stops.into_iter().filter(|s| !s.is_empty()).collect(),
+            held: String::new(),
+            stopped: false,
+        }
     }
 
     pub fn stopped(&self) -> bool {
@@ -28,7 +32,12 @@ impl StopMatcher {
         if self.stops.is_empty() {
             return std::mem::take(&mut self.held);
         }
-        if let Some(at) = self.stops.iter().filter_map(|s| self.held.find(s.as_str())).min() {
+        if let Some(at) = self
+            .stops
+            .iter()
+            .filter_map(|s| self.held.find(s.as_str()))
+            .min()
+        {
             self.stopped = true;
             let out = self.held[..at].to_string();
             self.held.clear();
@@ -38,7 +47,11 @@ impl StopMatcher {
         let keep = self
             .stops
             .iter()
-            .flat_map(|s| (1..s.len()).filter(move |&n| s.is_char_boundary(n)).map(move |n| &s[..n]))
+            .flat_map(|s| {
+                (1..s.len())
+                    .filter(move |&n| s.is_char_boundary(n))
+                    .map(move |n| &s[..n])
+            })
             .filter(|prefix| self.held.ends_with(prefix))
             .map(str::len)
             .max()
@@ -51,6 +64,10 @@ impl StopMatcher {
 
     /// The held-back tail at the end of generation.
     pub fn finish(&mut self) -> String {
-        if self.stopped { String::new() } else { std::mem::take(&mut self.held) }
+        if self.stopped {
+            String::new()
+        } else {
+            std::mem::take(&mut self.held)
+        }
     }
 }

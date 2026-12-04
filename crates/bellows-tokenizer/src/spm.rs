@@ -1,5 +1,5 @@
 //! SentencePiece-style tokenizers: spaces become `▁` (by a normaliser or a `Metaspace`
-//! pre-tokenizer), text is normalised by a list of HF normalisers (including SentencePiece's
+//! pre-tokenizer), text is normalised by a list of HF normalisers (including `SentencePiece`'s
 //! precompiled character map), and the model is BPE (Llama 2, Mistral, Bielik) or Unigram
 //! (XLM-RoBERTa, so bge-reranker and multilingual-e5).
 
@@ -40,11 +40,14 @@ enum Norm {
     /// Prepends when the text is not empty (Llama 2 legacy: `▁`).
     Prepend(String),
     Replace(Pattern, String),
-    Strip { left: bool, right: bool },
+    Strip {
+        left: bool,
+        right: bool,
+    },
     Precompiled(Charsmap),
 }
 
-/// The SentencePiece part of a tokenizer: normalisation, splitting and byte fallback.
+/// The `SentencePiece` part of a tokenizer: normalisation, splitting and byte fallback.
 #[derive(Debug, Clone)]
 pub(crate) struct Spm {
     norms: Vec<Norm>,
@@ -66,12 +69,16 @@ pub(crate) struct Spm {
 impl Spm {
     /// Recognises a SentencePiece-style tokenizer: a `Metaspace` pre-tokenizer, or no
     /// pre-tokenizer and a normaliser that replaces spaces. `None`: something else (byte-level).
-    pub fn from_config(root: &Value, model: &Value, ids: &HashMap<String, u32>) -> Result<Option<Self>> {
+    pub fn from_config(
+        root: &Value,
+        model: &Value,
+        ids: &HashMap<String, u32>,
+    ) -> Result<Option<Self>> {
         let pre = flatten(root.get("pre_tokenizer"), "pretokenizers");
         let norm_configs = flatten(root.get("normalizer"), "normalizers");
-        let replaces_space = norm_configs
-            .iter()
-            .any(|n| is(n, "Replace") && n.pointer("/pattern/String").and_then(Value::as_str) == Some(" "));
+        let replaces_space = norm_configs.iter().any(|n| {
+            is(n, "Replace") && n.pointer("/pattern/String").and_then(Value::as_str) == Some(" ")
+        });
         let meta = match pre.as_slice() {
             [] if replaces_space => None,
             [m] if is(m, "Metaspace") => Some(metaspace(m)?),
@@ -81,15 +88,24 @@ impl Spm {
             _ => return Ok(None),
         };
         let norms = norm_configs.iter().map(norm).collect::<Result<Vec<_>>>()?;
-        let space = match (&meta, norm_configs.iter().find(|n| is(n, "Replace") && n.pointer("/pattern/String").and_then(Value::as_str) == Some(" "))) {
+        let space = match (
+            &meta,
+            norm_configs.iter().find(|n| {
+                is(n, "Replace")
+                    && n.pointer("/pattern/String").and_then(Value::as_str) == Some(" ")
+            }),
+        ) {
             (Some(m), _) => m.space,
-            (None, Some(r)) => first_char(r.get("content")).ok_or_else(|| Error("Replace normaliser without content".into()))?,
+            (None, Some(r)) => first_char(r.get("content"))
+                .ok_or_else(|| Error("Replace normaliser without content".into()))?,
             (None, None) => unreachable!("checked above"),
         };
         let bytes = if model.get("byte_fallback").and_then(Value::as_bool) == Some(true) {
             let mut table = [0u32; 256];
             for (b, slot) in table.iter_mut().enumerate() {
-                *slot = *ids.get(&format!("<0x{b:02X}>")).ok_or_else(|| Error(format!("byte_fallback without <0x{b:02X}>")))?;
+                *slot = *ids
+                    .get(&format!("<0x{b:02X}>"))
+                    .ok_or_else(|| Error(format!("byte_fallback without <0x{b:02X}>")))?;
             }
             Some(table)
         } else {
@@ -97,7 +113,10 @@ impl Spm {
         };
         let unk = match model.get("unk_token").and_then(Value::as_str) {
             Some(u) => ids.get(u).copied(),
-            None => model.get("unk_id").and_then(Value::as_u64).map(|i| i as u32),
+            None => model
+                .get("unk_id")
+                .and_then(Value::as_u64)
+                .map(|i| i as u32),
         };
         let decoders = flatten(root.get("decoder"), "decoders");
         let strip_first = decoders.iter().any(|d| {
@@ -114,7 +133,15 @@ impl Spm {
                 inner
             })
         });
-        Ok(Some(Self { norms, meta, space, bytes, unk, strip_first, cut_at_space_runs }))
+        Ok(Some(Self {
+            norms,
+            meta,
+            space,
+            bytes,
+            unk,
+            strip_first,
+            cut_at_space_runs,
+        }))
     }
 
     /// Normalises a text section (`first`: it starts the input) and splits it into the pieces
@@ -136,18 +163,24 @@ impl Spm {
             };
         }
         let split = match &self.meta {
-            None if !self.cut_at_space_runs => return if s.is_empty() { Vec::new() } else { vec![s] },
+            None if !self.cut_at_space_runs => {
+                return if s.is_empty() { Vec::new() } else { vec![s] };
+            }
             None => false,
             Some(m) => {
                 s = s.replace(' ', &m.space.to_string());
-                let prepend = m.prepend == Prepend::Always || (m.prepend == Prepend::First && first);
+                let prepend =
+                    m.prepend == Prepend::Always || (m.prepend == Prepend::First && first);
                 if prepend && !s.is_empty() && !s.starts_with(m.space) {
                     s.insert(0, m.space);
                 }
                 m.split
             }
         };
-        split_pieces(&s, self.space, split).into_iter().map(str::to_string).collect()
+        split_pieces(&s, self.space, split)
+            .into_iter()
+            .map(str::to_string)
+            .collect()
     }
 }
 
@@ -163,7 +196,11 @@ fn first_char(v: Option<&Value>) -> Option<char> {
 fn flatten(v: Option<&Value>, list: &str) -> Vec<Value> {
     match v.filter(|v| !matches!(v, Value::Null)) {
         None => vec![],
-        Some(v) if is(v, "Sequence") => v.get(list).and_then(Value::as_array).cloned().unwrap_or_default(),
+        Some(v) if is(v, "Sequence") => v
+            .get(list)
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default(),
         Some(v) => vec![v.clone()],
     }
 }
@@ -177,7 +214,11 @@ fn metaspace(m: &Value) -> Result<Metaspace> {
         None if m.get("add_prefix_space").and_then(Value::as_bool) == Some(false) => Prepend::Never,
         None => Prepend::Always,
     };
-    let prepend = if m.get("add_prefix_space").and_then(Value::as_bool) == Some(false) { Prepend::Never } else { prepend };
+    let prepend = if m.get("add_prefix_space").and_then(Value::as_bool) == Some(false) {
+        Prepend::Never
+    } else {
+        prepend
+    };
     Ok(Metaspace {
         space: first_char(m.get("replacement")).unwrap_or('▁'),
         prepend,
@@ -186,7 +227,12 @@ fn metaspace(m: &Value) -> Result<Metaspace> {
 }
 
 fn norm(n: &Value) -> Result<Norm> {
-    let text = |k: &str| n.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
+    let text = |k: &str| {
+        n.get(k)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
     match n.get("type").and_then(Value::as_str) {
         Some("Prepend") => Ok(Norm::Prepend(text("prepend"))),
         Some("Replace") => {
@@ -201,10 +247,18 @@ fn norm(n: &Value) -> Result<Norm> {
             Ok(Norm::Replace(pattern, text("content")))
         }
         Some("Strip") => Ok(Norm::Strip {
-            left: n.get("strip_left").and_then(Value::as_bool).unwrap_or(false),
-            right: n.get("strip_right").and_then(Value::as_bool).unwrap_or(false),
+            left: n
+                .get("strip_left")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            right: n
+                .get("strip_right")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
         }),
-        Some("Precompiled") => Ok(Norm::Precompiled(Charsmap::from_base64(&text("precompiled_charsmap"))?)),
+        Some("Precompiled") => Ok(Norm::Precompiled(Charsmap::from_base64(&text(
+            "precompiled_charsmap",
+        ))?)),
         other => err(format!("normaliser {other:?} is not supported yet")),
     }
 }
@@ -255,7 +309,7 @@ fn split_pieces(text: &str, space: char, each: bool) -> Vec<&str> {
 
 // ------------------------------------------------------------------------------- charsmap
 
-/// SentencePiece's precompiled normalisation map (`nmt_nfkc` and friends): a Darts
+/// `SentencePiece`'s precompiled normalisation map (`nmt_nfkc` and friends): a Darts
 /// double-array trie over UTF-8 bytes whose values index NUL-terminated replacement strings.
 /// Applied as HF `tokenizers` does: a grapheme shorter than 6 bytes is looked up whole, other
 /// text character by character; the shortest matching prefix wins.
@@ -267,19 +321,30 @@ pub(crate) struct Charsmap {
 
 impl std::fmt::Debug for Charsmap {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Charsmap").field("trie", &self.trie.len()).field("strings", &self.strings.len()).finish()
+        f.debug_struct("Charsmap")
+            .field("trie", &self.trie.len())
+            .field("strings", &self.strings.len())
+            .finish()
     }
 }
 
 impl Charsmap {
     fn from_base64(text: &str) -> Result<Self> {
         let bytes = base64_decode(text).ok_or_else(|| Error("bad precompiled_charsmap".into()))?;
-        let size = bytes.get(..4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize).unwrap_or(usize::MAX);
+        let size = bytes.get(..4).map_or(usize::MAX, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize);
         if size % 4 != 0 || 4 + size > bytes.len() {
             return err("bad precompiled_charsmap header");
         }
-        let trie = bytes[4..4 + size].as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
-        Ok(Self { trie, strings: bytes[4 + size..].to_vec() })
+        let trie = bytes[4..4 + size]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        Ok(Self {
+            trie,
+            strings: bytes[4 + size..].to_vec(),
+        })
     }
 
     /// The replacement for the shortest prefix of `key` in the map.
@@ -379,7 +444,10 @@ fn base64_decode(text: &str) -> Option<Vec<u8>> {
         b'/' => Some(63),
         _ => None,
     };
-    let clean: Vec<u8> = text.bytes().filter(|&c| c != b'=' && !c.is_ascii_whitespace()).collect();
+    let clean: Vec<u8> = text
+        .bytes()
+        .filter(|&c| c != b'=' && !c.is_ascii_whitespace())
+        .collect();
     let mut out = Vec::with_capacity(clean.len() * 3 / 4);
     for chunk in clean.chunks(4) {
         let mut acc = 0u32;
@@ -410,7 +478,9 @@ pub(crate) struct Unigram {
 
 impl std::fmt::Debug for Unigram {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Unigram").field("pieces", &self.pieces.len()).finish_non_exhaustive()
+        f.debug_struct("Unigram")
+            .field("pieces", &self.pieces.len())
+            .finish_non_exhaustive()
     }
 }
 
@@ -420,24 +490,43 @@ const UNK_PENALTY: f64 = 10.0;
 impl Unigram {
     /// From `model.vocab` (`[[piece, score], ...]`; the index is the id) and `unk_id`.
     pub fn from_config(model: &Value, id_to_token: &mut Vec<String>) -> Result<Self> {
-        let vocab = model.get("vocab").and_then(Value::as_array).ok_or_else(|| Error("no vocab".into()))?;
+        let vocab = model
+            .get("vocab")
+            .and_then(Value::as_array)
+            .ok_or_else(|| Error("no vocab".into()))?;
         let mut pieces = HashMap::with_capacity(vocab.len());
         let mut min_score = f64::INFINITY;
         let mut max_len = 1;
         id_to_token.clear();
         for (id, entry) in vocab.iter().enumerate() {
-            let piece = entry.get(0).and_then(Value::as_str).ok_or_else(|| Error("bad Unigram vocab entry".into()))?;
-            let score = entry.get(1).and_then(Value::as_f64).ok_or_else(|| Error("bad Unigram score".into()))?;
+            let piece = entry
+                .get(0)
+                .and_then(Value::as_str)
+                .ok_or_else(|| Error("bad Unigram vocab entry".into()))?;
+            let score = entry
+                .get(1)
+                .and_then(Value::as_f64)
+                .ok_or_else(|| Error("bad Unigram score".into()))?;
             min_score = min_score.min(score);
             max_len = max_len.max(piece.len());
-            pieces.entry(piece.to_string()).or_insert((id as u32, score));
+            pieces
+                .entry(piece.to_string())
+                .or_insert((id as u32, score));
             id_to_token.push(piece.to_string());
         }
-        let unk = model.get("unk_id").and_then(Value::as_u64).ok_or_else(|| Error("Unigram without unk_id".into()))? as u32;
+        let unk = model
+            .get("unk_id")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| Error("Unigram without unk_id".into()))? as u32;
         if model.get("byte_fallback").and_then(Value::as_bool) == Some(true) {
             return err("Unigram byte_fallback is not supported yet");
         }
-        Ok(Self { pieces, max_len, unk, unk_score: min_score - UNK_PENALTY })
+        Ok(Self {
+            pieces,
+            max_len,
+            unk,
+            unk_score: min_score - UNK_PENALTY,
+        })
     }
 
     pub fn encode(&self, text: &str, out: &mut Vec<u32>) {
@@ -447,7 +536,9 @@ impl Unigram {
         best[0] = Some((0.0, 0, 0));
         let mut starts = text.char_indices().map(|(i, _)| i).peekable();
         while let Some(start) = starts.next() {
-            let Some((here, _, _)) = best[start] else { continue };
+            let Some((here, _, _)) = best[start] else {
+                continue;
+            };
             let char_end = starts.peek().copied().unwrap_or(n);
             let mut single = false;
             let mut end = char_end;
@@ -478,7 +569,9 @@ impl Unigram {
         let mut ids = Vec::new();
         let mut end = n;
         while end > 0 {
-            let Some((_, start, id)) = best[end] else { break };
+            let Some((_, start, id)) = best[end] else {
+                break;
+            };
             if !(id == self.unk && ids.last() == Some(&self.unk)) {
                 ids.push(id);
             }

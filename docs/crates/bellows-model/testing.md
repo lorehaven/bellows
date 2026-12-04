@@ -1,7 +1,7 @@
 ---
 title: Testing
 parent: bellows-model
-nav_order: 16
+nav_order: 17
 ---
 
 ```bash
@@ -27,6 +27,7 @@ Use `--release`: the CPU reference models run a whole forward pass in f32 and ar
 | | `gpu_hybrid_matches_reference` | GPU, same model | two sequences in one pass with state slots `[2, 0]`, then the same prompts in four passes (chunks, a lone chunk, decode) with slots `[3, 1]`: argmax equal and relative difference `< 4e-3`; a batch without state slots is refused |
 | | `too_many_state_slots_are_refused` | GPU, same model | `max_seqs` 100,000 is refused with "the recurrent state of 100000 sequences takes ..." and a `--max-num-seqs` that fits; that value loads |
 | `tests/tiny.rs` | `quantized_formats_dequantize_and_match_the_reference` | GPU (the dequantization checks run without) | a generated 3-layer qwen3 checkpoint (hidden 128, vocab 512) mixing FP8 per-tensor, per-channel and 128 x 128 block scales, compressed-tensors int4 symmetric and asymmetric, and AWQ: every weight dequantizes to exactly the values the test computed when writing it; GPU logits within 5e-3 of the CPU reference, same argmax, 3 prompts |
+| `tests/tiny.rs` | `fp8_activations_stay_close_to_the_reference` | GPU with float8 cooperative matrices (RDNA4; skipped elsewhere) | the same generated checkpoint, loaded with `fp8_activations` on: the prompt rows are quantized to e4m3 before every per-channel or per-tensor FP8 weight. Argmax equal to the CPU reference for 3 prompts and logits within 0.15 relative (0.026-0.072 measured on the R9700): a tiny random model passes every rounding through three layers, so the bound is loose; the GEMM itself is checked exactly in bellows-kernels |
 | | `fp8_kv_cache_stays_close` | GPU | `KvFormat::Fp8`: cosine > 0.999 to the reference, same argmax, whole prompt and 7-row chunks |
 | | `long_passes_are_split_into_submissions` | GPU | a 1,100-row pass through 4 layers (submissions of 3 and 1 layers) within 2e-3 of the reference |
 | | `llama3_rope_and_mistral_window` | GPU | llama with llama3 rope scaling (original context 32, so the prompt reaches the scaled band) and mistral within its 64-token window match the reference within 2e-3; `max_model_len` 128 with the window is refused |

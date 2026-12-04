@@ -45,7 +45,7 @@ cargo build --release
 
 | Crate | What |
 | --- | --- |
-| `bellows-vk` | Vulkan through hand-written FFI behind a safe API. **The only crate with `unsafe`.** |
+| `bellows-vk` | Vulkan through hand-written FFI behind a safe API. **The crate with `unsafe`** (plus one call in `bellows-core`, below). |
 | `bellows-kernels` | GLSL compute kernels, checked-in SPIR-V, typed launchers |
 | `bellows-core` | number formats (bf16, f16, FP8), CPU reference ops |
 | `bellows-tokenizer` | byte-level BPE, SentencePiece BPE and Unigram from `tokenizer.json` or a GGUF file, special tokens |
@@ -78,6 +78,13 @@ scripts/shaders.sh                    # after editing crates/bellows-kernels/gls
 Vulkan is a C API, so `bellows-vk` uses `unsafe` for FFI: `dlopen` of the loader, the entry
 points, and copies into mapped memory. Each block has a `SAFETY:` note
 (`clippy::undocumented_unsafe_blocks` is denied); the contract is in the crate docs; the crate's
-tests run on a real device. Every other crate sets `unsafe_code = "forbid"`.
+tests run on a real device.
+
+`bellows-core` has one more: a single `unsafe` call that enters the AVX-512 BF16 matrix kernels
+of `--device cpu` after a run-time check that the CPU (and OS) support them; without it a CPU
+without the instructions would stop with an illegal instruction. The crate denies
+`unsafe_code` and allows it on that one function; why the call is sound is written next to it
+(`crates/bellows-core/src/cpu_bf16.rs`) and in the crate docs. Every other crate sets
+`unsafe_code = "forbid"`.
 
 The binary must be linked dynamically (it opens `libvulkan` with `dlopen`): the container image (`Dockerfile`) builds it against musl with `-C target-feature=-crt-static` and runs it on Alpine with Mesa's RADV.

@@ -2,7 +2,7 @@
 title: Internals
 parent: bellows-core
 grand_parent: Crates
-nav_order: 4
+nav_order: 5
 ---
 
 Design notes that matter when you compare GPU output with these ops or read checkpoint bytes.

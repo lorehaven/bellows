@@ -1,4 +1,4 @@
-//! OpenAI request fields shared by the endpoints, and error responses.
+//! `OpenAI` request fields shared by the endpoints, and error responses.
 
 use bellows_engine::SamplingParams;
 use quench_http::prelude::*;
@@ -6,7 +6,7 @@ use quench_serde::{Map, Value, json};
 
 use crate::Server;
 
-/// An error response in OpenAI's shape.
+/// An error response in `OpenAI`'s shape.
 #[derive(Debug)]
 pub struct ApiError {
     pub status: u16,
@@ -15,11 +15,17 @@ pub struct ApiError {
 
 impl ApiError {
     pub fn bad(message: impl Into<String>) -> Self {
-        Self { status: 400, message: message.into() }
+        Self {
+            status: 400,
+            message: message.into(),
+        }
     }
 
     pub fn internal(message: impl Into<String>) -> Self {
-        Self { status: 500, message: message.into() }
+        Self {
+            status: 500,
+            message: message.into(),
+        }
     }
 
     /// The status for an engine error: 400 for the request's fault, 500 for a failed forward
@@ -34,10 +40,13 @@ impl ApiError {
 
     /// 503: the server cannot take the request now (queue full, GPU gone).
     pub fn unavailable(message: impl Into<String>) -> Self {
-        Self { status: 503, message: message.into() }
+        Self {
+            status: 503,
+            message: message.into(),
+        }
     }
 
-    /// OpenAI's error type name for the status.
+    /// `OpenAI`'s error type name for the status.
     pub fn kind(&self) -> &'static str {
         match self.status {
             400 | 413 => "BadRequestError",
@@ -61,8 +70,10 @@ impl ApiError {
 }
 
 pub fn json_response(status: u16, value: &Value) -> Response {
-    let status = http::StatusCode::from_u16(status).unwrap_or(http::StatusCode::INTERNAL_SERVER_ERROR);
-    Response::text(status, quench_serde::json::to_string(value)).header("content-type", "application/json")
+    let status =
+        http::StatusCode::from_u16(status).unwrap_or(http::StatusCode::INTERNAL_SERVER_ERROR);
+    Response::text(status, quench_serde::json::to_string(value))
+        .header("content-type", "application/json")
 }
 
 pub type ApiResult<T> = Result<T, ApiError>;
@@ -78,7 +89,10 @@ impl Fields<'_> {
     pub fn f32(&self, key: &str) -> ApiResult<Option<f32>> {
         match self.present(key) {
             None => Ok(None),
-            Some(v) => v.as_f64().map(|x| Some(x as f32)).ok_or_else(|| ApiError::bad(format!("`{key}` must be a number"))),
+            Some(v) => v
+                .as_f64()
+                .map(|x| Some(x as f32))
+                .ok_or_else(|| ApiError::bad(format!("`{key}` must be a number"))),
         }
     }
 
@@ -87,7 +101,11 @@ impl Fields<'_> {
             None => Ok(None),
             Some(v) => v
                 .as_u64()
-                .or_else(|| v.as_f64().filter(|x| *x >= 0.0 && x.fract() == 0.0).map(|x| x as u64))
+                .or_else(|| {
+                    v.as_f64()
+                        .filter(|x| *x >= 0.0 && x.fract() == 0.0)
+                        .map(|x| x as u64)
+                })
                 .map(Some)
                 .ok_or_else(|| ApiError::bad(format!("`{key}` must be a non-negative integer"))),
         }
@@ -97,28 +115,40 @@ impl Fields<'_> {
     pub fn i64(&self, key: &str) -> ApiResult<Option<i64>> {
         match self.present(key) {
             None => Ok(None),
-            Some(v) => v.as_i64().map(Some).ok_or_else(|| ApiError::bad(format!("`{key}` must be an integer"))),
+            Some(v) => v
+                .as_i64()
+                .map(Some)
+                .ok_or_else(|| ApiError::bad(format!("`{key}` must be an integer"))),
         }
     }
 
     pub fn bool(&self, key: &str) -> ApiResult<Option<bool>> {
         match self.present(key) {
             None => Ok(None),
-            Some(v) => v.as_bool().map(Some).ok_or_else(|| ApiError::bad(format!("`{key}` must be a boolean"))),
+            Some(v) => v
+                .as_bool()
+                .map(Some)
+                .ok_or_else(|| ApiError::bad(format!("`{key}` must be a boolean"))),
         }
     }
 
     pub fn str(&self, key: &str) -> ApiResult<Option<&str>> {
         match self.present(key) {
             None => Ok(None),
-            Some(v) => v.as_str().map(Some).ok_or_else(|| ApiError::bad(format!("`{key}` must be a string"))),
+            Some(v) => v
+                .as_str()
+                .map(Some)
+                .ok_or_else(|| ApiError::bad(format!("`{key}` must be a string"))),
         }
     }
 
     pub fn object(&self, key: &str) -> ApiResult<Option<&Map>> {
         match self.present(key) {
             None => Ok(None),
-            Some(v) => v.as_object().map(Some).ok_or_else(|| ApiError::bad(format!("`{key}` must be an object"))),
+            Some(v) => v
+                .as_object()
+                .map(Some)
+                .ok_or_else(|| ApiError::bad(format!("`{key}` must be an object"))),
         }
     }
 
@@ -129,6 +159,7 @@ impl Fields<'_> {
 
 /// The generation fields of chat and completion requests.
 #[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)] // the request's on/off fields
 pub struct Generation {
     /// Preprocessed images of the prompt, in order (chat `image_url` parts).
     pub images: Vec<bellows_model::vision::VisionInput>,
@@ -155,6 +186,7 @@ pub struct Generation {
 pub const MAX_LOGPROBS: usize = 20;
 
 impl Generation {
+    #[allow(clippy::too_many_lines)]
     pub fn parse(server: &Server, body: &Value) -> ApiResult<Self> {
         let f = Fields(body);
         if let Some(model) = f.str("model")?
@@ -201,7 +233,10 @@ impl Generation {
         if params.repetition_penalty <= 0.0 {
             return Err(ApiError::bad("repetition_penalty must be positive"));
         }
-        let max_tokens = f.u64("max_completion_tokens")?.or(f.u64("max_tokens")?).map(|n| n as usize);
+        let max_tokens = f
+            .u64("max_completion_tokens")?
+            .or(f.u64("max_tokens")?)
+            .map(|n| n as usize);
         if max_tokens == Some(0) {
             return Err(ApiError::bad("max_tokens must be at least 1"));
         }
@@ -210,15 +245,27 @@ impl Generation {
             Some(Value::String(s)) => vec![s.clone()],
             Some(Value::Array(list)) => list
                 .iter()
-                .map(|s| s.as_str().map(String::from).ok_or_else(|| ApiError::bad("`stop` must be strings")))
+                .map(|s| {
+                    s.as_str()
+                        .map(String::from)
+                        .ok_or_else(|| ApiError::bad("`stop` must be strings"))
+                })
                 .collect::<ApiResult<_>>()?,
-            Some(_) => return Err(ApiError::bad("`stop` must be a string or a list of strings")),
+            Some(_) => {
+                return Err(ApiError::bad(
+                    "`stop` must be a string or a list of strings",
+                ));
+            }
         };
         let stop_token_ids = match f.get("stop_token_ids") {
             None => Vec::new(),
             Some(Value::Array(list)) => list
                 .iter()
-                .map(|t| t.as_u64().map(|n| n as u32).ok_or_else(|| ApiError::bad("`stop_token_ids` must be integers")))
+                .map(|t| {
+                    t.as_u64()
+                        .map(|n| n as u32)
+                        .ok_or_else(|| ApiError::bad("`stop_token_ids` must be integers"))
+                })
                 .collect::<ApiResult<_>>()?,
             Some(_) => return Err(ApiError::bad("`stop_token_ids` must be a list")),
         };
@@ -236,10 +283,16 @@ impl Generation {
             }
             Some(Value::Bool(true)) => Some(top.unwrap_or(0)),
             Some(v) if v.is_number() => f.u64("logprobs")?.map(|n| n as usize),
-            Some(_) => return Err(ApiError::bad("`logprobs` must be a boolean (chat) or an integer (completions)")),
+            Some(_) => {
+                return Err(ApiError::bad(
+                    "`logprobs` must be a boolean (chat) or an integer (completions)",
+                ));
+            }
         };
         if logprobs.is_some_and(|n| n > MAX_LOGPROBS) {
-            return Err(ApiError::bad(format!("at most {MAX_LOGPROBS} logprobs per token")));
+            return Err(ApiError::bad(format!(
+                "at most {MAX_LOGPROBS} logprobs per token"
+            )));
         }
         let guide = crate::guided::requested(body)?;
         let include_usage = f

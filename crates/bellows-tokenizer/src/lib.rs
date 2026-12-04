@@ -153,12 +153,14 @@ fn byte_chars() -> [char; 256] {
 
 impl Tokenizer {
     pub fn from_file(path: &Path) -> Result<Self> {
-        let text = std::fs::read_to_string(path).map_err(|e| Error(format!("{}: {e}", path.display())))?;
+        let text =
+            std::fs::read_to_string(path).map_err(|e| Error(format!("{}: {e}", path.display())))?;
         Self::from_json(&text)
     }
 
     pub fn from_json(text: &str) -> Result<Self> {
-        let root = quench_serde::json::parse(text).map_err(|e| Error(format!("invalid JSON: {e}")))?;
+        let root =
+            quench_serde::json::parse(text).map_err(|e| Error(format!("invalid JSON: {e}")))?;
         Self::from_value(&root)
     }
 
@@ -166,7 +168,10 @@ impl Tokenizer {
     /// `tokenizer.ggml.model = gpt2`), through the equivalent `tokenizer.json`.
     pub fn from_gguf(v: &GgufVocab<'_>) -> Result<Self> {
         if v.model != "gpt2" {
-            return err(format!("GGUF tokenizer model {} is not supported yet (byte-level BPE only)", v.model));
+            return err(format!(
+                "GGUF tokenizer model {} is not supported yet (byte-level BPE only)",
+                v.model
+            ));
         }
         let pattern = pretok::gguf_pattern(v.pre)
             .ok_or_else(|| Error(format!("GGUF pre-tokenizer {} is not supported yet", v.pre)))?;
@@ -175,13 +180,17 @@ impl Tokenizer {
         for (id, t) in v.tokens.iter().enumerate() {
             match v.types.get(id).copied().unwrap_or(1) {
                 // 3: control (special), 4: user defined; both are matched whole before BPE.
-                ty @ (3 | 4) => added.push(quench_serde::json!({"id": id, "content": t.as_str(), "special": ty == 3})),
+                ty @ (3 | 4) => added.push(
+                    quench_serde::json!({"id": id, "content": t.as_str(), "special": ty == 3}),
+                ),
                 _ => {
                     vocab.insert(t.clone(), Value::from(id as u64));
                 }
             }
         }
-        let add_bos = v.add_bos.unwrap_or_else(|| pretok::gguf_ignores_merges(v.pre));
+        let add_bos = v
+            .add_bos
+            .unwrap_or_else(|| pretok::gguf_ignores_merges(v.pre));
         let post = match (add_bos, v.bos) {
             (true, Some(bos)) => {
                 let name = v.tokens.get(bos as usize).cloned().unwrap_or_default();
@@ -210,17 +219,24 @@ impl Tokenizer {
     }
 
     /// A tokenizer from a parsed `tokenizer.json`.
+    #[allow(clippy::too_many_lines)]
     pub fn from_value(root: &Value) -> Result<Self> {
         let model = root.get("model").ok_or_else(|| Error("no model".into()))?;
         let mut id_to_token = Vec::new();
         let mut token_to_id = HashMap::new();
         let unigram = match model.get("type").and_then(Value::as_str) {
             Some("BPE") => {
-                let vocab = model.get("vocab").and_then(Value::as_object).ok_or_else(|| Error("no vocab".into()))?;
+                let vocab = model
+                    .get("vocab")
+                    .and_then(Value::as_object)
+                    .ok_or_else(|| Error("no vocab".into()))?;
                 id_to_token = vec![String::new(); vocab.len()];
                 token_to_id.reserve(vocab.len());
                 for (token, id) in vocab {
-                    let id = id.as_u64().ok_or_else(|| Error(format!("bad id for {token}")))? as usize;
+                    let id = id
+                        .as_u64()
+                        .ok_or_else(|| Error(format!("bad id for {token}")))?
+                        as usize;
                     if id >= id_to_token.len() {
                         id_to_token.resize(id + 1, String::new());
                     }
@@ -247,25 +263,41 @@ impl Tokenizer {
         };
         for (rank, m) in list.iter().enumerate() {
             let (a, b) = match m {
-                Value::String(s) => s.split_once(' ').ok_or_else(|| Error(format!("bad merge {s}")))?,
+                Value::String(s) => s
+                    .split_once(' ')
+                    .ok_or_else(|| Error(format!("bad merge {s}")))?,
                 Value::Array(pair) if pair.len() == 2 => (
                     pair[0].as_str().unwrap_or_default(),
                     pair[1].as_str().unwrap_or_default(),
                 ),
                 _ => return err("bad merge entry"),
             };
-            let (Some(&ia), Some(&ib), Some(&im)) =
-                (token_to_id.get(a), token_to_id.get(b), token_to_id.get(&format!("{a}{b}")))
-            else {
+            let (Some(&ia), Some(&ib), Some(&im)) = (
+                token_to_id.get(a),
+                token_to_id.get(b),
+                token_to_id.get(&format!("{a}{b}")),
+            ) else {
                 return err(format!("merge {a} {b} refers to unknown tokens"));
             };
             merges.entry((ia, ib)).or_insert((rank as u32, im));
         }
 
         let mut added = Vec::new();
-        for t in root.get("added_tokens").and_then(Value::as_array).into_iter().flatten() {
-            let id = t.get("id").and_then(Value::as_u64).ok_or_else(|| Error("added token without id".into()))? as u32;
-            let content = t.get("content").and_then(Value::as_str).unwrap_or_default().to_string();
+        for t in root
+            .get("added_tokens")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let id = t
+                .get("id")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| Error("added token without id".into()))? as u32;
+            let content = t
+                .get("content")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
             let flag = |k: &str| t.get(k).and_then(Value::as_bool).unwrap_or(false);
             if id as usize >= id_to_token.len() {
                 id_to_token.resize(id as usize + 1, String::new());
@@ -293,7 +325,11 @@ impl Tokenizer {
         }
 
         let byte_to_char = byte_chars();
-        let char_to_byte = byte_to_char.iter().enumerate().map(|(b, c)| (*c, b as u8)).collect();
+        let char_to_byte = byte_to_char
+            .iter()
+            .enumerate()
+            .map(|(b, c)| (*c, b as u8))
+            .collect();
         let char_ids: HashMap<char, u32> = token_to_id
             .iter()
             .filter_map(|(t, id)| {
@@ -308,18 +344,27 @@ impl Tokenizer {
         let mut nfc = false;
         let mode = match Spm::from_config(root, model, &token_to_id)? {
             Some(s) => Mode::Spm(Box::new(s)),
-            None if unigram.is_some() => return err("a Unigram model needs a Metaspace pre-tokenizer"),
+            None if unigram.is_some() => {
+                return err("a Unigram model needs a Metaspace pre-tokenizer");
+            }
             None => {
                 nfc = byte_level_normalizer(root.get("normalizer"))?;
                 // Every byte must have its character token, or input would be dropped.
                 if let Some(b) = (0..256).find(|&b| !char_ids.contains_key(&byte_to_char[b])) {
-                    return err(format!("the vocabulary has no token for byte {b:#04x} ('{}')", byte_to_char[b]));
+                    return err(format!(
+                        "the vocabulary has no token for byte {b:#04x} ('{}')",
+                        byte_to_char[b]
+                    ));
                 }
                 Mode::ByteLevel(Pretokenizer::from_config(root.get("pre_tokenizer"))?)
             }
         };
-        let ignore_merges = model.get("ignore_merges").and_then(Value::as_bool).unwrap_or(false);
-        let whole_words = (ignore_merges && matches!(mode, Mode::ByteLevel(_))).then_some(token_to_id);
+        let ignore_merges = model
+            .get("ignore_merges")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let whole_words =
+            (ignore_merges && matches!(mode, Mode::ByteLevel(_))).then_some(token_to_id);
         Ok(Self {
             id_to_token,
             merges,
@@ -346,19 +391,25 @@ impl Tokenizer {
     }
 
     /// The text of token `id` as stored in the vocabulary (byte-level tokens in GPT-2's
-    /// printable byte characters, SentencePiece tokens with `▁`).
+    /// printable byte characters, `SentencePiece` tokens with `▁`).
     pub fn token(&self, id: u32) -> Option<&str> {
         self.id_to_token.get(id as usize).map(String::as_str)
     }
 
     /// Id of a special added token (`"special": true`) by its text.
     pub fn special(&self, content: &str) -> Option<u32> {
-        self.added.iter().find(|t| t.special && t.content == content).map(|t| t.id)
+        self.added
+            .iter()
+            .find(|t| t.special && t.content == content)
+            .map(|t| t.id)
     }
 
     /// Id of any added token, special or not (Qwen3's `</think>` is not special), by its text.
     pub fn added_token(&self, content: &str) -> Option<u32> {
-        self.added.iter().find(|t| t.content == content).map(|t| t.id)
+        self.added
+            .iter()
+            .find(|t| t.content == content)
+            .map(|t| t.id)
     }
 
     /// Encodes `text`. With `add_special`, the post-processor's tokens are added (for
@@ -367,7 +418,7 @@ impl Tokenizer {
         if !add_special {
             return self.encode_text(text);
         }
-        self.apply(&self.single, &self.encode_text(text), &[])
+        Self::apply(&self.single, &self.encode_text(text), &[])
     }
 
     /// Encodes a text pair with the post-processor's pair template (a cross-encoder's
@@ -377,10 +428,10 @@ impl Tokenizer {
         if self.pair.is_empty() {
             return [a, b].concat();
         }
-        self.apply(&self.pair, &a, &b)
+        Self::apply(&self.pair, &a, &b)
     }
 
-    fn apply(&self, template: &[Part], a: &[u32], b: &[u32]) -> Vec<u32> {
+    fn apply(template: &[Part], a: &[u32], b: &[u32]) -> Vec<u32> {
         if template.is_empty() {
             return a.to_vec();
         }
@@ -406,7 +457,8 @@ impl Tokenizer {
                 && let Some(t) = self.added.iter().find(|t| {
                     text[i..].starts_with(t.content.as_str())
                         && !(t.single_word
-                            && (word(text[..i].chars().next_back()) || word(text[i + t.content.len()..].chars().next())))
+                            && (word(text[..i].chars().next_back())
+                                || word(text[i + t.content.len()..].chars().next())))
                 })
             {
                 let mut cut = i;
@@ -435,10 +487,17 @@ impl Tokenizer {
         }
         match &self.mode {
             Mode::ByteLevel(pretok) => {
-                let text = if self.nfc { nfc::nfc(text) } else { std::borrow::Cow::Borrowed(text) };
+                let text = if self.nfc {
+                    nfc::nfc(text)
+                } else {
+                    std::borrow::Cow::Borrowed(text)
+                };
                 for piece in pretok.split(&text) {
                     if let Some(words) = &self.whole_words {
-                        let word: String = piece.bytes().map(|b| self.byte_to_char[b as usize]).collect();
+                        let word: String = piece
+                            .bytes()
+                            .map(|b| self.byte_to_char[b as usize])
+                            .collect();
                         if let Some(&id) = words.get(&word) {
                             out.push(id);
                             continue;
@@ -494,7 +553,9 @@ impl Tokenizer {
         }
         // Symbol i: ids[i], with neighbours; `usize::MAX` = none. A merged-away symbol is dead.
         let mut prev: Vec<usize> = (0..n).map(|i| i.wrapping_sub(1)).collect();
-        let mut next: Vec<usize> = (1..=n).map(|i| if i == n { usize::MAX } else { i }).collect();
+        let mut next: Vec<usize> = (1..=n)
+            .map(|i| if i == n { usize::MAX } else { i })
+            .collect();
         let mut alive = vec![true; n];
         let mut heap = BinaryHeap::new();
         let push = |heap: &mut BinaryHeap<_>, ids: &[u32], l: usize, r: usize| {
@@ -534,7 +595,7 @@ impl Tokenizer {
     }
 
     /// Decodes ids to text; invalid UTF-8 (a token cut mid-character) becomes U+FFFD. A
-    /// SentencePiece decoder's leading-space strip applies here (to the whole text).
+    /// `SentencePiece` decoder's leading-space strip applies here (to the whole text).
     pub fn decode(&self, ids: &[u32], skip_special: bool) -> String {
         let bytes = self.decode_bytes(ids, skip_special);
         let text = match (&self.mode, bytes.first()) {
@@ -555,9 +616,13 @@ impl Tokenizer {
                 }
                 continue;
             }
-            let Some(token) = self.id_to_token.get(id as usize) else { continue };
+            let Some(token) = self.id_to_token.get(id as usize) else {
+                continue;
+            };
             match &self.mode {
-                Mode::ByteLevel(_) => bytes.extend(token.chars().filter_map(|c| self.char_to_byte.get(&c))),
+                Mode::ByteLevel(_) => {
+                    bytes.extend(token.chars().filter_map(|c| self.char_to_byte.get(&c)));
+                }
                 Mode::Spm(s) => {
                     if let Some(b) = byte_token(token) {
                         bytes.push(b);
@@ -586,11 +651,21 @@ fn byte_token(token: &str) -> Option<u8> {
 
 /// Reads `TemplateProcessing` (possibly inside a `Sequence`) into the single and pair
 /// templates (empty: the text as it is).
-fn post_processor(config: Option<&Value>, ids: &HashMap<String, u32>) -> Result<(Vec<Part>, Vec<Part>)> {
-    let Some(config) = config.filter(|c| !matches!(c, Value::Null)) else { return Ok((vec![], vec![])) };
+fn post_processor(
+    config: Option<&Value>,
+    ids: &HashMap<String, u32>,
+) -> Result<(Vec<Part>, Vec<Part>)> {
+    let Some(config) = config.filter(|c| !matches!(c, Value::Null)) else {
+        return Ok((vec![], vec![]));
+    };
     match config.get("type").and_then(Value::as_str) {
         Some("Sequence") => {
-            for p in config.get("processors").and_then(Value::as_array).into_iter().flatten() {
+            for p in config
+                .get("processors")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
                 let found = post_processor(Some(p), ids)?;
                 if !found.0.is_empty() || !found.1.is_empty() {
                     return Ok(found);
@@ -601,20 +676,34 @@ fn post_processor(config: Option<&Value>, ids: &HashMap<String, u32>) -> Result<
         Some("TemplateProcessing") => {
             let template = |key: &str| -> Result<Vec<Part>> {
                 let mut parts = Vec::new();
-                for part in config.get(key).and_then(Value::as_array).into_iter().flatten() {
+                for part in config
+                    .get(key)
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
                     if let Some(seq) = part.pointer("/Sequence/id").and_then(Value::as_str) {
                         parts.push(if seq == "B" { Part::B } else { Part::A });
-                    } else if let Some(name) = part.pointer("/SpecialToken/id").and_then(Value::as_str) {
+                    } else if let Some(name) =
+                        part.pointer("/SpecialToken/id").and_then(Value::as_str)
+                    {
                         // The template's `special_tokens` map gives the ids (possibly several);
                         // without an entry, the name is the token text.
-                        let listed = config.get("special_tokens").and_then(|m| m.get(name)).and_then(|t| t.get("ids"));
+                        let listed = config
+                            .get("special_tokens")
+                            .and_then(|m| m.get(name))
+                            .and_then(|t| t.get("ids"));
                         if let Some(list) = listed.and_then(Value::as_array) {
                             for v in list {
-                                let id = v.as_u64().ok_or_else(|| Error(format!("bad id for special token {name}")))?;
+                                let id = v.as_u64().ok_or_else(|| {
+                                    Error(format!("bad id for special token {name}"))
+                                })?;
                                 parts.push(Part::Token(id as u32));
                             }
                         } else {
-                            let id = *ids.get(name).ok_or_else(|| Error(format!("unknown special token {name}")))?;
+                            let id = *ids
+                                .get(name)
+                                .ok_or_else(|| Error(format!("unknown special token {name}")))?;
                             parts.push(Part::Token(id));
                         }
                     }
@@ -631,16 +720,25 @@ fn post_processor(config: Option<&Value>, ids: &HashMap<String, u32>) -> Result<
 /// The normaliser of a byte-level tokenizer: none, or `NFC` (alone or in a `Sequence`). Returns
 /// whether NFC applies; anything else would tokenize differently from HF, so it is refused.
 fn byte_level_normalizer(config: Option<&Value>) -> Result<bool> {
-    let Some(config) = config.filter(|c| !matches!(c, Value::Null)) else { return Ok(false) };
+    let Some(config) = config.filter(|c| !matches!(c, Value::Null)) else {
+        return Ok(false);
+    };
     match config.get("type").and_then(Value::as_str) {
         Some("NFC") => Ok(true),
         Some("Sequence") => {
             let mut nfc = false;
-            for n in config.get("normalizers").and_then(Value::as_array).into_iter().flatten() {
+            for n in config
+                .get("normalizers")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
                 nfc |= byte_level_normalizer(Some(n))?;
             }
             Ok(nfc)
         }
-        other => err(format!("normalizer {other:?} is not supported with a byte-level model (NFC is)")),
+        other => err(format!(
+            "normalizer {other:?} is not supported with a byte-level model (NFC is)"
+        )),
     }
 }

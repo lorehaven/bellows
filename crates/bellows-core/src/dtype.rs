@@ -96,7 +96,11 @@ pub fn f32_to_f8e4m3(value: f32) -> u8 {
     let a = f64::from(value.abs()).min(448.0);
     let round_even = |x: f64| {
         let r = x.round();
-        if (x - x.trunc() - 0.5).abs() < f64::EPSILON && r % 2.0 != 0.0 { r - 1.0 } else { r }
+        if (x - x.trunc() - 0.5).abs() < f64::EPSILON && r % 2.0 != 0.0 {
+            r - 1.0
+        } else {
+            r
+        }
     };
     // Subnormals: multiples of 2^-9 below 2^-6.
     if a < 2f64.powi(-6) {
@@ -115,7 +119,13 @@ pub fn f32_to_f8e4m3(value: f32) -> u8 {
 
 /// Converts raw little-endian tensor bytes of `dtype` to f32 (floating types only).
 pub fn to_f32(dtype: DType, bytes: &[u8]) -> Option<Vec<f32>> {
-    let pairs = || bytes.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c));
+    let pairs = || {
+        bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+    };
     Some(match dtype {
         DType::F32 => crate::bytes_f32(bytes),
         DType::BF16 => pairs().map(bf16_to_f32).collect(),

@@ -5,14 +5,14 @@ grand_parent: Crates
 nav_order: 7
 ---
 
-One entry per `glsl/*.comp` (34), grouped by family, with the include files they share. "Bindings" are storage buffers of set 0 in binding order; "push" lists the push-constant fields in order (all 4 bytes); "spec" lists specialization constants by id. "Grid" is the dispatch the launcher records. Types: f32 unless stated; u32 for ids and indices.
+One entry per `glsl/*.comp` (36), grouped by family, with the include files they share. "Bindings" are storage buffers of set 0 in binding order; "push" lists the push-constant fields in order (all 4 bytes); "spec" lists specialization constants by id. "Grid" is the dispatch the launcher records. Types: f32 unless stated; u32 for ids and indices.
 
 ## Shared includes
 
 | File | Content |
 |---|---|
-| `common.glsl` | `bf16_lo`/`bf16_hi` (bf16 pair from a u32, element `2i` low); `fp8x4_raw`/`fp8x4` (four e4m3 bytes to floats exactly, via f16 bit placement; `_raw` omits the 2^8 factor); `fp8_byte`/`pack_fp8x4` (f32 to e4m3, clamped to +-448, round to nearest even through f16); the KV-word macros: `KV_N` (2 for f16, 4 with `KV_FP8`), `KVEC`, `kv_unpack`, `kv_unpack_raw`, `KV_RAW_SCALE` (1 or 256), `KV_GATHER`, `KV_SCATTER` |
-| `weights.glsl` | the weight-format abstraction (see [Internals](internals.md#the-weight-format-abstraction) and [Weight formats](weight-formats.md)) |
+| `common.glsl` | `bf16_lo`/`bf16_hi` (bf16 pair from a u32, element `2i` low); `fp8x4_half` (four e4m3 bytes moved into f16 bits, two `packHalf2x16` words, the values x 2^-8, no conversion); `fp8x4_raw`/`fp8x4` (four e4m3 bytes to floats exactly, via f16 bit placement; `_raw` omits the 2^8 factor); `fp8_byte`/`pack_fp8x4` (f32 to e4m3, clamped to +-448, round to nearest even through f16); the KV-word macros: `KV_N` (2 for f16, 4 with `KV_FP8`), `KVEC`, `kv_unpack`, `kv_unpack_raw`, `KV_RAW_SCALE` (1 or 256), `KV_GATHER`, `KV_SCATTER` |
+| `weights.glsl` | the weight-format abstraction (see [Internals](internals.md#the-weight-format-abstraction) and [Weight formats](weight-formats.md)); for fp8 also `fp8_late_scale()` and `fp8_column_scale(n)`, used by the matvec and the f16 GEMM when the scale is constant along `k` |
 | `matvec.glsl`, `matmul_coop.glsl`, `moe_matvec.glsl` | matmul bodies, included after a `W_*` define |
 | `paged_attention.glsl`, `flash_attention.glsl`, `qkv_rope_store.glsl` | attention bodies, included with or without `KV_FP8` |
 
@@ -37,7 +37,24 @@ The same product with `VK_KHR_cooperative_matrix`: f16 inputs, f32 accumulation,
 * Spec: 0 `WM`, 1 `WN`, 2 `SGM`, 3 `SGN`, 4 `BK`; GGUF: 5 `GGML_TYPE`. Tile `BM = SGM·WM·16` by `BN = SGN·WN·16`; see [GEMM builds](internals.md#gemm-builds-coopshape).
 * Workgroup 256 threads. Shared memory: x slice `[BM][BK]` and W slice `[BN][BK]` as `f16vec4` with a row pitch of `BK / 4 + 2` (padding against bank conflicts), plus one 16x16 f32 staging tile per subgroup for edge tiles. The next K slice is loaded into registers while the current one is multiplied.
 * Output: whole 16x16 tiles are stored directly (bias added by loading a stride-0 row tile, old `y` by loading the tile when accumulating); edge tiles go through shared memory and `y_out` per element.
-* Grid: x·y = `ceil(n / BN)` (spread), z = `ceil(m / BM)`. Requires `k % BK == 0`.
+* FP8 with a scale constant along `k` (`fp8_late_scale()`): the e4m3 bits are staged as f16 bits (`fp8x4_half`) without scaling, and the epilogue multiplies each output column by `fp8_column_scale` (stride-0 load of the scales for per-channel weights).
+* Grid: x·y = `ceil(m / BM) * ceil(n / BN)` (spread), z = 1; tiles numbered in groups of 8 row tiles, row tiles fastest within a group (see [GEMM builds](internals.md#gemm-builds-coopshape)). Requires `k % BK == 0`.
+
+### `quant_fp8` and `matmul_coop_f8`
+
+The float8 path for FP8 weights on devices with e4m3 cooperative matrices (`GL_EXT_float_e4m3`, `VK_EXT_shader_float8`; RDNA4).
+
+`quant_fp8`: dynamic per-row quantization of the activations, what vLLM does for "FP8-dynamic" checkpoints. Row `r` of `x [m, k]` becomes `q[r] = e4m3(x[r] / s[r])`, `s[r] = max |x[r]| / 448` (1 for an all-zero row). Rows `m` up to the grid size (the padding to the GEMM's tile height) get zero bytes and `s = 0`.
+
+* Bindings: 0 `x` (as `vec4`), 1 `q` (bytes read as `uint`), 2 `scales`. Push: `m, k` (8 bytes). Workgroup 256 (max by `subgroupMax` and shared memory). Grid `[fp8_act_rows(m), 1, 1]`. `k % 4 == 0` (the launcher asks `k % 16 == 0`).
+
+`matmul_coop_f8`: `y[m, n] (+)= sx[m] * sw[n] * sum_k q[m, k] * W[n, k] (+ bias[n])`, both operands e4m3, f32 accumulation. The weights reach the matrix unit as stored: no decode, no conversion.
+
+* Bindings: 0 `q`, 1 `W` (both `uvec4`), 2 `y`, 3 `wscale`, 4 `bias` (or `y`), 5 `xscale`. Push: the matmul block (`m, n, k, accumulate, bn, bk, kblocks, has_bias, ystride`).
+* Spec: 0 `WM`, 1 `WN`, 2 `SGM`, 3 `SGN`, 4 `BK` (bytes), 5 `GROUP` (row tiles per group of the tile order, 8). See [Float8 builds](internals.md#float8-builds).
+* Workgroup 256 threads. Shared memory: the q and W slices as `uvec4` arrays with a row pitch of `BK / 16 + 1`, read as e4m3 matrices (`coopMatLoad` offsets and strides count `uvec4`); a quarter of the f16 GEMM's footprint for the same tile. The next slice is fetched into registers while the current one is multiplied. Weight rows past `n` re-read row `n - 1` (never stored); q rows are padded by `quant_fp8`.
+* Epilogue: row scales by a stride-0 column-major load of `xscale`, channel scales by a stride-0 row-major load of `wscale` (or the one per-tensor scale), then bias and the old `y`; edge rows through shared memory.
+* Grid: x·y = `ceil(m / BM) * ceil(n / BN)`, grouped tile order. Requires `n % 16 == 0`, `k % BK == 0`, per-channel (`bn = 1`) or per-tensor (`bn >= n`) scales constant along `k`.
 
 ### `matmul_bf16`
 
@@ -128,7 +145,7 @@ After `conv1d`: each sequence's state becomes its last `K - 1` inputs, updated i
 
 ### `gated_delta`
 
-The gated delta rule (Qwen3.5 linear attention), token by token, gated RMS norm fused. One workgroup per (value head, sequence); thread `j` owns column `j` of the head's state `S [DK, DV]` in registers:
+The gated delta rule (Qwen3.5 linear attention), token by token, gated RMS norm fused. One workgroup of `D x SPLIT` threads per (value head, sequence); thread `(j, part)` owns rows `[part * D / SPLIT, (part + 1) * D / SPLIT)` of column `j` of the head's state `S [DK, DV]` in registers, and the column dot products are summed over the parts in shared memory:
 
 ```text
 S *= exp(g);  delta_j = (v_j - S[:, j] . k) * beta;  S[:, j] += k * delta_j;
@@ -138,7 +155,8 @@ o_j = S[:, j] . q;  out_j = o_j / rms(o) * w_j * silu(z_j)
 with q, k L2-normalised (q also divided by `sqrt(DK)`), `beta = sigmoid(b)`, `g = -exp(A_log) * softplus(a + dt_bias)` (softplus returns `x` above 20). Value head `h` reads key head `h / (nv / nk)`, or `h % nk` with `tiled`.
 
 * Bindings: 0 `conv`, 1 `proj`, 2 `a_log`, 3 `dt_bias`, 4 `norm_w`, 5 `state [slots, nv, DK, DV]`, 6 `seqs [n, 4]`, 7 `out [rows, nv, DV]`.
-* Push: `nk, nv, channels, pstride, z_off, b_off, a_off, eps, tiled` (36 bytes). Spec: 0 `D` (128; also the workgroup size, `DK == DV == D`).
+* Push: `nk, nv, channels, pstride, z_off, b_off, a_off, eps, tiled` (36 bytes). Spec: 0 `D` (128, `DK == DV == D`; the workgroup's x size), 1 `SPLIT` (`DELTA_SPLIT` = 4; its y size).
+* Why the split: a whole column per thread took more than 128 VGPRs, so few waves fitted, and decode (which only streams the state in and out) reached a quarter of the memory bandwidth. With 32 values per thread, batch-64 decode of Qwen3.5-9B on the R9700 went from 962 to 1127 tok/s; `SPLIT = 8` measured slower (1.02 against 0.80 ms per call).
 * A sequence whose first position is 0 starts from `S = 0`; the state is written back after its last token. Grid `[nv, n, 1]`.
 
 ## Elementwise and normalisation

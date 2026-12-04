@@ -22,10 +22,15 @@ pub fn split(text: &str, starts_inside: bool) -> (Option<String>, String) {
     match body.find(CLOSE) {
         Some(end) => (
             Some(body[..end].trim_matches('\n').to_string()),
-            body[end + CLOSE.len()..].trim_start_matches('\n').to_string(),
+            body[end + CLOSE.len()..]
+                .trim_start_matches('\n')
+                .to_string(),
         ),
         // Cut off while still thinking.
-        None => (Some(body.trim_start_matches('\n').to_string()), String::new()),
+        None => (
+            Some(body.trim_start_matches('\n').to_string()),
+            String::new(),
+        ),
     }
 }
 
@@ -106,15 +111,21 @@ impl ReasoningStream {
                     }
                     if let Some(end) = self.held.find(CLOSE) {
                         // Newlines before `</think>` are the template's, as in `split`.
-                        out.reasoning.push_str(self.held[..end].trim_end_matches('\n'));
+                        out.reasoning
+                            .push_str(self.held[..end].trim_end_matches('\n'));
                         self.held.drain(..end + CLOSE.len());
                         self.state = State::Content;
                         self.after_close = true;
                         continue;
                     }
                     // Hold a possible start of `</think>`, and the newlines before it.
-                    let keep = (1..CLOSE.len()).rev().find(|&n| self.held.ends_with(&CLOSE[..n])).unwrap_or(0);
-                    let cut = self.held[..self.held.len() - keep].trim_end_matches('\n').len();
+                    let keep = (1..CLOSE.len())
+                        .rev()
+                        .find(|&n| self.held.ends_with(&CLOSE[..n]))
+                        .unwrap_or(0);
+                    let cut = self.held[..self.held.len() - keep]
+                        .trim_end_matches('\n')
+                        .len();
                     out.reasoning.push_str(&self.held[..cut]);
                     self.held.drain(..cut);
                     return out;
@@ -140,12 +151,23 @@ impl ReasoningStream {
     pub fn finish(&mut self) -> Delta {
         let rest = std::mem::take(&mut self.held);
         match self.state {
-            State::Reasoning => Delta { reasoning: rest, content: String::new() },
+            State::Reasoning => Delta {
+                reasoning: rest,
+                content: String::new(),
+            },
             // Cut off while still thinking (as `split`: leading newlines dropped).
-            State::Start if self.starts_inside => {
-                Delta { reasoning: rest.trim_start().trim_start_matches(OPEN).trim_start_matches('\n').to_string(), content: String::new() }
-            }
-            State::Start | State::Content => Delta { reasoning: String::new(), content: rest },
+            State::Start if self.starts_inside => Delta {
+                reasoning: rest
+                    .trim_start()
+                    .trim_start_matches(OPEN)
+                    .trim_start_matches('\n')
+                    .to_string(),
+                content: String::new(),
+            },
+            State::Start | State::Content => Delta {
+                reasoning: String::new(),
+                content: rest,
+            },
         }
     }
 }

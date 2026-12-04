@@ -5,7 +5,7 @@
 //! llama3 rope scaling, and Mistral's sliding-window limit. Needs a GPU; skipped with
 //! `BELLOWS_SKIP_GPU=1` (the dequantization checks still run).
 
-use bellows_core::dtype::{f32_to_bf16, f32_to_f8e4m3, f8e4m3_to_f32};
+use bellows_core::dtype::{f8e4m3_to_f32, f32_to_bf16, f32_to_f8e4m3};
 use bellows_core::ops;
 use bellows_model::dense::{Batch, DenseModel, KvFormat, ModelOptions, Output, Row};
 use bellows_model::reference::ReferenceModel;
@@ -76,21 +76,29 @@ fn i32_bytes(v: &[u32]) -> Vec<u8> {
 
 impl Writer {
     fn new(seed: u64) -> Self {
-        Self { rng: Rng(seed), tensors: Vec::new(), expected: HashMap::new() }
+        Self {
+            rng: Rng(seed),
+            tensors: Vec::new(),
+            expected: HashMap::new(),
+        }
     }
 
     fn put(&mut self, name: &str, dtype: &'static str, shape: &[usize], bytes: Vec<u8>) {
-        self.tensors.push((name.to_string(), dtype, shape.to_vec(), bytes));
+        self.tensors
+            .push((name.to_string(), dtype, shape.to_vec(), bytes));
     }
 
     /// A bf16 tensor of uniform values (norm weights: around 1).
     fn bf16(&mut self, name: &str, shape: &[usize], center: f32, a: f32) {
         let n: usize = shape.iter().product();
-        let v: Vec<u8> = (0..n).flat_map(|_| f32_to_bf16(center + self.rng.uniform(a)).to_le_bytes()).collect();
+        let v: Vec<u8> = (0..n)
+            .flat_map(|_| f32_to_bf16(center + self.rng.uniform(a)).to_le_bytes())
+            .collect();
         self.put(name, "BF16", shape, v);
     }
 
     /// A linear weight `[n, k]` (`name` ends in `.weight`) in `format`.
+    #[allow(clippy::too_many_lines)]
     fn linear(&mut self, name: &str, n: usize, k: usize, format: Format) {
         let a = 1.5 / (k as f32).sqrt();
         let mut want = vec![0.0f32; n * k];
@@ -112,7 +120,9 @@ impl Writer {
                     _ => (128, 128),
                 };
                 let (gn, gk) = (n.div_ceil(bn), k.div_ceil(bk));
-                let scales: Vec<f32> = (0..gn * gk).map(|i| a / 200.0 * (1.0 + (i % 3) as f32)).collect();
+                let scales: Vec<f32> = (0..gn * gk)
+                    .map(|i| a / 200.0 * (1.0 + (i % 3) as f32))
+                    .collect();
                 let mut bytes = Vec::with_capacity(n * k);
                 for r in 0..n {
                     for c in 0..k {
@@ -132,8 +142,18 @@ impl Writer {
             }
             Format::Int4Sym | Format::Int4Asym => {
                 let groups = k / 32;
-                let scales: Vec<f32> = (0..n * groups).map(|i| a / 6.0 * (1.0 + (i % 4) as f32 / 4.0)).collect();
-                let zeros: Vec<u32> = (0..n * groups).map(|_| if format == Format::Int4Sym { 8 } else { self.rng.nibble() }).collect();
+                let scales: Vec<f32> = (0..n * groups)
+                    .map(|i| a / 6.0 * (1.0 + (i % 4) as f32 / 4.0))
+                    .collect();
+                let zeros: Vec<u32> = (0..n * groups)
+                    .map(|_| {
+                        if format == Format::Int4Sym {
+                            8
+                        } else {
+                            self.rng.nibble()
+                        }
+                    })
+                    .collect();
                 let mut packed = vec![0u32; n * k / 8];
                 for r in 0..n {
                     for c in 0..k {
@@ -143,8 +163,18 @@ impl Writer {
                         want[r * k + c] = (q as f32 - zeros[g] as f32) * scales[g];
                     }
                 }
-                self.put(&format!("{name}_packed"), "I32", &[n, k / 8], i32_bytes(&packed));
-                self.put(&format!("{name}_scale"), "F32", &[n, groups], f32_bytes(&scales));
+                self.put(
+                    &format!("{name}_packed"),
+                    "I32",
+                    &[n, k / 8],
+                    i32_bytes(&packed),
+                );
+                self.put(
+                    &format!("{name}_scale"),
+                    "F32",
+                    &[n, groups],
+                    f32_bytes(&scales),
+                );
                 if format == Format::Int4Asym {
                     // Packed along n: word (r / 8, g), nibble r % 8.
                     let mut zp = vec![0u32; n.div_ceil(8) * groups];
@@ -153,7 +183,12 @@ impl Writer {
                             zp[(r / 8) * groups + g] |= zeros[r * groups + g] << (4 * (r % 8));
                         }
                     }
-                    self.put(&format!("{name}_zero_point"), "I32", &[n.div_ceil(8), groups], i32_bytes(&zp));
+                    self.put(
+                        &format!("{name}_zero_point"),
+                        "I32",
+                        &[n.div_ceil(8), groups],
+                        i32_bytes(&zp),
+                    );
                 }
             }
             Format::Awq => {
@@ -161,7 +196,9 @@ impl Writer {
                 const ORDER: [usize; 8] = [0, 2, 4, 6, 1, 3, 5, 7];
                 let prefix = name.strip_suffix(".weight").unwrap();
                 let groups = k / 32;
-                let scales: Vec<f32> = (0..groups * n).map(|i| a / 6.0 * (1.0 + (i % 5) as f32 / 5.0)).collect();
+                let scales: Vec<f32> = (0..groups * n)
+                    .map(|i| a / 6.0 * (1.0 + (i % 5) as f32 / 5.0))
+                    .collect();
                 let zeros: Vec<u32> = (0..groups * n).map(|_| self.rng.nibble()).collect();
                 let mut qweight = vec![0u32; k * n / 8];
                 let mut qzeros = vec![0u32; groups * n / 8];
@@ -178,13 +215,29 @@ impl Writer {
                             let q = self.rng.nibble();
                             qweight[kk * (n / 8) + c] |= q << (4 * i);
                             let (row, g) = (8 * c + col, kk / 32);
-                            want[row * k + kk] = (q as f32 - zeros[g * n + row] as f32) * scales[g * n + row];
+                            want[row * k + kk] =
+                                (q as f32 - zeros[g * n + row] as f32) * scales[g * n + row];
                         }
                     }
                 }
-                self.put(&format!("{prefix}.qweight"), "I32", &[k, n / 8], i32_bytes(&qweight));
-                self.put(&format!("{prefix}.qzeros"), "I32", &[groups, n / 8], i32_bytes(&qzeros));
-                self.put(&format!("{prefix}.scales"), "F32", &[groups, n], f32_bytes(&scales));
+                self.put(
+                    &format!("{prefix}.qweight"),
+                    "I32",
+                    &[k, n / 8],
+                    i32_bytes(&qweight),
+                );
+                self.put(
+                    &format!("{prefix}.qzeros"),
+                    "I32",
+                    &[groups, n / 8],
+                    i32_bytes(&qzeros),
+                );
+                self.put(
+                    &format!("{prefix}.scales"),
+                    "F32",
+                    &[groups, n],
+                    f32_bytes(&scales),
+                );
             }
         }
         self.expected.insert(name.to_string(), want);
@@ -224,20 +277,58 @@ struct Spec {
 }
 
 fn build(name: &str, spec: &Spec) -> (PathBuf, HashMap<String, Vec<f32>>) {
-    let mut w = Writer::new(name.bytes().fold(7u64, |h, b| h.wrapping_mul(31).wrapping_add(u64::from(b))));
+    let mut w = Writer::new(
+        name.bytes()
+            .fold(7u64, |h, b| h.wrapping_mul(31).wrapping_add(u64::from(b))),
+    );
     let qk_norm = spec.model_type == "qwen3";
     w.bf16("model.embed_tokens.weight", &[VOCAB, HIDDEN], 0.0, 1.0);
     for (l, f) in spec.formats.iter().enumerate() {
         let p = format!("model.layers.{l}.");
         w.bf16(&format!("{p}input_layernorm.weight"), &[HIDDEN], 1.0, 0.2);
-        w.bf16(&format!("{p}post_attention_layernorm.weight"), &[HIDDEN], 1.0, 0.2);
-        w.linear(&format!("{p}self_attn.q_proj.weight"), HEADS * HEAD_DIM, HIDDEN, f[0]);
-        w.linear(&format!("{p}self_attn.k_proj.weight"), KV_HEADS * HEAD_DIM, HIDDEN, f[0]);
-        w.linear(&format!("{p}self_attn.v_proj.weight"), KV_HEADS * HEAD_DIM, HIDDEN, f[0]);
-        w.linear(&format!("{p}self_attn.o_proj.weight"), HIDDEN, HEADS * HEAD_DIM, f[1]);
+        w.bf16(
+            &format!("{p}post_attention_layernorm.weight"),
+            &[HIDDEN],
+            1.0,
+            0.2,
+        );
+        w.linear(
+            &format!("{p}self_attn.q_proj.weight"),
+            HEADS * HEAD_DIM,
+            HIDDEN,
+            f[0],
+        );
+        w.linear(
+            &format!("{p}self_attn.k_proj.weight"),
+            KV_HEADS * HEAD_DIM,
+            HIDDEN,
+            f[0],
+        );
+        w.linear(
+            &format!("{p}self_attn.v_proj.weight"),
+            KV_HEADS * HEAD_DIM,
+            HIDDEN,
+            f[0],
+        );
+        w.linear(
+            &format!("{p}self_attn.o_proj.weight"),
+            HIDDEN,
+            HEADS * HEAD_DIM,
+            f[1],
+        );
         if qk_norm {
-            w.bf16(&format!("{p}self_attn.q_norm.weight"), &[HEAD_DIM], 1.0, 0.2);
-            w.bf16(&format!("{p}self_attn.k_norm.weight"), &[HEAD_DIM], 1.0, 0.2);
+            w.bf16(
+                &format!("{p}self_attn.q_norm.weight"),
+                &[HEAD_DIM],
+                1.0,
+                0.2,
+            );
+            w.bf16(
+                &format!("{p}self_attn.k_norm.weight"),
+                &[HEAD_DIM],
+                1.0,
+                0.2,
+            );
         }
         w.linear(&format!("{p}mlp.gate_proj.weight"), INTER, HIDDEN, f[2]);
         w.linear(&format!("{p}mlp.up_proj.weight"), INTER, HIDDEN, f[2]);
@@ -264,7 +355,9 @@ fn gpu() -> Option<Context> {
 }
 
 fn prompt(len: usize, seed: u32) -> Vec<u32> {
-    (0..len as u32).map(|i| (i * 37 + seed * 101 + 5) % VOCAB as u32).collect()
+    (0..len as u32)
+        .map(|i| (i * 37 + seed * 101 + 5) % VOCAB as u32)
+        .collect()
 }
 
 fn rel_diff(a: &[f32], b: &[f32]) -> f32 {
@@ -277,27 +370,48 @@ fn gpu_logits(model: &DenseModel, tokens: &[u32], chunk: usize) -> Vec<f32> {
     let mut logits = Vec::new();
     for from in (0..tokens.len()).step_by(chunk) {
         let to = (from + chunk).min(tokens.len());
-        let rows = (from..to).map(|p| Row { token: tokens[p], position: p as u32, seq: 0 }).collect();
-        let outputs = if to == tokens.len() { vec![((to - from - 1) as u32, Output::Logits)] } else { vec![] };
+        let rows = (from..to)
+            .map(|p| Row {
+                token: tokens[p],
+                position: p as u32,
+                seq: 0,
+            })
+            .collect();
+        let outputs = if to == tokens.len() {
+            vec![((to - from - 1) as u32, Output::Logits)]
+        } else {
+            vec![]
+        };
         // Hybrid models carry the recurrent state in slot 0 (position 0 starts it afresh).
         let states = if model.recurrent() { vec![0] } else { vec![] };
-        let batch = Batch { rows, tables: vec![table.clone()], outputs, states, ..Batch::default() };
+        let batch = Batch {
+            rows,
+            tables: vec![table.clone()],
+            outputs,
+            states,
+            ..Batch::default()
+        };
         logits = model.forward(&batch).unwrap().logits;
     }
     logits
 }
 
 fn options(max_len: u32, rows: u32) -> ModelOptions {
-    ModelOptions { max_model_len: max_len, max_batch_tokens: rows, max_seqs: 2, block_size: 16, kv_blocks: Some(max_len.div_ceil(16) + 8), ..ModelOptions::default() }
+    ModelOptions {
+        max_model_len: max_len,
+        max_batch_tokens: rows,
+        max_seqs: 2,
+        block_size: 16,
+        kv_blocks: Some(max_len.div_ceil(16) + 8),
+        ..ModelOptions::default()
+    }
 }
 
-/// Every format dequantizes to the values written (exactly: the test computes them in f32 the
-/// way the format defines them), and the GPU agrees with the CPU reference on a model that
-/// mixes them all.
-#[test]
-fn quantized_formats_dequantize_and_match_the_reference() {
+/// The mixed-format model of the test below: every layer mixes FP8 (per channel, per tensor,
+/// 128 x 128 blocks), 4-bit (GPTQ symmetric and asymmetric, AWQ) and bf16 weights.
+fn quantized_spec() -> Spec {
     use Format::*;
-    let spec = Spec {
+    Spec {
         model_type: "qwen3",
         layers: 3,
         formats: vec![
@@ -306,27 +420,70 @@ fn quantized_formats_dequantize_and_match_the_reference() {
             [Bf16, Fp8Block, Int4Sym, Awq],
         ],
         extra: r#", "quantization_config": {"weight_block_size": [128, 128]}"#,
-    };
-    let (dir, expected) = build("tiny_quant", &spec);
+    }
+}
+
+/// Every format dequantizes to the values written (exactly: the test computes them in f32 the
+/// way the format defines them), and the GPU agrees with the CPU reference on a model that
+/// mixes them all. With unquantized activations: the float8 path has its own test below.
+#[test]
+fn quantized_formats_dequantize_and_match_the_reference() {
+    let (dir, expected) = build("tiny_quant", &quantized_spec());
     let ckpt = Checkpoint::open(&dir).unwrap();
     for (name, want) in &expected {
         let linear = ckpt.linear(name).unwrap();
         let got = linear.to_f32().unwrap();
         assert_eq!(got.len(), want.len(), "{name}");
-        let bad = got.iter().zip(want).position(|(g, w)| g.to_bits() != w.to_bits());
-        assert!(bad.is_none(), "{name}: element {} is {} not {}", bad.unwrap(), got[bad.unwrap()], want[bad.unwrap()]);
+        let bad = got
+            .iter()
+            .zip(want)
+            .position(|(g, w)| g.to_bits() != w.to_bits());
+        assert!(
+            bad.is_none(),
+            "{name}: element {} is {} not {}",
+            bad.unwrap(),
+            got[bad.unwrap()],
+            want[bad.unwrap()]
+        );
         // The CPU reference reads the same values.
-        assert_eq!(&ckpt.f32(name).unwrap(), want, "{name} through Checkpoint::f32");
+        assert_eq!(
+            &ckpt.f32(name).unwrap(),
+            want,
+            "{name} through Checkpoint::f32"
+        );
     }
     let format = |n: &str| ckpt.linear(n).unwrap().format;
-    assert_eq!(format("model.layers.0.mlp.gate_proj.weight"), LinearFormat::Fp8 { bn: 128, bk: 128 });
-    assert_eq!(format("model.layers.0.self_attn.q_proj.weight"), LinearFormat::Fp8 { bn: 1, bk: HIDDEN });
-    assert_eq!(format("model.layers.0.self_attn.o_proj.weight"), LinearFormat::Fp8 { bn: HIDDEN, bk: HEADS * HEAD_DIM });
-    assert_eq!(format("model.layers.1.mlp.gate_proj.weight"), LinearFormat::Int4 { group: 32 });
+    assert_eq!(
+        format("model.layers.0.mlp.gate_proj.weight"),
+        LinearFormat::Fp8 { bn: 128, bk: 128 }
+    );
+    assert_eq!(
+        format("model.layers.0.self_attn.q_proj.weight"),
+        LinearFormat::Fp8 { bn: 1, bk: HIDDEN }
+    );
+    assert_eq!(
+        format("model.layers.0.self_attn.o_proj.weight"),
+        LinearFormat::Fp8 {
+            bn: HIDDEN,
+            bk: HEADS * HEAD_DIM
+        }
+    );
+    assert_eq!(
+        format("model.layers.1.mlp.gate_proj.weight"),
+        LinearFormat::Int4 { group: 32 }
+    );
 
     let Some(ctx) = gpu() else { return };
     let reference = ReferenceModel::load(&dir).unwrap();
-    let model = DenseModel::load(&ctx, &dir, options(64, 64)).unwrap();
+    let model = DenseModel::load(
+        &ctx,
+        &dir,
+        ModelOptions {
+            fp8_activations: false,
+            ..options(64, 64)
+        },
+    )
+    .unwrap();
     for seed in 0..3 {
         let p = prompt(23, seed);
         let want = reference.forward(&p).unwrap().logits;
@@ -337,15 +494,53 @@ fn quantized_formats_dequantize_and_match_the_reference() {
     }
 }
 
+/// FP8 activations (`ModelOptions::fp8_activations`, on devices with float8 matrices): the
+/// prompt's rows quantized to e4m3 before every per-channel or per-tensor FP8 weight. A tiny
+/// random model is the hard case (no outlier structure, every error passed on through three
+/// layers), so the bound is loose; the GEMM itself is checked exactly in bellows-kernels.
+#[test]
+fn fp8_activations_stay_close_to_the_reference() {
+    let (dir, _) = build("tiny_quant_fp8act", &quantized_spec());
+    let Some(ctx) = gpu() else { return };
+    if !ctx.info().coop_fp8.contains(&[16, 16, 16]) {
+        eprintln!("skipped: no float8 cooperative matrices");
+        return;
+    }
+    let reference = ReferenceModel::load(&dir).unwrap();
+    let model = DenseModel::load(&ctx, &dir, options(64, 64)).unwrap();
+    for seed in 0..3 {
+        let p = prompt(23, seed);
+        let want = reference.forward(&p).unwrap().logits;
+        let got = gpu_logits(&model, &p, 64);
+        let d = rel_diff(&got, &want);
+        eprintln!("seed {seed}: logits relative difference {d}");
+        assert_eq!(ops::argmax(&got), ops::argmax(&want), "seed {seed}");
+        assert!(d < 0.15, "seed {seed}: logits relative difference {d}");
+    }
+}
+
 /// `--kv-cache-dtype fp8`: the KV cache stored as e4m3 stays close to the f32 reference (no
 /// per-tensor scales, as vLLM's default), also when the prompt is fed in chunks.
 #[test]
 fn fp8_kv_cache_stays_close() {
-    let spec = Spec { model_type: "qwen3", layers: 2, formats: vec![[Format::Bf16; 4]; 2], extra: "" };
+    let spec = Spec {
+        model_type: "qwen3",
+        layers: 2,
+        formats: vec![[Format::Bf16; 4]; 2],
+        extra: "",
+    };
     let (dir, _) = build("tiny_kv", &spec);
     let Some(ctx) = gpu() else { return };
     let reference = ReferenceModel::load(&dir).unwrap();
-    let model = DenseModel::load(&ctx, &dir, ModelOptions { kv: KvFormat::Fp8, ..options(64, 64) }).unwrap();
+    let model = DenseModel::load(
+        &ctx,
+        &dir,
+        ModelOptions {
+            kv: KvFormat::Fp8,
+            ..options(64, 64)
+        },
+    )
+    .unwrap();
     let p = prompt(40, 4);
     let want = reference.forward(&p).unwrap().logits;
     for chunk in [64, 7] {
@@ -360,7 +555,12 @@ fn fp8_kv_cache_stays_close() {
 /// rows x layers each); the result equals the reference.
 #[test]
 fn long_passes_are_split_into_submissions() {
-    let spec = Spec { model_type: "llama", layers: 4, formats: vec![[Format::Bf16; 4]; 4], extra: "" };
+    let spec = Spec {
+        model_type: "llama",
+        layers: 4,
+        formats: vec![[Format::Bf16; 4]; 4],
+        extra: "",
+    };
     let (dir, _) = build("tiny_split", &spec);
     let Some(ctx) = gpu() else { return };
     let reference = ReferenceModel::load(&dir).unwrap();
@@ -384,7 +584,12 @@ fn llama3_rope_and_mistral_window() {
         formats: vec![[Format::Bf16; 4]; 2],
         extra: r#", "rope_scaling": {"rope_type": "llama3", "factor": 8.0, "low_freq_factor": 1.0, "high_freq_factor": 4.0, "original_max_position_embeddings": 32}"#,
     };
-    let mistral = Spec { model_type: "mistral", layers: 2, formats: vec![[Format::Bf16; 4]; 2], extra: r#", "sliding_window": 64"# };
+    let mistral = Spec {
+        model_type: "mistral",
+        layers: 2,
+        formats: vec![[Format::Bf16; 4]; 2],
+        extra: r#", "sliding_window": 64"#,
+    };
     let (llama_dir, _) = build("tiny_llama3", &llama);
     let (mistral_dir, _) = build("tiny_mistral", &mistral);
     let Some(ctx) = gpu() else { return };
@@ -396,10 +601,19 @@ fn llama3_rope_and_mistral_window() {
         let got = gpu_logits(&model, &p, 64);
         assert_eq!(ops::argmax(&got), ops::argmax(&want), "{}", dir.display());
         let d = rel_diff(&got, &want);
-        assert!(d < 2e-3, "{}: logits relative difference {d}", dir.display());
+        assert!(
+            d < 2e-3,
+            "{}: logits relative difference {d}",
+            dir.display()
+        );
     }
-    let refused = DenseModel::load(&ctx, &mistral_dir, options(128, 64)).err().unwrap();
-    assert!(refused.to_string().contains("sees 64 tokens back"), "{refused}");
+    let refused = DenseModel::load(&ctx, &mistral_dir, options(128, 64))
+        .err()
+        .unwrap();
+    assert!(
+        refused.to_string().contains("sees 64 tokens back"),
+        "{refused}"
+    );
 }
 
 /// A GGUF tensor: name, ggml type id, ggml dims (innermost first), bytes.
@@ -427,7 +641,10 @@ fn gguf_bytes(arch: &str, layers: usize, extra: &[(&str, u32)], tensors: &[GgufT
     .map(|(k, v)| (format!("{arch}.{k}"), *v))
     .collect();
     u32s.push(("tokenizer.ggml.eos_token_id".into(), 0));
-    let f32s = [(format!("{arch}.rope.freq_base"), 10_000.0f32), (format!("{arch}.attention.layer_norm_rms_epsilon"), 1e-6)];
+    let f32s = [
+        (format!("{arch}.rope.freq_base"), 10_000.0f32),
+        (format!("{arch}.attention.layer_norm_rms_epsilon"), 1e-6),
+    ];
     f.extend((tensors.len() as u64).to_le_bytes());
     f.extend(((1 + u32s.len() + f32s.len()) as u64).to_le_bytes());
     string(&mut f, "general.architecture");
@@ -469,11 +686,17 @@ fn gguf_encode(ty: u32, values: &[f32]) -> (Vec<u8>, Vec<f32>) {
         0 => (f32_bytes(values), values.to_vec()),
         1 => {
             let h: Vec<u16> = values.iter().map(|&v| f32_to_f16(v)).collect();
-            (h.iter().flat_map(|x| x.to_le_bytes()).collect(), h.iter().map(|&x| f16_to_f32(x)).collect())
+            (
+                h.iter().flat_map(|x| x.to_le_bytes()).collect(),
+                h.iter().map(|&x| f16_to_f32(x)).collect(),
+            )
         }
         30 => {
             let h: Vec<u16> = values.iter().map(|&v| f32_to_bf16(v)).collect();
-            (h.iter().flat_map(|x| x.to_le_bytes()).collect(), h.iter().map(|&x| bf16_to_f32(x)).collect())
+            (
+                h.iter().flat_map(|x| x.to_le_bytes()).collect(),
+                h.iter().map(|&x| bf16_to_f32(x)).collect(),
+            )
         }
         8 => {
             // Q8_0: blocks of 32 = f16 scale + 32 i8.
@@ -483,7 +706,11 @@ fn gguf_encode(ty: u32, values: &[f32]) -> (Vec<u8>, Vec<f32>) {
                 let df = f16_to_f32(d);
                 bytes.extend(d.to_le_bytes());
                 for &v in block {
-                    let q = if df == 0.0 { 0 } else { (v / df).round().clamp(-127.0, 127.0) as i8 };
+                    let q = if df == 0.0 {
+                        0
+                    } else {
+                        (v / df).round().clamp(-127.0, 127.0) as i8
+                    };
                     bytes.push(q.cast_unsigned());
                     held.push(df * f32::from(q));
                 }
@@ -511,12 +738,18 @@ struct GgufTwin {
 
 impl GgufTwin {
     fn new(seed: u64) -> Self {
-        Self { rng: Rng(seed), tensors: Vec::new(), twin: Writer::new(0) }
+        Self {
+            rng: Rng(seed),
+            tensors: Vec::new(),
+            twin: Writer::new(0),
+        }
     }
 
     fn values(&mut self, len: usize, k: usize, norm: bool) -> Vec<f32> {
         let a = if norm { 0.2 } else { 1.5 / (k as f32).sqrt() };
-        (0..len).map(|_| if norm { 1.0 } else { 0.0 } + self.rng.uniform(a)).collect()
+        (0..len)
+            .map(|_| if norm { 1.0 } else { 0.0 } + self.rng.uniform(a))
+            .collect()
     }
 
     /// One tensor `[n, k]` (a norm when `n == 1`), with q/k rows permuted for `heads > 0`.
@@ -538,7 +771,11 @@ impl GgufTwin {
                 held_hf[r * k..(r + 1) * k].copy_from_slice(&held[from * k..(from + 1) * k]);
             }
         }
-        let dims = if norm { vec![k as u64] } else { vec![k as u64, n as u64] };
+        let dims = if norm {
+            vec![k as u64]
+        } else {
+            vec![k as u64, n as u64]
+        };
         self.tensors.push((gg.to_string(), ty, dims, bytes));
         let shape = if norm { vec![k] } else { vec![n, k] };
         self.twin.put(hf, "F32", &shape, f32_bytes(&held_hf));
@@ -546,10 +783,23 @@ impl GgufTwin {
     }
 
     /// A stacked expert tensor `[experts, n, k]` (`gg`), one HF tensor per expert: `hf(e)`.
-    fn experts(&mut self, hf: &dyn Fn(usize) -> String, gg: &str, experts: usize, n: usize, k: usize, ty: u32) {
+    fn experts(
+        &mut self,
+        hf: &dyn Fn(usize) -> String,
+        gg: &str,
+        experts: usize,
+        n: usize,
+        k: usize,
+        ty: u32,
+    ) {
         let values = self.values(experts * n * k, k, false);
         let (bytes, held) = gguf_encode(ty, &values);
-        self.tensors.push((gg.to_string(), ty, vec![k as u64, n as u64, experts as u64], bytes));
+        self.tensors.push((
+            gg.to_string(),
+            ty,
+            vec![k as u64, n as u64, experts as u64],
+            bytes,
+        ));
         for e in 0..experts {
             let part = held[e * n * k..(e + 1) * n * k].to_vec();
             self.twin.put(&hf(e), "F32", &[n, k], f32_bytes(&part));
@@ -558,7 +808,14 @@ impl GgufTwin {
     }
 
     /// Writes `<name>.gguf` and the twin directory; returns (gguf path, twin dir, expected).
-    fn write(self, name: &str, arch: &str, layers: usize, extra: &[(&str, u32)], config: &str) -> (PathBuf, PathBuf, HashMap<String, Vec<f32>>) {
+    fn write(
+        self,
+        name: &str,
+        arch: &str,
+        layers: usize,
+        extra: &[(&str, u32)],
+        config: &str,
+    ) -> (PathBuf, PathBuf, HashMap<String, Vec<f32>>) {
         let (dir, expected) = self.twin.write(&format!("{name}_twin"), config);
         let path = dir.with_file_name(format!("{name}.gguf"));
         std::fs::write(&path, gguf_bytes(arch, layers, extra, &self.tensors)).unwrap();
@@ -568,20 +825,40 @@ impl GgufTwin {
 
 /// Every HF tensor read from the GGUF equals the twin's; the GPU running the GGUF matches the
 /// CPU reference running the twin within `tol`.
-fn check_gguf_twin(path: &std::path::Path, twin: &std::path::Path, expected: &HashMap<String, Vec<f32>>, tol: f32) {
+fn check_gguf_twin(
+    path: &std::path::Path,
+    twin: &std::path::Path,
+    expected: &HashMap<String, Vec<f32>>,
+    tol: f32,
+) {
     let ckpt = Checkpoint::open(path).unwrap();
     for (name, want) in expected {
         assert_eq!(&ckpt.f32(name).unwrap(), want, "{name}");
     }
-    let (g, t) = (bellows_model::config::ModelConfig::from_dir(path).unwrap(), bellows_model::config::ModelConfig::from_dir(twin).unwrap());
-    assert_eq!((g.layers, g.heads, g.kv_heads, g.head_dim, g.vocab, g.qk_norm), (t.layers, t.heads, t.kv_heads, t.head_dim, t.vocab, t.qk_norm));
-    assert_eq!(g.moe.map(|m| (m.experts, m.top_k, m.intermediate)), t.moe.map(|m| (m.experts, m.top_k, m.intermediate)));
+    let (g, t) = (
+        bellows_model::config::ModelConfig::from_dir(path).unwrap(),
+        bellows_model::config::ModelConfig::from_dir(twin).unwrap(),
+    );
+    assert_eq!(
+        (
+            g.layers, g.heads, g.kv_heads, g.head_dim, g.vocab, g.qk_norm
+        ),
+        (
+            t.layers, t.heads, t.kv_heads, t.head_dim, t.vocab, t.qk_norm
+        )
+    );
+    assert_eq!(
+        g.moe.map(|m| (m.experts, m.top_k, m.intermediate)),
+        t.moe.map(|m| (m.experts, m.top_k, m.intermediate))
+    );
     assert_eq!(g.eos_tokens, [0]);
 
     let Some(ctx) = gpu() else { return };
     let reference = ReferenceModel::load(twin).unwrap();
     let model = DenseModel::load(&ctx, path, options(64, 64)).unwrap();
-    let wants: Vec<Vec<f32>> = (0..8).map(|seed| reference.forward(&prompt(30, seed)).unwrap().logits).collect();
+    let wants: Vec<Vec<f32>> = (0..8)
+        .map(|seed| reference.forward(&prompt(30, seed)).unwrap().logits)
+        .collect();
     for chunk in [64, 5, 1] {
         // At most one prompt off: a MoE router near-tie (see the safetensors MoE test).
         let mut off = Vec::new();
@@ -592,7 +869,11 @@ fn check_gguf_twin(path: &std::path::Path, twin: &std::path::Path, expected: &Ha
                 off.push((seed, d));
             }
         }
-        assert!(off.len() <= 1, "{}, chunks of {chunk}: prompts off (seed, relative difference) {off:?}", path.display());
+        assert!(
+            off.len() <= 1,
+            "{}, chunks of {chunk}: prompts off (seed, relative difference) {off:?}",
+            path.display()
+        );
     }
 }
 
@@ -603,20 +884,93 @@ fn check_gguf_twin(path: &std::path::Path, twin: &std::path::Path, expected: &Ha
 fn gguf_file_matches_its_safetensors_twin() {
     let layers = 2;
     let mut g = GgufTwin::new(42);
-    g.plain("model.embed_tokens.weight", "token_embd.weight", VOCAB, HIDDEN, 1, 0);
+    g.plain(
+        "model.embed_tokens.weight",
+        "token_embd.weight",
+        VOCAB,
+        HIDDEN,
+        1,
+        0,
+    );
     g.plain("model.norm.weight", "output_norm.weight", 1, HIDDEN, 0, 0);
     g.plain("lm_head.weight", "output.weight", VOCAB, HIDDEN, 8, 0);
     for l in 0..layers {
-        let (h, b) = (|s: &str| format!("model.layers.{l}.{s}"), |s: &str| format!("blk.{l}.{s}"));
-        g.plain(&h("input_layernorm.weight"), &b("attn_norm.weight"), 1, HIDDEN, 0, 0);
-        g.plain(&h("post_attention_layernorm.weight"), &b("ffn_norm.weight"), 1, HIDDEN, 0, 0);
-        g.plain(&h("self_attn.q_proj.weight"), &b("attn_q.weight"), HEADS * HEAD_DIM, HIDDEN, 30, HEADS);
-        g.plain(&h("self_attn.k_proj.weight"), &b("attn_k.weight"), KV_HEADS * HEAD_DIM, HIDDEN, 8, KV_HEADS);
-        g.plain(&h("self_attn.v_proj.weight"), &b("attn_v.weight"), KV_HEADS * HEAD_DIM, HIDDEN, 1, 0);
-        g.plain(&h("self_attn.o_proj.weight"), &b("attn_output.weight"), HIDDEN, HEADS * HEAD_DIM, 0, 0);
-        g.plain(&h("mlp.gate_proj.weight"), &b("ffn_gate.weight"), INTER, HIDDEN, 8, 0);
-        g.plain(&h("mlp.up_proj.weight"), &b("ffn_up.weight"), INTER, HIDDEN, 30, 0);
-        g.plain(&h("mlp.down_proj.weight"), &b("ffn_down.weight"), HIDDEN, INTER, 1, 0);
+        let (h, b) = (
+            |s: &str| format!("model.layers.{l}.{s}"),
+            |s: &str| format!("blk.{l}.{s}"),
+        );
+        g.plain(
+            &h("input_layernorm.weight"),
+            &b("attn_norm.weight"),
+            1,
+            HIDDEN,
+            0,
+            0,
+        );
+        g.plain(
+            &h("post_attention_layernorm.weight"),
+            &b("ffn_norm.weight"),
+            1,
+            HIDDEN,
+            0,
+            0,
+        );
+        g.plain(
+            &h("self_attn.q_proj.weight"),
+            &b("attn_q.weight"),
+            HEADS * HEAD_DIM,
+            HIDDEN,
+            30,
+            HEADS,
+        );
+        g.plain(
+            &h("self_attn.k_proj.weight"),
+            &b("attn_k.weight"),
+            KV_HEADS * HEAD_DIM,
+            HIDDEN,
+            8,
+            KV_HEADS,
+        );
+        g.plain(
+            &h("self_attn.v_proj.weight"),
+            &b("attn_v.weight"),
+            KV_HEADS * HEAD_DIM,
+            HIDDEN,
+            1,
+            0,
+        );
+        g.plain(
+            &h("self_attn.o_proj.weight"),
+            &b("attn_output.weight"),
+            HIDDEN,
+            HEADS * HEAD_DIM,
+            0,
+            0,
+        );
+        g.plain(
+            &h("mlp.gate_proj.weight"),
+            &b("ffn_gate.weight"),
+            INTER,
+            HIDDEN,
+            8,
+            0,
+        );
+        g.plain(
+            &h("mlp.up_proj.weight"),
+            &b("ffn_up.weight"),
+            INTER,
+            HIDDEN,
+            30,
+            0,
+        );
+        g.plain(
+            &h("mlp.down_proj.weight"),
+            &b("ffn_down.weight"),
+            HIDDEN,
+            INTER,
+            1,
+            0,
+        );
     }
     let config = format!(
         r#"{{"architectures": ["LlamaForCausalLM"], "model_type": "llama", "hidden_size": {HIDDEN}, "intermediate_size": {INTER},
@@ -637,23 +991,81 @@ const MOE_INTER: usize = 128;
 /// A `qwen3_moe` checkpoint: every layer sparse, its experts in `formats[layer]` (gate/up,
 /// down); attention and the router in bf16.
 fn build_moe(name: &str, formats: &[[Format; 2]]) -> (PathBuf, HashMap<String, Vec<f32>>) {
-    let mut w = Writer::new(name.bytes().fold(11u64, |h, b| h.wrapping_mul(31).wrapping_add(u64::from(b))));
+    let mut w = Writer::new(
+        name.bytes()
+            .fold(11u64, |h, b| h.wrapping_mul(31).wrapping_add(u64::from(b))),
+    );
     w.bf16("model.embed_tokens.weight", &[VOCAB, HIDDEN], 0.0, 1.0);
     for (l, f) in formats.iter().enumerate() {
         let p = format!("model.layers.{l}.");
         w.bf16(&format!("{p}input_layernorm.weight"), &[HIDDEN], 1.0, 0.2);
-        w.bf16(&format!("{p}post_attention_layernorm.weight"), &[HIDDEN], 1.0, 0.2);
-        w.linear(&format!("{p}self_attn.q_proj.weight"), HEADS * HEAD_DIM, HIDDEN, Format::Bf16);
-        w.linear(&format!("{p}self_attn.k_proj.weight"), KV_HEADS * HEAD_DIM, HIDDEN, Format::Bf16);
-        w.linear(&format!("{p}self_attn.v_proj.weight"), KV_HEADS * HEAD_DIM, HIDDEN, Format::Bf16);
-        w.linear(&format!("{p}self_attn.o_proj.weight"), HIDDEN, HEADS * HEAD_DIM, Format::Bf16);
-        w.bf16(&format!("{p}self_attn.q_norm.weight"), &[HEAD_DIM], 1.0, 0.2);
-        w.bf16(&format!("{p}self_attn.k_norm.weight"), &[HEAD_DIM], 1.0, 0.2);
-        w.linear(&format!("{p}mlp.gate.weight"), EXPERTS, HIDDEN, Format::Bf16);
+        w.bf16(
+            &format!("{p}post_attention_layernorm.weight"),
+            &[HIDDEN],
+            1.0,
+            0.2,
+        );
+        w.linear(
+            &format!("{p}self_attn.q_proj.weight"),
+            HEADS * HEAD_DIM,
+            HIDDEN,
+            Format::Bf16,
+        );
+        w.linear(
+            &format!("{p}self_attn.k_proj.weight"),
+            KV_HEADS * HEAD_DIM,
+            HIDDEN,
+            Format::Bf16,
+        );
+        w.linear(
+            &format!("{p}self_attn.v_proj.weight"),
+            KV_HEADS * HEAD_DIM,
+            HIDDEN,
+            Format::Bf16,
+        );
+        w.linear(
+            &format!("{p}self_attn.o_proj.weight"),
+            HIDDEN,
+            HEADS * HEAD_DIM,
+            Format::Bf16,
+        );
+        w.bf16(
+            &format!("{p}self_attn.q_norm.weight"),
+            &[HEAD_DIM],
+            1.0,
+            0.2,
+        );
+        w.bf16(
+            &format!("{p}self_attn.k_norm.weight"),
+            &[HEAD_DIM],
+            1.0,
+            0.2,
+        );
+        w.linear(
+            &format!("{p}mlp.gate.weight"),
+            EXPERTS,
+            HIDDEN,
+            Format::Bf16,
+        );
         for e in 0..EXPERTS {
-            w.linear(&format!("{p}mlp.experts.{e}.gate_proj.weight"), MOE_INTER, HIDDEN, f[0]);
-            w.linear(&format!("{p}mlp.experts.{e}.up_proj.weight"), MOE_INTER, HIDDEN, f[0]);
-            w.linear(&format!("{p}mlp.experts.{e}.down_proj.weight"), HIDDEN, MOE_INTER, f[1]);
+            w.linear(
+                &format!("{p}mlp.experts.{e}.gate_proj.weight"),
+                MOE_INTER,
+                HIDDEN,
+                f[0],
+            );
+            w.linear(
+                &format!("{p}mlp.experts.{e}.up_proj.weight"),
+                MOE_INTER,
+                HIDDEN,
+                f[0],
+            );
+            w.linear(
+                &format!("{p}mlp.experts.{e}.down_proj.weight"),
+                HIDDEN,
+                MOE_INTER,
+                f[1],
+            );
         }
     }
     w.bf16("model.norm.weight", &[HIDDEN], 1.0, 0.2);
@@ -683,7 +1095,14 @@ fn build_moe(name: &str, formats: &[[Format; 2]]) -> (PathBuf, HashMap<String, V
 fn moe_experts_in_every_format_match_the_reference() {
     use Format::*;
     let ctx = gpu();
-    for f in [[Bf16, Bf16], [Fp8Block, Fp8Channel], [Fp8Channel, Fp8Block], [Int4Sym, Int4Asym], [Int4Asym, Int4Sym], [Awq, Awq]] {
+    for f in [
+        [Bf16, Bf16],
+        [Fp8Block, Fp8Channel],
+        [Fp8Channel, Fp8Block],
+        [Int4Sym, Int4Asym],
+        [Int4Asym, Int4Sym],
+        [Awq, Awq],
+    ] {
         let name = format!("tiny_moe_{}_{}", f[0] as u8, f[1] as u8);
         let (dir, expected) = build_moe(&name, &[f, f]);
         let ckpt = Checkpoint::open(&dir).unwrap();
@@ -693,7 +1112,9 @@ fn moe_experts_in_every_format_match_the_reference() {
         let Some(ctx) = &ctx else { continue };
         let reference = ReferenceModel::load(&dir).unwrap();
         let model = DenseModel::load(ctx, &dir, options(64, 64)).unwrap();
-        let wants: Vec<Vec<f32>> = (0..8).map(|seed| reference.forward(&prompt(21, seed)).unwrap().logits).collect();
+        let wants: Vec<Vec<f32>> = (0..8)
+            .map(|seed| reference.forward(&prompt(21, seed)).unwrap().logits)
+            .collect();
         for chunk in [64, 5, 1] {
             let mut off = Vec::new();
             for (seed, want) in wants.iter().enumerate() {
@@ -703,7 +1124,10 @@ fn moe_experts_in_every_format_match_the_reference() {
                     off.push((seed, d));
                 }
             }
-            assert!(off.len() <= 1, "{name}, chunks of {chunk}: prompts off (seed, relative difference) {off:?}");
+            assert!(
+                off.len() <= 1,
+                "{name}, chunks of {chunk}: prompts off (seed, relative difference) {off:?}"
+            );
         }
     }
 }
@@ -712,26 +1136,111 @@ fn moe_experts_in_every_format_match_the_reference() {
 /// second layer) and its safetensors twin: each expert read from the stack equals the twin's,
 /// and the GPU's GGUF expert kernels match the reference.
 #[test]
+#[allow(clippy::too_many_lines)]
 fn moe_gguf_experts_match_their_twin() {
     let layers = 2;
     let mut g = GgufTwin::new(7);
-    g.plain("model.embed_tokens.weight", "token_embd.weight", VOCAB, HIDDEN, 30, 0);
+    g.plain(
+        "model.embed_tokens.weight",
+        "token_embd.weight",
+        VOCAB,
+        HIDDEN,
+        30,
+        0,
+    );
     g.plain("model.norm.weight", "output_norm.weight", 1, HIDDEN, 0, 0);
     g.plain("lm_head.weight", "output.weight", VOCAB, HIDDEN, 30, 0);
     for l in 0..layers {
-        let (h, b) = (|s: &str| format!("model.layers.{l}.{s}"), |s: &str| format!("blk.{l}.{s}"));
-        g.plain(&h("input_layernorm.weight"), &b("attn_norm.weight"), 1, HIDDEN, 0, 0);
-        g.plain(&h("post_attention_layernorm.weight"), &b("ffn_norm.weight"), 1, HIDDEN, 0, 0);
-        g.plain(&h("self_attn.q_proj.weight"), &b("attn_q.weight"), HEADS * HEAD_DIM, HIDDEN, 30, 0);
-        g.plain(&h("self_attn.k_proj.weight"), &b("attn_k.weight"), KV_HEADS * HEAD_DIM, HIDDEN, 30, 0);
-        g.plain(&h("self_attn.v_proj.weight"), &b("attn_v.weight"), KV_HEADS * HEAD_DIM, HIDDEN, 30, 0);
-        g.plain(&h("self_attn.o_proj.weight"), &b("attn_output.weight"), HIDDEN, HEADS * HEAD_DIM, 30, 0);
-        g.plain(&h("self_attn.q_norm.weight"), &b("attn_q_norm.weight"), 1, HEAD_DIM, 0, 0);
-        g.plain(&h("self_attn.k_norm.weight"), &b("attn_k_norm.weight"), 1, HEAD_DIM, 0, 0);
-        g.plain(&h("mlp.gate.weight"), &b("ffn_gate_inp.weight"), EXPERTS, HIDDEN, 0, 0);
+        let (h, b) = (
+            |s: &str| format!("model.layers.{l}.{s}"),
+            |s: &str| format!("blk.{l}.{s}"),
+        );
+        g.plain(
+            &h("input_layernorm.weight"),
+            &b("attn_norm.weight"),
+            1,
+            HIDDEN,
+            0,
+            0,
+        );
+        g.plain(
+            &h("post_attention_layernorm.weight"),
+            &b("ffn_norm.weight"),
+            1,
+            HIDDEN,
+            0,
+            0,
+        );
+        g.plain(
+            &h("self_attn.q_proj.weight"),
+            &b("attn_q.weight"),
+            HEADS * HEAD_DIM,
+            HIDDEN,
+            30,
+            0,
+        );
+        g.plain(
+            &h("self_attn.k_proj.weight"),
+            &b("attn_k.weight"),
+            KV_HEADS * HEAD_DIM,
+            HIDDEN,
+            30,
+            0,
+        );
+        g.plain(
+            &h("self_attn.v_proj.weight"),
+            &b("attn_v.weight"),
+            KV_HEADS * HEAD_DIM,
+            HIDDEN,
+            30,
+            0,
+        );
+        g.plain(
+            &h("self_attn.o_proj.weight"),
+            &b("attn_output.weight"),
+            HIDDEN,
+            HEADS * HEAD_DIM,
+            30,
+            0,
+        );
+        g.plain(
+            &h("self_attn.q_norm.weight"),
+            &b("attn_q_norm.weight"),
+            1,
+            HEAD_DIM,
+            0,
+            0,
+        );
+        g.plain(
+            &h("self_attn.k_norm.weight"),
+            &b("attn_k_norm.weight"),
+            1,
+            HEAD_DIM,
+            0,
+            0,
+        );
+        g.plain(
+            &h("mlp.gate.weight"),
+            &b("ffn_gate_inp.weight"),
+            EXPERTS,
+            HIDDEN,
+            0,
+            0,
+        );
         let (gate_up, down) = if l == 0 { (8, 1) } else { (30, 8) };
-        for (proj, file, n, k, ty) in [("gate_proj", "ffn_gate_exps", MOE_INTER, HIDDEN, gate_up), ("up_proj", "ffn_up_exps", MOE_INTER, HIDDEN, gate_up), ("down_proj", "ffn_down_exps", HIDDEN, MOE_INTER, down)] {
-            g.experts(&|e| format!("model.layers.{l}.mlp.experts.{e}.{proj}.weight"), &b(&format!("{file}.weight")), EXPERTS, n, k, ty);
+        for (proj, file, n, k, ty) in [
+            ("gate_proj", "ffn_gate_exps", MOE_INTER, HIDDEN, gate_up),
+            ("up_proj", "ffn_up_exps", MOE_INTER, HIDDEN, gate_up),
+            ("down_proj", "ffn_down_exps", HIDDEN, MOE_INTER, down),
+        ] {
+            g.experts(
+                &|e| format!("model.layers.{l}.mlp.experts.{e}.{proj}.weight"),
+                &b(&format!("{file}.weight")),
+                EXPERTS,
+                n,
+                k,
+                ty,
+            );
         }
     }
     let config = format!(
@@ -742,7 +1251,11 @@ fn moe_gguf_experts_match_their_twin() {
             "num_experts": {EXPERTS}, "num_experts_per_tok": {TOP_K}, "moe_intermediate_size": {MOE_INTER},
             "norm_topk_prob": true}}"#
     );
-    let extra = [("expert_count", EXPERTS as u32), ("expert_used_count", TOP_K as u32), ("expert_feed_forward_length", MOE_INTER as u32)];
+    let extra = [
+        ("expert_count", EXPERTS as u32),
+        ("expert_used_count", TOP_K as u32),
+        ("expert_feed_forward_length", MOE_INTER as u32),
+    ];
     let (path, twin, expected) = g.write("tiny_moe_gguf", "qwen3moe", layers, &extra, &config);
     // F32/F16 weights become bf16 on the GPU, as in the llama GGUF test.
     check_gguf_twin(&path, &twin, &expected, 1.5e-2);
@@ -752,13 +1265,30 @@ fn moe_gguf_experts_match_their_twin() {
 /// raw Vulkan allocation error.
 #[test]
 fn an_oversized_workspace_names_the_options() {
-    let spec = Spec { model_type: "qwen3", layers: 1, formats: vec![[Format::Bf16; 4]], extra: "" };
+    let spec = Spec {
+        model_type: "qwen3",
+        layers: 1,
+        formats: vec![[Format::Bf16; 4]],
+        extra: "",
+    };
     let (dir, _) = build("tiny_workspace", &spec);
     let Some(ctx) = gpu() else { return };
-    let e = DenseModel::load(&ctx, &dir, ModelOptions { kv_blocks: Some(8), ..options(64, 50_000_000) }).err().unwrap().to_string();
-    assert!(e.contains("--max-num-batched-tokens 50000000") && e.contains("lower them"), "{e}");
+    let e = DenseModel::load(
+        &ctx,
+        &dir,
+        ModelOptions {
+            kv_blocks: Some(8),
+            ..options(64, 50_000_000)
+        },
+    )
+    .err()
+    .unwrap()
+    .to_string();
+    assert!(
+        e.contains("--max-num-batched-tokens 50000000") && e.contains("lower them"),
+        "{e}"
+    );
 }
-
 
 /// llama.cpp's tiled value-head order (Qwen3.5 GGUF files with more value than key heads) is
 /// the HF order with the value heads permuted: HF head `g * ratio + r` (key head g) is tiled
@@ -780,40 +1310,112 @@ fn tiled_value_heads_are_a_permutation() {
     let mut tensors: Vec<(String, Vec<usize>, Vec<f32>)> = Vec::new();
     let mut add = |name: String, shape: Vec<usize>, center: f32, a: f32| {
         let n: usize = shape.iter().product();
-        let v = (0..n).map(|_| bellows_core::dtype::bf16_to_f32(f32_to_bf16(center + rng.uniform(a)))).collect();
+        let v = (0..n)
+            .map(|_| bellows_core::dtype::bf16_to_f32(f32_to_bf16(center + rng.uniform(a))))
+            .collect();
         tensors.push((name, shape, v));
     };
     let lin = |k: usize| 1.5 / (k as f32).sqrt();
-    add("model.embed_tokens.weight".into(), vec![VOCAB, HIDDEN], 0.0, 1.0);
+    add(
+        "model.embed_tokens.weight".into(),
+        vec![VOCAB, HIDDEN],
+        0.0,
+        1.0,
+    );
     for l in 0..2 {
         let p = |s: &str| format!("model.layers.{l}.{s}");
         // Qwen3.5 norms are (1 + w).
         add(p("input_layernorm.weight"), vec![HIDDEN], 0.0, 0.2);
         add(p("post_attention_layernorm.weight"), vec![HIDDEN], 0.0, 0.2);
         if l == 0 {
-            add(p("linear_attn.in_proj_qkv.weight"), vec![cd, HIDDEN], 0.0, lin(HIDDEN));
-            add(p("linear_attn.in_proj_z.weight"), vec![vd, HIDDEN], 0.0, lin(HIDDEN));
-            add(p("linear_attn.in_proj_b.weight"), vec![VH, HIDDEN], 0.0, lin(HIDDEN));
-            add(p("linear_attn.in_proj_a.weight"), vec![VH, HIDDEN], 0.0, lin(HIDDEN));
+            add(
+                p("linear_attn.in_proj_qkv.weight"),
+                vec![cd, HIDDEN],
+                0.0,
+                lin(HIDDEN),
+            );
+            add(
+                p("linear_attn.in_proj_z.weight"),
+                vec![vd, HIDDEN],
+                0.0,
+                lin(HIDDEN),
+            );
+            add(
+                p("linear_attn.in_proj_b.weight"),
+                vec![VH, HIDDEN],
+                0.0,
+                lin(HIDDEN),
+            );
+            add(
+                p("linear_attn.in_proj_a.weight"),
+                vec![VH, HIDDEN],
+                0.0,
+                lin(HIDDEN),
+            );
             add(p("linear_attn.conv1d.weight"), vec![cd, 1, CONV], 0.0, 0.5);
             add(p("linear_attn.A_log"), vec![VH], 0.0, 1.0);
             add(p("linear_attn.dt_bias"), vec![VH], 0.0, 1.0);
             add(p("linear_attn.norm.weight"), vec![VD], 1.0, 0.2);
-            add(p("linear_attn.out_proj.weight"), vec![HIDDEN, vd], 0.0, lin(vd));
+            add(
+                p("linear_attn.out_proj.weight"),
+                vec![HIDDEN, vd],
+                0.0,
+                lin(vd),
+            );
         } else {
-            add(p("self_attn.q_proj.weight"), vec![HEADS * HEAD_DIM, HIDDEN], 0.0, lin(HIDDEN));
-            add(p("self_attn.k_proj.weight"), vec![KV_HEADS * HEAD_DIM, HIDDEN], 0.0, lin(HIDDEN));
-            add(p("self_attn.v_proj.weight"), vec![KV_HEADS * HEAD_DIM, HIDDEN], 0.0, lin(HIDDEN));
-            add(p("self_attn.o_proj.weight"), vec![HIDDEN, HEADS * HEAD_DIM], 0.0, lin(HEADS * HEAD_DIM));
+            add(
+                p("self_attn.q_proj.weight"),
+                vec![HEADS * HEAD_DIM, HIDDEN],
+                0.0,
+                lin(HIDDEN),
+            );
+            add(
+                p("self_attn.k_proj.weight"),
+                vec![KV_HEADS * HEAD_DIM, HIDDEN],
+                0.0,
+                lin(HIDDEN),
+            );
+            add(
+                p("self_attn.v_proj.weight"),
+                vec![KV_HEADS * HEAD_DIM, HIDDEN],
+                0.0,
+                lin(HIDDEN),
+            );
+            add(
+                p("self_attn.o_proj.weight"),
+                vec![HIDDEN, HEADS * HEAD_DIM],
+                0.0,
+                lin(HEADS * HEAD_DIM),
+            );
             add(p("self_attn.q_norm.weight"), vec![HEAD_DIM], 0.0, 0.2);
             add(p("self_attn.k_norm.weight"), vec![HEAD_DIM], 0.0, 0.2);
         }
-        add(p("mlp.gate_proj.weight"), vec![INTER, HIDDEN], 0.0, lin(HIDDEN));
-        add(p("mlp.up_proj.weight"), vec![INTER, HIDDEN], 0.0, lin(HIDDEN));
-        add(p("mlp.down_proj.weight"), vec![HIDDEN, INTER], 0.0, lin(INTER));
+        add(
+            p("mlp.gate_proj.weight"),
+            vec![INTER, HIDDEN],
+            0.0,
+            lin(HIDDEN),
+        );
+        add(
+            p("mlp.up_proj.weight"),
+            vec![INTER, HIDDEN],
+            0.0,
+            lin(HIDDEN),
+        );
+        add(
+            p("mlp.down_proj.weight"),
+            vec![HIDDEN, INTER],
+            0.0,
+            lin(INTER),
+        );
     }
     add("model.norm.weight".into(), vec![HIDDEN], 0.0, 0.2);
-    add("lm_head.weight".into(), vec![VOCAB, HIDDEN], 0.0, lin(HIDDEN));
+    add(
+        "lm_head.weight".into(),
+        vec![VOCAB, HIDDEN],
+        0.0,
+        lin(HIDDEN),
+    );
 
     // Tiled copy: rows (or, for out_proj, columns) of `per` values per value head, from `at`.
     let permute_rows = |v: &[f32], cols: usize, at: usize, per: usize| -> Vec<f32> {
@@ -867,12 +1469,23 @@ fn tiled_value_heads_are_a_permutation() {
         }
         w.write(name, &config(tiled)).0
     };
-    let (hf_dir, tiled_dir) = (write("tiny_qwen35_hf", &tensors, false), write("tiny_qwen35_tiled", &tiled, true));
-    assert!(bellows_model::config::ModelConfig::from_dir(&tiled_dir).unwrap().linear.unwrap().tiled);
+    let (hf_dir, tiled_dir) = (
+        write("tiny_qwen35_hf", &tensors, false),
+        write("tiny_qwen35_tiled", &tiled, true),
+    );
+    assert!(
+        bellows_model::config::ModelConfig::from_dir(&tiled_dir)
+            .unwrap()
+            .linear
+            .unwrap()
+            .tiled
+    );
 
     let hf = ReferenceModel::load(&hf_dir).unwrap();
     let tiled_ref = ReferenceModel::load(&tiled_dir).unwrap();
-    let wants: Vec<Vec<f32>> = (0..3).map(|seed| hf.forward(&prompt(25, seed)).unwrap().logits).collect();
+    let wants: Vec<Vec<f32>> = (0..3)
+        .map(|seed| hf.forward(&prompt(25, seed)).unwrap().logits)
+        .collect();
     for (seed, want) in wants.iter().enumerate() {
         let got = tiled_ref.forward(&prompt(25, seed as u32)).unwrap().logits;
         let d = rel_diff(&got, want);
@@ -884,9 +1497,18 @@ fn tiled_value_heads_are_a_permutation() {
         for (seed, want) in wants.iter().enumerate() {
             for chunk in [64, 1] {
                 let got = gpu_logits(&model, &prompt(25, seed as u32), chunk);
-                assert_eq!(ops::argmax(&got), ops::argmax(want), "{}: seed {seed}, chunks of {chunk}", dir.display());
+                assert_eq!(
+                    ops::argmax(&got),
+                    ops::argmax(want),
+                    "{}: seed {seed}, chunks of {chunk}",
+                    dir.display()
+                );
                 let d = rel_diff(&got, want);
-                assert!(d < 2e-3, "{}: seed {seed}, chunks of {chunk}: {d}", dir.display());
+                assert!(
+                    d < 2e-3,
+                    "{}: seed {seed}, chunks of {chunk}: {d}",
+                    dir.display()
+                );
             }
         }
     }

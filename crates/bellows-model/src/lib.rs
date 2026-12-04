@@ -11,8 +11,11 @@
 //! * [`reference::ReferenceModel`]: the same forward pass on the CPU in f32, to check the GPU.
 //! * [`encoder::EncoderModel`]: RoBERTa-family cross-encoders (bge-reranker-v2-m3) on the GPU,
 //!   with [`encoder::ReferenceEncoder`] on the CPU.
+//! * [`cpu::CpuModel`] and [`cpu::CpuEncoder`]: the decoders and encoders on the CPU, for
+//!   serving (`--device cpu`), unlike the f32 references.
 
 pub mod config;
+pub mod cpu;
 pub mod dense;
 pub mod encoder;
 pub mod gguf;
@@ -66,7 +69,9 @@ pub fn resolve(model: &str) -> Result<PathBuf> {
     let hub = std::env::var_os("HF_HUB_CACHE")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HF_HOME").map(|h| PathBuf::from(h).join("hub")))
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache/huggingface/hub")))
+        .or_else(|| {
+            std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache/huggingface/hub"))
+        })
         .ok_or_else(|| Error::Io("no HF cache directory".into()))?;
     let repo = hub.join(format!("models--{}", model.replace('/', "--")));
     let snapshot = std::fs::read_to_string(repo.join("refs/main"))
@@ -79,5 +84,10 @@ pub fn resolve(model: &str) -> Result<PathBuf> {
                 .filter_map(|e| e.ok().map(|e| e.path()))
                 .find(|p| p.join("config.json").is_file())
         });
-    snapshot.ok_or_else(|| Error::Io(format!("{model} is neither a model directory nor in {}", hub.display())))
+    snapshot.ok_or_else(|| {
+        Error::Io(format!(
+            "{model} is neither a model directory nor in {}",
+            hub.display()
+        ))
+    })
 }

@@ -10,8 +10,8 @@ use std::path::Path;
 use quench_serde::{Value, json};
 
 use crate::gguf::{GgmlType, Gguf, MetaValue};
-use bellows_core::ops;
 use crate::{Error, Result};
+use bellows_core::ops;
 
 /// How a GGUF tensor becomes the HF one.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,7 +54,10 @@ fn req(g: &Gguf, key: &str) -> Result<u64> {
 /// Decoder layers: `block_count` minus the trailing multi-token-prediction blocks
 /// (`nextn_predict_layers`), which only speculative decoding uses.
 fn decoder_layers(g: &Gguf) -> Result<u64> {
-    let (blocks, nextn) = (req(g, "block_count")?, meta_u(g, "nextn_predict_layers").unwrap_or(0));
+    let (blocks, nextn) = (
+        req(g, "block_count")?,
+        meta_u(g, "nextn_predict_layers").unwrap_or(0),
+    );
     blocks
         .checked_sub(nextn)
         .filter(|&n| n > 0)
@@ -74,6 +77,7 @@ fn hf_type(arch: &str) -> Result<(&'static str, &'static str)> {
 }
 
 /// The `config.json` the metadata stands for.
+#[allow(clippy::too_many_lines)]
 pub fn config_json(g: &Gguf) -> Result<Value> {
     let arch = g.arch();
     let (model_type, architecture) = hf_type(arch)?;
@@ -86,7 +90,11 @@ pub fn config_json(g: &Gguf) -> Result<Value> {
         .get("tokenizer.ggml.tokens")
         .and_then(MetaValue::as_array)
         .map(<[MetaValue]>::len)
-        .or_else(|| g.tensors.get("token_embd.weight").and_then(|t| t.dims.get(1).copied()))
+        .or_else(|| {
+            g.tensors
+                .get("token_embd.weight")
+                .and_then(|t| t.dims.get(1).copied())
+        })
         .ok_or_else(|| Error::Format("GGUF has no vocabulary size".into()))?;
     let mut c = json!({
         "architectures": [architecture],
@@ -104,13 +112,20 @@ pub fn config_json(g: &Gguf) -> Result<Value> {
         "tie_word_embeddings": !g.tensors.contains_key("output.weight"),
         "eos_token_id": eos_tokens(g),
     });
-    let obj = c.as_object_mut().ok_or_else(|| Error::Format("config".into()))?;
+    let obj = c
+        .as_object_mut()
+        .ok_or_else(|| Error::Format("config".into()))?;
     match g.arch_key("rope.scaling.type").and_then(MetaValue::as_str) {
         None | Some("none") => {}
         Some(kind @ ("linear" | "yarn")) => {
             let mut s = json!({"rope_type": kind, "factor": meta_f(g, "rope.scaling.factor").unwrap_or(1.0)});
             if let Some(orig) = meta_u(g, "rope.scaling.original_context_length") {
-                s.as_object_mut().map(|m| m.insert("original_max_position_embeddings".to_string(), Value::from(orig)));
+                s.as_object_mut().map(|m| {
+                    m.insert(
+                        "original_max_position_embeddings".to_string(),
+                        Value::from(orig),
+                    )
+                });
             }
             obj.insert("rope_scaling".to_string(), s);
         }
@@ -119,12 +134,21 @@ pub fn config_json(g: &Gguf) -> Result<Value> {
     if g.tensors.contains_key("rope_freqs.weight") {
         let rot = meta_u(g, "rope.dimension_count").unwrap_or(head_dim) as usize;
         let theta = meta_f(g, "rope.freq_base").unwrap_or(10_000.0);
-        obj.insert("rope_scaling".to_string(), llama3_from_factors(&rope_factors(g)?, rot, theta)?);
+        obj.insert(
+            "rope_scaling".to_string(),
+            llama3_from_factors(&rope_factors(g)?, rot, theta)?,
+        );
     }
     if arch == "qwen35" {
         let interval = meta_u(g, "full_attention_interval").unwrap_or(4).max(1);
         let kinds: Vec<Value> = (0..layers)
-            .map(|l| Value::from(if (l + 1) % interval == 0 { "full_attention" } else { "linear_attention" }))
+            .map(|l| {
+                Value::from(if (l + 1) % interval == 0 {
+                    "full_attention"
+                } else {
+                    "linear_attention"
+                })
+            })
             .collect();
         let v_heads = req(g, "ssm.time_step_rank")?;
         let rot = meta_u(g, "rope.dimension_count").unwrap_or(head_dim);
@@ -138,23 +162,46 @@ pub fn config_json(g: &Gguf) -> Result<Value> {
             "partial_rotary_factor": rot as f64 / head_dim as f64,
         });
         if sections.len() >= 3 {
-            let r = rope.as_object_mut().ok_or_else(|| Error::Format("rope".into()))?;
-            r.insert("mrope_section".to_string(), json!([sections[0], sections[1], sections[2]]));
+            let r = rope
+                .as_object_mut()
+                .ok_or_else(|| Error::Format("rope".into()))?;
+            r.insert(
+                "mrope_section".to_string(),
+                json!([sections[0], sections[1], sections[2]]),
+            );
             r.insert("mrope_interleaved".to_string(), Value::Bool(true));
         }
         // q_proj also yields the output gate when it has twice the rows of the heads.
-        let gated = g.tensors.iter().any(|(n, t)| n.ends_with(".attn_q.weight") && t.dims.get(1) == Some(&(2 * (heads * head_dim) as usize)));
+        let gated = g.tensors.iter().any(|(n, t)| {
+            n.ends_with(".attn_q.weight")
+                && t.dims.get(1) == Some(&(2 * (heads * head_dim) as usize))
+        });
         for (k, v) in [
             ("layer_types", Value::Array(kinds)),
-            ("linear_num_key_heads", Value::from(req(g, "ssm.group_count")?)),
+            (
+                "linear_num_key_heads",
+                Value::from(req(g, "ssm.group_count")?),
+            ),
             ("linear_num_value_heads", Value::from(v_heads)),
-            ("linear_key_head_dim", Value::from(req(g, "ssm.state_size")?)),
-            ("linear_value_head_dim", Value::from(req(g, "ssm.inner_size")? / v_heads.max(1))),
-            ("linear_conv_kernel_dim", Value::from(meta_u(g, "ssm.conv_kernel").unwrap_or(4))),
+            (
+                "linear_key_head_dim",
+                Value::from(req(g, "ssm.state_size")?),
+            ),
+            (
+                "linear_value_head_dim",
+                Value::from(req(g, "ssm.inner_size")? / v_heads.max(1)),
+            ),
+            (
+                "linear_conv_kernel_dim",
+                Value::from(meta_u(g, "ssm.conv_kernel").unwrap_or(4)),
+            ),
             ("rope_parameters", rope),
             ("attn_output_gate", Value::Bool(gated)),
             // llama.cpp reorders the value heads to tiled order when they outnumber the keys.
-            ("bellows_v_heads_tiled", Value::Bool(req(g, "ssm.group_count")? != v_heads)),
+            (
+                "bellows_v_heads_tiled",
+                Value::Bool(req(g, "ssm.group_count")? != v_heads),
+            ),
         ] {
             obj.insert(k.to_string(), v);
         }
@@ -162,8 +209,14 @@ pub fn config_json(g: &Gguf) -> Result<Value> {
     if arch == "qwen3moe" {
         for (k, v) in [
             ("num_experts", Value::from(req(g, "expert_count")?)),
-            ("num_experts_per_tok", Value::from(req(g, "expert_used_count")?)),
-            ("moe_intermediate_size", Value::from(req(g, "expert_feed_forward_length")?)),
+            (
+                "num_experts_per_tok",
+                Value::from(req(g, "expert_used_count")?),
+            ),
+            (
+                "moe_intermediate_size",
+                Value::from(req(g, "expert_feed_forward_length")?),
+            ),
             ("norm_topk_prob", Value::Bool(true)),
         ] {
             obj.insert(k.to_string(), v);
@@ -178,7 +231,12 @@ fn rope_factors(g: &Gguf) -> Result<Vec<f64>> {
     if t.ty != GgmlType::F32 {
         return Err(Error::Unsupported(format!("rope_freqs of type {:?}", t.ty)));
     }
-    Ok(g.raw("rope_freqs.weight")?.as_chunks::<4>().0.iter().map(|b| f64::from(f32::from_le_bytes(*b))).collect())
+    Ok(g.raw("rope_freqs.weight")?
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| f64::from(f32::from_le_bytes(*b)))
+        .collect())
 }
 
 /// Llama 3.x GGUF files store the llama3 rope scaling as per-pair factors (`rope_freqs`), not
@@ -190,20 +248,37 @@ fn rope_factors(g: &Gguf) -> Result<Vec<f64>> {
 fn llama3_from_factors(factors: &[f64], rot: usize, theta: f64) -> Result<Value> {
     let base = ops::RopeScaling::None.inv_freq(rot, theta).0;
     if factors.len() != base.len() || factors.iter().any(|&r| !(r >= 1.0 && r.is_finite())) {
-        return Err(Error::Format(format!("rope_freqs: {} factors for {} rotary pairs", factors.len(), base.len())));
+        return Err(Error::Format(format!(
+            "rope_freqs: {} factors for {} rotary pairs",
+            factors.len(),
+            base.len()
+        )));
     }
     let factor = factors.iter().copied().fold(1.0, f64::max);
     let inv_wavelen = |f: f64| f / (2.0 * std::f64::consts::PI);
     let rebuilt = |low: f64, high: f64, original_max: f64| {
-        let scaling = ops::RopeScaling::Llama3 { factor, low_freq_factor: low, high_freq_factor: high, original_max };
+        let scaling = ops::RopeScaling::Llama3 {
+            factor,
+            low_freq_factor: low,
+            high_freq_factor: high,
+            original_max,
+        };
         let scaled = scaling.inv_freq(rot, theta).0;
-        base.iter().zip(scaled).zip(factors).all(|((b, s), r)| (b / s - r).abs() <= 1e-4 * r)
+        base.iter()
+            .zip(scaled)
+            .zip(factors)
+            .all(|((b, s), r)| (b / s - r).abs() <= 1e-4 * r)
     };
     // `s` per pair, from its factor.
     let blend: Vec<(f64, f64)> = if factor > 1.0 {
         base.iter()
             .zip(factors)
-            .map(|(&f, &r)| (inv_wavelen(f), (1.0 / r - 1.0 / factor) / (1.0 - 1.0 / factor)))
+            .map(|(&f, &r)| {
+                (
+                    inv_wavelen(f),
+                    (1.0 / r - 1.0 / factor) / (1.0 - 1.0 / factor),
+                )
+            })
             .filter(|&(_, s)| s > 1e-6 && s < 1.0 - 1e-6)
             .collect()
     } else {
@@ -217,16 +292,33 @@ fn llama3_from_factors(factors: &[f64], rot: usize, theta: f64) -> Result<Value>
         (-b, 1.0 - b, a)
     } else {
         // No blend: put both band edges between the last unscaled and the first scaled pair.
-        let unscaled = base.iter().zip(factors).filter(|&(_, &r)| (r - 1.0).abs() < 1e-6).map(|(&f, _)| inv_wavelen(f));
-        let scaled = base.iter().zip(factors).filter(|&(_, &r)| (r - factor).abs() < 1e-6 * factor).map(|(&f, _)| inv_wavelen(f));
-        let (hi_u, lo_u) = (unscaled.fold(f64::INFINITY, f64::min), scaled.fold(0.0, f64::max));
-        let edge = if hi_u.is_finite() && lo_u > 0.0 { (hi_u * lo_u).sqrt() } else { hi_u.min(1.0).max(lo_u) };
+        let unscaled = base
+            .iter()
+            .zip(factors)
+            .filter(|&(_, &r)| (r - 1.0).abs() < 1e-6)
+            .map(|(&f, _)| inv_wavelen(f));
+        let scaled = base
+            .iter()
+            .zip(factors)
+            .filter(|&(_, &r)| (r - factor).abs() < 1e-6 * factor)
+            .map(|(&f, _)| inv_wavelen(f));
+        let (hi_u, lo_u) = (
+            unscaled.fold(f64::INFINITY, f64::min),
+            scaled.fold(0.0, f64::max),
+        );
+        let edge = if hi_u.is_finite() && lo_u > 0.0 {
+            (hi_u * lo_u).sqrt()
+        } else {
+            hi_u.min(1.0).max(lo_u)
+        };
         // original_max = 1: s = u - low; low = edge * 0.999, high = edge * 1.001.
         (edge * 0.999, edge * 1.001, 1.0)
     };
     let (low, high, original_max) = params;
     if !(low.is_finite() && high > low && original_max > 0.0 && rebuilt(low, high, original_max)) {
-        return Err(Error::Unsupported("GGUF rope_freqs that are not llama3 rope scaling".into()));
+        return Err(Error::Unsupported(
+            "GGUF rope_freqs that are not llama3 rope scaling".into(),
+        ));
     }
     Ok(json!({
         "rope_type": "llama3",
@@ -248,6 +340,7 @@ fn eos_tokens(g: &Gguf) -> Vec<u64> {
 }
 
 /// HF names of every tensor the loaders may ask for.
+#[allow(clippy::too_many_lines)]
 pub fn tensor_map(g: &Gguf) -> Result<HashMap<String, Mapped>> {
     let arch = g.arch();
     hf_type(arch)?;
@@ -256,23 +349,56 @@ pub fn tensor_map(g: &Gguf) -> Result<HashMap<String, Mapped>> {
     let mut out = HashMap::new();
     let mut put = |hf: String, gguf: &str, transform: Transform| {
         if g.tensors.contains_key(gguf) {
-            out.insert(hf, Mapped { gguf: gguf.to_string(), transform });
+            out.insert(
+                hf,
+                Mapped {
+                    gguf: gguf.to_string(),
+                    transform,
+                },
+            );
         }
     };
     let plus_one = arch == "qwen35";
-    let norm = || if plus_one { Transform::MinusOne } else { Transform::None };
-    put("model.embed_tokens.weight".into(), "token_embd.weight", Transform::None);
+    let norm = || {
+        if plus_one {
+            Transform::MinusOne
+        } else {
+            Transform::None
+        }
+    };
+    put(
+        "model.embed_tokens.weight".into(),
+        "token_embd.weight",
+        Transform::None,
+    );
     put("model.norm.weight".into(), "output_norm.weight", norm());
     put("lm_head.weight".into(), "output.weight", Transform::None);
     let layers = decoder_layers(g)? as usize;
     for l in 0..layers {
         let hf = |s: &str| format!("model.layers.{l}.{s}");
         let gg = |s: &str| format!("blk.{l}.{s}");
-        put(hf("input_layernorm.weight"), &gg("attn_norm.weight"), norm());
+        put(
+            hf("input_layernorm.weight"),
+            &gg("attn_norm.weight"),
+            norm(),
+        );
         // Qwen3.5 names the second norm post_attention_norm; others ffn_norm.
-        put(hf("post_attention_layernorm.weight"), &gg("post_attention_norm.weight"), norm());
-        put(hf("post_attention_layernorm.weight"), &gg("ffn_norm.weight"), norm());
-        for (h, s) in [("q_proj", "attn_q"), ("k_proj", "attn_k"), ("v_proj", "attn_v"), ("o_proj", "attn_output")] {
+        put(
+            hf("post_attention_layernorm.weight"),
+            &gg("post_attention_norm.weight"),
+            norm(),
+        );
+        put(
+            hf("post_attention_layernorm.weight"),
+            &gg("ffn_norm.weight"),
+            norm(),
+        );
+        for (h, s) in [
+            ("q_proj", "attn_q"),
+            ("k_proj", "attn_k"),
+            ("v_proj", "attn_v"),
+            ("o_proj", "attn_output"),
+        ] {
             let rows = match (arch, h) {
                 ("llama", "q_proj") => Some(heads),
                 ("llama", "k_proj") => Some(kv_heads),
@@ -280,16 +406,38 @@ pub fn tensor_map(g: &Gguf) -> Result<HashMap<String, Mapped>> {
             };
             let w = gg(&format!("{s}.weight"));
             let t = match (rows, g.tensors.get(&w)) {
-                (Some(nh), Some(t)) => Transform::Rows(unpermute_rows(t.dims.get(1).copied().unwrap_or(0), nh)),
+                (Some(nh), Some(t)) => {
+                    Transform::Rows(unpermute_rows(t.dims.get(1).copied().unwrap_or(0), nh))
+                }
                 _ => Transform::None,
             };
             put(hf(&format!("self_attn.{h}.weight")), &w, t.clone());
-            put(hf(&format!("self_attn.{h}.bias")), &gg(&format!("{s}.bias")), t);
+            put(
+                hf(&format!("self_attn.{h}.bias")),
+                &gg(&format!("{s}.bias")),
+                t,
+            );
         }
-        put(hf("self_attn.q_norm.weight"), &gg("attn_q_norm.weight"), norm());
-        put(hf("self_attn.k_norm.weight"), &gg("attn_k_norm.weight"), norm());
-        for (h, s) in [("gate_proj", "ffn_gate"), ("up_proj", "ffn_up"), ("down_proj", "ffn_down")] {
-            put(hf(&format!("mlp.{h}.weight")), &gg(&format!("{s}.weight")), Transform::None);
+        put(
+            hf("self_attn.q_norm.weight"),
+            &gg("attn_q_norm.weight"),
+            norm(),
+        );
+        put(
+            hf("self_attn.k_norm.weight"),
+            &gg("attn_k_norm.weight"),
+            norm(),
+        );
+        for (h, s) in [
+            ("gate_proj", "ffn_gate"),
+            ("up_proj", "ffn_up"),
+            ("down_proj", "ffn_down"),
+        ] {
+            put(
+                hf(&format!("mlp.{h}.weight")),
+                &gg(&format!("{s}.weight")),
+                Transform::None,
+            );
         }
         // Gated DeltaNet (Qwen3.5).
         for (h, s, t) in [
@@ -306,11 +454,23 @@ pub fn tensor_map(g: &Gguf) -> Result<HashMap<String, Mapped>> {
             put(hf(&format!("linear_attn.{h}")), &gg(s), t);
         }
         // Mixture of experts: router, and each expert of the stacked tensors.
-        put(hf("mlp.gate.weight"), &gg("ffn_gate_inp.weight"), Transform::None);
+        put(
+            hf("mlp.gate.weight"),
+            &gg("ffn_gate_inp.weight"),
+            Transform::None,
+        );
         let experts = meta_u(g, "expert_count").unwrap_or(0) as usize;
         for e in 0..experts {
-            for (h, s) in [("gate_proj", "ffn_gate_exps"), ("up_proj", "ffn_up_exps"), ("down_proj", "ffn_down_exps")] {
-                put(hf(&format!("mlp.experts.{e}.{h}.weight")), &gg(&format!("{s}.weight")), Transform::Expert(e));
+            for (h, s) in [
+                ("gate_proj", "ffn_gate_exps"),
+                ("up_proj", "ffn_up_exps"),
+                ("down_proj", "ffn_down_exps"),
+            ] {
+                put(
+                    hf(&format!("mlp.experts.{e}.{h}.weight")),
+                    &gg(&format!("{s}.weight")),
+                    Transform::Expert(e),
+                );
             }
         }
     }
@@ -336,9 +496,20 @@ fn unpermute_rows(rows: usize, heads: usize) -> Vec<usize> {
 
 /// The file's tokenizer (byte-level BPE vocabularies).
 pub fn tokenizer(g: &Gguf) -> Result<bellows_tokenizer::Tokenizer> {
-    let s = |k: &str| g.meta.get(k).and_then(MetaValue::as_str).unwrap_or_default();
+    let s = |k: &str| {
+        g.meta
+            .get(k)
+            .and_then(MetaValue::as_str)
+            .unwrap_or_default()
+    };
     let strings = |k: &str| -> Vec<String> {
-        g.meta.get(k).and_then(MetaValue::as_array).unwrap_or_default().iter().filter_map(|v| v.as_str().map(String::from)).collect()
+        g.meta
+            .get(k)
+            .and_then(MetaValue::as_array)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|v| v.as_str().map(String::from))
+            .collect()
     };
     let tokens = strings("tokenizer.ggml.tokens");
     let merges = strings("tokenizer.ggml.merges");
@@ -353,8 +524,15 @@ pub fn tokenizer(g: &Gguf) -> Result<bellows_tokenizer::Tokenizer> {
             _ => 1,
         })
         .collect();
-    let bos = g.meta.get("tokenizer.ggml.bos_token_id").and_then(MetaValue::as_u64).map(|b| b as u32);
-    let add_bos = g.meta.get("tokenizer.ggml.add_bos_token").and_then(MetaValue::as_bool);
+    let bos = g
+        .meta
+        .get("tokenizer.ggml.bos_token_id")
+        .and_then(MetaValue::as_u64)
+        .map(|b| b as u32);
+    let add_bos = g
+        .meta
+        .get("tokenizer.ggml.add_bos_token")
+        .and_then(MetaValue::as_bool);
     let vocab = bellows_tokenizer::GgufVocab {
         model: s("tokenizer.ggml.model"),
         pre: s("tokenizer.ggml.pre"),
@@ -364,13 +542,21 @@ pub fn tokenizer(g: &Gguf) -> Result<bellows_tokenizer::Tokenizer> {
         bos,
         add_bos,
     };
-    bellows_tokenizer::Tokenizer::from_gguf(&vocab).map_err(|e| Error::Format(format!("GGUF tokenizer: {}", e.0)))
+    bellows_tokenizer::Tokenizer::from_gguf(&vocab)
+        .map_err(|e| Error::Format(format!("GGUF tokenizer: {}", e.0)))
 }
 
 /// The chat template with the BOS and EOS token texts, when the file has one.
 pub fn chat_template(g: &Gguf) -> Option<(String, String, String)> {
-    let source = g.meta.get("tokenizer.chat_template").and_then(MetaValue::as_str)?;
-    let tokens = g.meta.get("tokenizer.ggml.tokens").and_then(MetaValue::as_array).unwrap_or_default();
+    let source = g
+        .meta
+        .get("tokenizer.chat_template")
+        .and_then(MetaValue::as_str)?;
+    let tokens = g
+        .meta
+        .get("tokenizer.ggml.tokens")
+        .and_then(MetaValue::as_array)
+        .unwrap_or_default();
     let text = |k: &str| {
         g.meta
             .get(k)
@@ -380,7 +566,11 @@ pub fn chat_template(g: &Gguf) -> Option<(String, String, String)> {
             .unwrap_or_default()
             .to_string()
     };
-    Some((source.to_string(), text("tokenizer.ggml.bos_token_id"), text("tokenizer.ggml.eos_token_id")))
+    Some((
+        source.to_string(),
+        text("tokenizer.ggml.bos_token_id"),
+        text("tokenizer.ggml.eos_token_id"),
+    ))
 }
 
 #[cfg(test)]
@@ -401,10 +591,19 @@ mod tests {
     #[test]
     fn rope_freqs_become_llama3_scaling() {
         for (factor, rot, theta) in [(8.0, 128, 500_000.0), (32.0, 64, 500_000.0)] {
-            let llama3 = RopeScaling::Llama3 { factor, low_freq_factor: 1.0, high_freq_factor: 4.0, original_max: 8192.0 };
+            let llama3 = RopeScaling::Llama3 {
+                factor,
+                low_freq_factor: 1.0,
+                high_freq_factor: 4.0,
+                original_max: 8192.0,
+            };
             let base = RopeScaling::None.inv_freq(rot, theta).0;
             let want = llama3.inv_freq(rot, theta).0;
-            let factors: Vec<f64> = base.iter().zip(&want).map(|(b, s)| f64::from((b / s) as f32)).collect();
+            let factors: Vec<f64> = base
+                .iter()
+                .zip(&want)
+                .map(|(b, s)| f64::from((b / s) as f32))
+                .collect();
             let v = llama3_from_factors(&factors, rot, theta).unwrap();
             let f = |k: &str| v[k].as_f64().unwrap();
             let got = RopeScaling::Llama3 {
@@ -424,6 +623,9 @@ mod tests {
         odd[3] = 5.0;
         odd[31] = 8.0;
         assert!(llama3_from_factors(&odd, 64, 500_000.0).is_err());
-        assert!(llama3_from_factors(&[1.0; 5], 64, 500_000.0).is_err(), "wrong count");
+        assert!(
+            llama3_from_factors(&[1.0; 5], 64, 500_000.0).is_err(),
+            "wrong count"
+        );
     }
 }

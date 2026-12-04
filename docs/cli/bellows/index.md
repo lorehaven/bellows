@@ -10,7 +10,7 @@ permalink: /cli/bellows/
 
 * Crate `bellows` (`crates/bellows`), version `0.1.0`, edition 2024, `rust-version = "1.90"`, MIT.
 * Argument parsing: `quench-args` (derive). The HTTP server is the [bellows-server](../../crates/bellows-server/index.md) crate on `quench-http` and `tokio`.
-* Runs on one Vulkan GPU. There is no CPU backend (`--device cpu` is refused).
+* Runs on one Vulkan GPU, or on the CPU with `--device cpu` (dense Qwen3/Qwen2 decoders and the encoders; see [Deployment](../../guides/deployment.md#on-the-cpu)).
 
 ## Install
 

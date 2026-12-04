@@ -2,7 +2,7 @@
 title: Testing
 parent: bellows-core
 grand_parent: Crates
-nav_order: 5
+nav_order: 6
 ---
 
 ## The crate's own tests

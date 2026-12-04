@@ -17,31 +17,69 @@ fn main() {
         let kp = ctx.buffer(pool, MemoryKind::Device).unwrap();
         let vp = ctx.buffer(pool, MemoryKind::Device).unwrap();
         let mut rec = ctx.record().unwrap();
-        rec.fill(kp.all(), 0x3c003c00).unwrap();
-        rec.fill(vp.all(), 0x3c003c00).unwrap();
+        rec.fill(kp.all(), 0x3c00_3c00).unwrap();
+        rec.fill(vp.all(), 0x3c00_3c00).unwrap();
         rec.submit().unwrap();
-        let q = ctx.buffer(u64::from(rows * hq * dim) * 4, MemoryKind::Device).unwrap();
-        let out = ctx.buffer(u64::from(rows * hq * dim) * 4, MemoryKind::Device).unwrap();
+        let q = ctx
+            .buffer(u64::from(rows * hq * dim) * 4, MemoryKind::Device)
+            .unwrap();
+        let out = ctx
+            .buffer(u64::from(rows * hq * dim) * 4, MemoryKind::Device)
+            .unwrap();
         let info: Vec<u32> = (0..rows).flat_map(|r| [r, keys - 1]).collect();
         let tables: Vec<u32> = (0..rows * blocks_per_seq).collect();
         let binfo = ctx.buffer_from(&bellows_core::u32_bytes(&info)).unwrap();
         let btables = ctx.buffer_from(&bellows_core::u32_bytes(&tables)).unwrap();
-        let scratch = ctx.buffer(bellows_kernels::attention_scratch_bytes(hq, dim), MemoryKind::Device).unwrap();
-        let shape = AttentionShape { rows, hq, hkv, dim, block_size: bs, max_blocks: blocks_per_seq, scale: 0.1, max_keys: keys, kv };
+        let scratch = ctx
+            .buffer(
+                bellows_kernels::attention_scratch_bytes(hq, dim),
+                MemoryKind::Device,
+            )
+            .unwrap();
+        let shape = AttentionShape {
+            rows,
+            hq,
+            hkv,
+            dim,
+            block_size: bs,
+            max_blocks: blocks_per_seq,
+            scale: 0.1,
+            max_keys: keys,
+            kv,
+        };
         ctx.set_profiling(true).unwrap();
         let reps = 20;
         let mut rec = ctx.record().unwrap();
         for _ in 0..reps {
-            k.paged_attention(&mut rec, q.all(), kp.all(), vp.all(), out.all(), binfo.all(), btables.all(), None, Some(scratch.all()), shape)
-                .unwrap();
+            k.paged_attention(
+                &mut rec,
+                q.all(),
+                kp.all(),
+                vp.all(),
+                out.all(),
+                binfo.all(),
+                btables.all(),
+                None,
+                Some(scratch.all()),
+                shape,
+            )
+            .unwrap();
         }
         rec.submit().unwrap();
         ctx.set_profiling(false).unwrap();
         let prof = ctx.take_profile();
         let bytes = 2.0 * f64::from(rows * keys * hkv * dim) * kv.bytes() as f64;
         for p in prof {
-            let us = p.total.as_secs_f64() * 1e6 / reps as f64;
-            println!("{kv:?} rows {rows} keys {keys}: {:<20} {us:8.1} us  {:6.0} GB/s", p.name, if p.name.starts_with("paged") { bytes / us / 1e3 } else { 0.0 });
+            let us = p.total.as_secs_f64() * 1e6 / f64::from(reps);
+            println!(
+                "{kv:?} rows {rows} keys {keys}: {:<20} {us:8.1} us  {:6.0} GB/s",
+                p.name,
+                if p.name.starts_with("paged") {
+                    bytes / us / 1e3
+                } else {
+                    0.0
+                }
+            );
         }
     }
 }

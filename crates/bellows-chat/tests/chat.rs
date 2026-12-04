@@ -1,5 +1,5 @@
-//! Chat templates against Jinja2 renders (data/qwen3_template_cases.json, made with HF's
-//! settings: trim_blocks, lstrip_blocks, tojson = json.dumps(ensure_ascii=False)), and the
+//! Chat templates against Jinja2 renders (`data/qwen3_template_cases.json`, made with HF's
+//! settings: `trim_blocks`, `lstrip_blocks`, tojson = `json.dumps(ensure_ascii=False)`), and the
 //! streaming helpers.
 
 use bellows_chat::reasoning::{self, ReasoningStream};
@@ -20,7 +20,12 @@ fn qwen3_template_matches_jinja2() {
             extra.insert("enable_thinking", t.clone());
         }
         let got = template
-            .render(&input["messages"], input.get("tools"), input["add_generation_prompt"].as_bool().unwrap(), Some(&extra))
+            .render(
+                &input["messages"],
+                input.get("tools"),
+                input["add_generation_prompt"].as_bool().unwrap(),
+                Some(&extra),
+            )
             .unwrap();
         assert_eq!(got, want, "case {}", quench_serde::json::to_string(input));
     }
@@ -65,7 +70,10 @@ fn hermes_tool_calls() {
     assert_eq!(content, "Let me check.");
     assert_eq!(calls.len(), 2);
     assert_eq!(calls[0].name, "get_weather");
-    assert_eq!(quench_serde::json::parse(&calls[0].arguments).unwrap()["city"], Value::String("Kraków".into()));
+    assert_eq!(
+        quench_serde::json::parse(&calls[0].arguments).unwrap()["city"],
+        Value::String("Kraków".into())
+    );
     assert_eq!(calls[1].arguments, "{}");
     // Broken JSON stays content; no markup means no calls.
     let (content, calls) = parse_hermes("<tool_call>{oops</tool_call> done");
@@ -75,21 +83,41 @@ fn hermes_tool_calls() {
     // Streaming never leaks the markup.
     let mut s = ToolStream::default();
     let mut streamed = String::new();
-    for piece in ["Sure", ". <tool", "_call>\n{\"name\": \"t\", ", "\"arguments\": {}}\n</tool_call>"] {
+    for piece in [
+        "Sure",
+        ". <tool",
+        "_call>\n{\"name\": \"t\", ",
+        "\"arguments\": {}}\n</tool_call>",
+    ] {
         streamed.push_str(&s.push(piece));
     }
     let (rest, calls) = s.finish();
-    assert_eq!(streamed, "Sure.", "the space before the call is dropped at the end");
+    assert_eq!(
+        streamed, "Sure.",
+        "the space before the call is dropped at the end"
+    );
     assert_eq!(rest, "");
     assert_eq!(calls[0].name, "t");
 }
 
 #[test]
 fn think_blocks() {
-    assert_eq!(reasoning::split("<think>\nplan\n</think>\n\nanswer", false), (Some("plan".into()), "answer".into()));
-    assert_eq!(reasoning::split("plan</think>answer", true), (Some("plan".into()), "answer".into()));
-    assert_eq!(reasoning::split("just text", false), (None, "just text".into()));
-    assert_eq!(reasoning::split("just text", true), (Some("just text".into()), String::new()));
+    assert_eq!(
+        reasoning::split("<think>\nplan\n</think>\n\nanswer", false),
+        (Some("plan".into()), "answer".into())
+    );
+    assert_eq!(
+        reasoning::split("plan</think>answer", true),
+        (Some("plan".into()), "answer".into())
+    );
+    assert_eq!(
+        reasoning::split("just text", false),
+        (None, "just text".into())
+    );
+    assert_eq!(
+        reasoning::split("just text", true),
+        (Some("just text".into()), String::new())
+    );
     let mut s = ReasoningStream::default();
     let mut reasoning = String::new();
     let mut content = String::new();
@@ -106,7 +134,7 @@ fn think_blocks() {
     let mut content = String::new();
     for piece in ["<th", "e answer", " is 4"] {
         let d = s.push(piece);
-        assert!(d.reasoning.is_empty());
+        assert_eq!(d.reasoning, "");
         content.push_str(&d.content);
     }
     content.push_str(&s.finish().content);
@@ -135,29 +163,50 @@ fn qwen3_coder_xml_tool_calls() {
     assert_eq!(args.get("city").and_then(Value::as_str), Some("New York"));
     assert_eq!(args.get("days").and_then(Value::as_i64), Some(3));
     assert_eq!(args.get("metric").and_then(Value::as_bool), Some(true));
-    assert_eq!(args.get("tags").and_then(Value::as_array).map(Vec::len), Some(2));
+    assert_eq!(
+        args.get("tags").and_then(Value::as_array).map(Vec::len),
+        Some(2)
+    );
 
     // A string-typed parameter that looks like a number stays a string; without schemas
     // every value is text.
-    let (_, calls) = parse_tool_calls("<tool_call>\n<function=get_weather>\n<parameter=city>\n123\n</parameter>\n</function>\n</tool_call>", &tools);
-    assert_eq!(quench_serde::json::parse(&calls[0].arguments).unwrap().get("city").and_then(Value::as_str), Some("123"));
+    let (_, calls) = parse_tool_calls(
+        "<tool_call>\n<function=get_weather>\n<parameter=city>\n123\n</parameter>\n</function>\n</tool_call>",
+        &tools,
+    );
+    assert_eq!(
+        quench_serde::json::parse(&calls[0].arguments)
+            .unwrap()
+            .get("city")
+            .and_then(Value::as_str),
+        Some("123")
+    );
 
     // Streamed: the markup is held back and each block parsed at its `</tool_call>`; hermes JSON still works.
     let mut stream = ToolStream::new(tools.clone());
     let mut shown = String::new();
-    for piece in ["Sure. <tool", "_call>\n<function=get_weather>\n<parameter=days>\n2\n</parameter>\n</function>\n</tool_call>"] {
+    for piece in [
+        "Sure. <tool",
+        "_call>\n<function=get_weather>\n<parameter=days>\n2\n</parameter>\n</function>\n</tool_call>",
+    ] {
         shown.push_str(&stream.push(piece));
     }
     let (rest, calls) = stream.finish();
     assert_eq!(shown, "Sure.");
     assert_eq!(rest, "");
     assert_eq!(calls[0].arguments, r#"{"days": 2}"#);
-    let (_, calls) = parse_tool_calls("<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>", &tools);
+    let (_, calls) = parse_tool_calls(
+        "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>",
+        &tools,
+    );
     assert_eq!(calls[0].arguments, r#"{"city": "Paris"}"#);
 
     // Malformed XML stays content.
-    let (content, calls) = parse_tool_calls("<tool_call>\n<function=f>\n<parameter=x>\n1\n</function>\n</tool_call>", &tools);
-    assert!(calls.is_empty());
+    let (content, calls) = parse_tool_calls(
+        "<tool_call>\n<function=f>\n<parameter=x>\n1\n</function>\n</tool_call>",
+        &tools,
+    );
+    assert_eq!(calls, [] as [bellows_chat::tools::ToolCall; 0]);
     assert!(content.contains("<function=f>"));
 }
 
@@ -194,7 +243,11 @@ fn reasoning_stream_agrees_with_split() {
             r.push_str(&d.reasoning);
             c.push_str(&d.content);
             assert_eq!(c, want_c, "{text:?} size {size}");
-            assert_eq!(r, want_r.clone().unwrap_or_default(), "{text:?} size {size}");
+            assert_eq!(
+                r,
+                want_r.clone().unwrap_or_default(),
+                "{text:?} size {size}"
+            );
         }
     }
 }
@@ -203,12 +256,20 @@ fn reasoning_stream_agrees_with_split() {
 fn tool_call_whitespace_and_text_after_calls() {
     let call = "<tool_call>\n{\"name\": \"t\", \"arguments\": {}}\n</tool_call>";
     let (content, calls) = parse_hermes(&format!("x {call} y"));
-    assert_eq!((content.as_str(), calls.len()), ("x y", 1), "one space, not two");
+    assert_eq!(
+        (content.as_str(), calls.len()),
+        ("x y", 1),
+        "one space, not two"
+    );
     let (content, _) = parse_hermes(&format!("\n{call}\n{call}\n"));
     assert_eq!(content, "");
     let (content, _) = parse_hermes(&format!("before\n\n{call}\nafter\n"));
     assert_eq!(content, "before\n\nafter");
-    assert_eq!(parse_hermes("  no calls  \n").0, "  no calls  \n", "unchanged without calls");
+    assert_eq!(
+        parse_hermes("  no calls  \n").0,
+        "  no calls  \n",
+        "unchanged without calls"
+    );
 
     // Streaming: text after a complete call arrives as it is generated, not at the end.
     let mut s = ToolStream::default();
@@ -230,7 +291,11 @@ fn tool_call_whitespace_and_text_after_calls() {
         }
         let (rest, calls) = s.finish();
         got.push_str(&rest);
-        assert_eq!((got.as_str(), calls.len()), (want.as_str(), want_calls.len()), "size {size}");
+        assert_eq!(
+            (got.as_str(), calls.len()),
+            (want.as_str(), want_calls.len()),
+            "size {size}"
+        );
     }
     assert!(want.contains("{bad") && want_calls.len() == 2, "{want}");
 }
@@ -255,7 +320,10 @@ fn python_dumps_with_indent() {
         bellows_chat::json::python_dumps(&v, Some(2)),
         "{\n  \"a\": [\n    1,\n    {\n      \"b\": \"ł\"\n    }\n  ],\n  \"c\": {},\n  \"d\": []\n}"
     );
-    assert_eq!(bellows_chat::json::python_dumps(&v, None), r#"{"a": [1, {"b": "ł"}], "c": {}, "d": []}"#);
+    assert_eq!(
+        bellows_chat::json::python_dumps(&v, None),
+        r#"{"a": [1, {"b": "ł"}], "c": {}, "d": []}"#
+    );
 }
 
 #[test]
@@ -263,7 +331,10 @@ fn template_from_a_model_dir() {
     let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("chat_template_dir");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    assert!(ChatTemplate::from_model_dir(&dir).unwrap().is_none(), "no template: a base model");
+    assert!(
+        ChatTemplate::from_model_dir(&dir).unwrap().is_none(),
+        "no template: a base model"
+    );
     std::fs::write(
         dir.join("tokenizer_config.json"),
         r#"{"bos_token": {"content": "<s>"}, "eos_token": "</s>",
@@ -275,7 +346,11 @@ fn template_from_a_model_dir() {
     let messages = quench_serde::json::parse(r#"[{"role": "user", "content": "hi"}]"#).unwrap();
     assert_eq!(t.render(&messages, None, true, None).unwrap(), "<s>hi</s>");
     // chat_template.jinja wins over the config.
-    std::fs::write(dir.join("chat_template.jinja"), "{{ strftime_now('%Y') | length }}").unwrap();
+    std::fs::write(
+        dir.join("chat_template.jinja"),
+        "{{ strftime_now('%Y') | length }}",
+    )
+    .unwrap();
     let t = ChatTemplate::from_model_dir(&dir).unwrap().unwrap();
     assert_eq!(t.render(&messages, None, true, None).unwrap(), "4");
 }

@@ -2,6 +2,8 @@
 //! separators, keys in insertion order. HF chat templates call `tojson` and models were trained
 //! on that exact spelling, so it matters for prompts.
 
+use std::fmt::Write;
+
 use quench_serde::Value;
 
 /// `json.dumps(value, ensure_ascii=False, indent=indent)`.
@@ -73,7 +75,9 @@ fn string(s: &str, out: &mut String) {
             '\t' => out.push_str("\\t"),
             '\u{8}' => out.push_str("\\b"),
             '\u{c}' => out.push_str("\\f"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
             c => out.push(c),
         }
     }

@@ -164,14 +164,15 @@ pub fn gather_rows<'a>(
 
 `out[i, :] = x[idx[i], :]` for `rows` rows of `width` (picking the last row of each sequence before the LM head, for example). Errors: `idx` under `rows`, `out` under `rows * width`. `x` and the index range are not checked.
 
-## `CONV_KERNEL`, `DELTA_HEAD_DIM`
+## `CONV_KERNEL`, `DELTA_HEAD_DIM`, `DELTA_SPLIT`
 
 ```rust
 pub const CONV_KERNEL: u32 = 4;
 pub const DELTA_HEAD_DIM: u32 = 128;
+pub const DELTA_SPLIT: u32 = 4;
 ```
 
-Width of the short convolution and key/value head size of gated DeltaNet layers. They are specialization constants of the one build of `conv1d`/`conv_state` and `gated_delta`; models with other sizes are not supported.
+Width of the short convolution and key/value head size of gated DeltaNet layers. They are specialization constants of the one build of `conv1d`/`conv_state` and `gated_delta`; models with other sizes are not supported. `DELTA_SPLIT` is the number of threads per state column in `gated_delta` (its workgroup is `DELTA_HEAD_DIM x DELTA_SPLIT`): each holds `DELTA_HEAD_DIM / DELTA_SPLIT` state values, so more waves fit than with a whole column per thread (see [Shaders](shaders.md#gated_delta)).
 
 ## `Kernels::conv1d`
 

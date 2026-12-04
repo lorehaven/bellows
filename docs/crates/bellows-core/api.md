@@ -5,13 +5,14 @@ grand_parent: Crates
 nav_order: 2
 ---
 
-Public items of `bellows_core` (`crates/bellows-core/src/lib.rs` and `src/dtype.rs`), in source order. The CPU reference ops are on the next page: [API: `ops`](api-ops.md).
+Public items of `bellows_core` (`crates/bellows-core/src/lib.rs` and `src/dtype.rs`), in source order. The CPU reference ops are on the next page: [API: `ops`](api-ops.md); the fast CPU kernels of `--device cpu` on [API: `cpu`](api-cpu.md).
 
-All items are free functions or plain data types: no global state, no I/O, no `unsafe`. Every type here is `Send + Sync`. None of the functions carries `#[must_use]` (the workspace allows `clippy::must_use_candidate`).
+All items here are free functions or plain data types: no global state, no I/O, no `unsafe` (the crate's one `unsafe` call is in the CPU kernels, see [API: `cpu`](api-cpu.md#the-one-unsafe-call)). Every type here is `Send + Sync`. None of the functions carries `#[must_use]` (the workspace allows `clippy::must_use_candidate`).
 
 ## Crate root
 
 ```rust
+pub mod cpu;
 pub mod dtype;
 pub mod ops;
 

@@ -49,7 +49,7 @@ bellows-core       dtypes (bf16/f16/fp8), CPU reference ops
 bellows-vk         Vulkan: hand-written FFI, loader, device, buffers, pipelines, command recording
 ```
 
-### The one `unsafe` crate
+### Where `unsafe` is allowed
 
 Calling Vulkan is FFI, so it cannot be done without `unsafe`. All of it lives in `bellows-vk`:
 the library is opened with `dlopen`, every entry point is loaded once, and the crate exposes a
@@ -57,6 +57,11 @@ safe API (owned handles freed on drop, buffers checked against their sizes, push
 plain bytes). Every other crate has `unsafe_code = "forbid"`. Each `unsafe` block carries a
 `SAFETY:` note, and `bellows-vk` has tests that run on a real device. This is the same
 "confined, tested, documented exception" rule as `quench_core::env`.
+
+One more exception, decided 2026-12-04 for `--device cpu`: `bellows-core` makes one `unsafe`
+call, entering its AVX-512 BF16 matrix kernels (`#[target_feature]` code, about 1.7x the f32
+rate) after a run-time CPU check; the crate denies `unsafe_code` and allows it on that one
+function (`cpu_bf16::call`), whose soundness argument is written beside it.
 
 ### Shaders
 
@@ -379,6 +384,23 @@ refuses up front with the `--max-num-seqs` that fits; `generate` uses one slot.
 
 Qwen3.5-9B-FP8-dynamic (RedHatAI): greedy output equals HF transformers (weights dequantized
 to bf16, CPU) token for token; 64 tok/s single-stream on lorien.
+
+### GPU speed on ossiriand (2026-12-05, Radeon AI PRO R9700, RDNA4)
+
+Qwen3.5-9B-FP8-dynamic, 2048-token prompts, batch 1/8/32/64: prefill 3328/4099/4077/4038 ->
+4234/6953/6955/6937 tok/s, decode 47/233/708/962 -> 52/333/890/1273 tok/s. Changes:
+`gated_delta` with 4 threads per state column (register pressure); FP8 per-channel and
+per-tensor scales applied once per output; FP8 to the GEMM from 3 rows; a grouped tile order in
+both GEMMs (8 row tiles fastest within a group: bf16 lm_head prefill 2.2x); and the float8
+path: `VK_EXT_shader_float8` enabled when the driver has e4m3 matrices, activations quantized
+per row (`quant_fp8`, vLLM's FP8-dynamic scheme) and multiplied on the float8 units
+(`matmul_coop_f8`, about 240 TFLOP/s on prefill shapes, 530-570 GB/s at 8-64 rows).
+`ModelOptions::fp8_activations` / `BELLOWS_FP8_ACT=0` turn the last off. Checks: the float8
+GEMM matches its reference exactly; greedy output with and without agrees on 3 of 4 prompts
+(the 4th diverges, equally correct). Tried and dropped: double-buffered GEMM shared tiles
+(slower: occupancy), other GEMM tile shapes, `SPLIT = 8`. Open: single-sequence prefill of
+hybrid models (the gated delta rule runs token by token; a chunked form would parallelise it),
+and the vLLM comparison against this build. Details on [Performance](guides/performance.md).
 
 ## Next
 

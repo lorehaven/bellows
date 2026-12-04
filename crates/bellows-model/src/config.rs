@@ -9,6 +9,7 @@ use crate::{Error, Result};
 
 /// What the decoder architectures read from `config.json`.
 #[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::struct_excessive_bools)] // the checkpoint's on/off switches
 pub struct ModelConfig {
     pub architecture: String,
     pub model_type: String,
@@ -97,9 +98,14 @@ impl LinearAttention {
 
 /// Reads `rope_scaling` (`rope_type` or the older `type`), with HF's defaults.
 fn rope_scaling(s: &Value, max_positions: usize) -> Result<RopeScaling> {
-    let kind = s.get("rope_type").or_else(|| s.get("type")).and_then(Value::as_str).unwrap_or("default");
+    let kind = s
+        .get("rope_type")
+        .or_else(|| s.get("type"))
+        .and_then(Value::as_str)
+        .unwrap_or("default");
     let f = |k: &str| s.get(k).and_then(Value::as_f64);
-    let factor = || f("factor").ok_or_else(|| Error::Format(format!("rope_scaling {kind} without factor")));
+    let factor =
+        || f("factor").ok_or_else(|| Error::Format(format!("rope_scaling {kind} without factor")));
     let original_max = f("original_max_position_embeddings").unwrap_or(max_positions as f64);
     Ok(match kind {
         "default" => RopeScaling::None,
@@ -132,17 +138,25 @@ impl ModelConfig {
     pub fn from_dir(dir: &Path) -> Result<Self> {
         if crate::gguf_model::is_gguf(dir) {
             let g = crate::gguf::Gguf::open(dir)?;
-            return Self::from_json(&quench_serde::json::to_string(&crate::gguf_model::config_json(&g)?));
+            return Self::from_json(&quench_serde::json::to_string(
+                &crate::gguf_model::config_json(&g)?,
+            ));
         }
         let path = dir.join("config.json");
-        let text = std::fs::read_to_string(&path).map_err(|e| Error::Io(format!("{}: {e}", path.display())))?;
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| Error::Io(format!("{}: {e}", path.display())))?;
         Self::from_json(&text)
     }
 
+    #[allow(clippy::too_many_lines)]
     pub fn from_json(text: &str) -> Result<Self> {
-        let top = quench_serde::json::parse(text).map_err(|e| Error::Format(format!("config.json: {e}")))?;
+        let top = quench_serde::json::parse(text)
+            .map_err(|e| Error::Format(format!("config.json: {e}")))?;
         // Multimodal checkpoints keep the language model's fields in `text_config`.
-        let v = top.get("text_config").filter(|t| t.is_object()).unwrap_or(&top);
+        let v = top
+            .get("text_config")
+            .filter(|t| t.is_object())
+            .unwrap_or(&top);
         let num = |k: &str| v.get(k).and_then(Value::as_u64).map(|n| n as usize);
         let req = |k: &str| num(k).ok_or_else(|| Error::Format(format!("config.json has no {k}")));
         let architecture = top
@@ -150,20 +164,33 @@ impl ModelConfig {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
-        let model_type = top.get("model_type").and_then(Value::as_str).unwrap_or_default().to_string();
+        let model_type = top
+            .get("model_type")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
         let hidden = req("hidden_size")?;
         let heads = req("num_attention_heads")?;
         let max_positions = num("max_position_embeddings").unwrap_or(4096);
         // Newer configs: `rope_parameters` (theta, type and partial factor together).
         let rope_params = v.get("rope_parameters").filter(|s| s.is_object());
-        let rope_scaling = match v.get("rope_scaling").filter(|s| !matches!(s, Value::Null)).or(rope_params) {
+        let rope_scaling = match v
+            .get("rope_scaling")
+            .filter(|s| !matches!(s, Value::Null))
+            .or(rope_params)
+        {
             None => RopeScaling::None,
             Some(s) => rope_scaling(s, max_positions)?,
         };
-        let rope_f = |k: &str| v.get(k).and_then(Value::as_f64).or_else(|| rope_params.and_then(|r| r.get(k)).and_then(Value::as_f64));
+        let rope_f = |k: &str| {
+            v.get(k)
+                .and_then(Value::as_f64)
+                .or_else(|| rope_params.and_then(|r| r.get(k)).and_then(Value::as_f64))
+        };
         let flag = |k: &str| v.get(k).and_then(Value::as_bool).unwrap_or(false);
         let head_dim = num("head_dim").unwrap_or(hidden / heads);
-        let rotary_dim = (head_dim as f64 * rope_f("partial_rotary_factor").unwrap_or(1.0)) as usize;
+        let rotary_dim =
+            (head_dim as f64 * rope_f("partial_rotary_factor").unwrap_or(1.0)) as usize;
         let layers = req("num_hidden_layers")?;
         let layer_kinds = match v.get("layer_types").and_then(Value::as_array) {
             Some(list) => list
@@ -177,10 +204,14 @@ impl ModelConfig {
             None => vec![LayerKind::Attention; layers],
         };
         if layer_kinds.len() != layers {
-            return Err(Error::Format(format!("{} layer_types for {layers} layers", layer_kinds.len())));
+            return Err(Error::Format(format!(
+                "{} layer_types for {layers} layers",
+                layer_kinds.len()
+            )));
         }
         let linear = if layer_kinds.contains(&LayerKind::Linear) {
-            let lin = |k: &str| num(k).ok_or_else(|| Error::Format(format!("config.json has no {k}")));
+            let lin =
+                |k: &str| num(k).ok_or_else(|| Error::Format(format!("config.json has no {k}")));
             Some(LinearAttention {
                 k_heads: lin("linear_num_key_heads")?,
                 v_heads: lin("linear_num_value_heads")?,
@@ -194,15 +225,32 @@ impl ModelConfig {
             None
         };
         let qwen35 = matches!(model_type.as_str(), "qwen3_5" | "qwen3_5_text");
-        let mrope_section = match rope_params.and_then(|r| r.get("mrope_section")).and_then(Value::as_array) {
+        let mrope_section = match rope_params
+            .and_then(|r| r.get("mrope_section"))
+            .and_then(Value::as_array)
+        {
             Some(a) if a.len() == 3 && a.iter().all(|v| v.as_u64().is_some()) => {
-                if !rope_params.and_then(|r| r.get("mrope_interleaved")).and_then(Value::as_bool).unwrap_or(false) {
-                    return Err(Error::Unsupported("multimodal rotary sections that are not interleaved".into()));
+                if !rope_params
+                    .and_then(|r| r.get("mrope_interleaved"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    return Err(Error::Unsupported(
+                        "multimodal rotary sections that are not interleaved".into(),
+                    ));
                 }
-                let s: Vec<usize> = a.iter().filter_map(Value::as_u64).map(|n| n as usize).collect();
+                let s: Vec<usize> = a
+                    .iter()
+                    .filter_map(Value::as_u64)
+                    .map(|n| n as usize)
+                    .collect();
                 Some([s[0], s[1], s[2]])
             }
-            Some(a) => return Err(Error::Format(format!("mrope_section {a:?}: three integers expected"))),
+            Some(a) => {
+                return Err(Error::Format(format!(
+                    "mrope_section {a:?}: three integers expected"
+                )));
+            }
             None => None,
         };
         let experts = num("num_experts").unwrap_or(0);
@@ -220,19 +268,33 @@ impl ModelConfig {
         let mlp_only: Vec<usize> = v
             .get("mlp_only_layers")
             .and_then(Value::as_array)
-            .map(|a| a.iter().filter_map(Value::as_u64).map(|n| n as usize).collect())
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_u64)
+                    .map(|n| n as usize)
+                    .collect()
+            })
             .unwrap_or_default();
         let step = num("decoder_sparse_step").unwrap_or(1).max(1);
-        let moe_layers = (0..layers).map(|l| moe.is_some() && !mlp_only.contains(&l) && (l + 1) % step == 0).collect();
+        let moe_layers = (0..layers)
+            .map(|l| moe.is_some() && !mlp_only.contains(&l) && (l + 1) % step == 0)
+            .collect();
         let eos_tokens = match v.get("eos_token_id") {
-            Some(Value::Array(ids)) => ids.iter().filter_map(Value::as_u64).map(|i| i as u32).collect(),
+            Some(Value::Array(ids)) => ids
+                .iter()
+                .filter_map(Value::as_u64)
+                .map(|i| i as u32)
+                .collect(),
             Some(id) => id.as_u64().map(|i| vec![i as u32]).unwrap_or_default(),
             None => vec![],
         };
         // Qwen configs carry a window with `use_sliding_window: false`; Mistral's applies as given.
         let sliding_window = match v.get("use_sliding_window").and_then(Value::as_bool) {
             Some(false) => None,
-            _ => v.get("sliding_window").and_then(Value::as_u64).map(|w| w as usize),
+            _ => v
+                .get("sliding_window")
+                .and_then(Value::as_u64)
+                .map(|w| w as usize),
         };
         Ok(Self {
             sliding_window,
@@ -254,7 +316,10 @@ impl ModelConfig {
             kv_heads: num("num_key_value_heads").unwrap_or(heads),
             head_dim,
             vocab: req("vocab_size")?,
-            rms_eps: v.get("rms_norm_eps").and_then(Value::as_f64).unwrap_or(1e-6) as f32,
+            rms_eps: v
+                .get("rms_norm_eps")
+                .and_then(Value::as_f64)
+                .unwrap_or(1e-6) as f32,
             rope_theta: rope_f("rope_theta").unwrap_or(10_000.0),
             rope_scaling,
             tie_embeddings: v
@@ -272,8 +337,13 @@ impl ModelConfig {
         match self.model_type.as_str() {
             // Linear biases come with the checkpoint (Llama `attention_bias`/`mlp_bias`, Qwen2's
             // q/k/v): any `.bias` next to a weight is used.
-            "qwen3" | "qwen2" | "llama" | "mistral" | "qwen3_5" | "qwen3_5_text" | "qwen3_moe" => Ok(()),
-            other => Err(Error::Unsupported(format!("model type {other} ({})", self.architecture))),
+            "qwen3" | "qwen2" | "llama" | "mistral" | "qwen3_5" | "qwen3_5_text" | "qwen3_moe" => {
+                Ok(())
+            }
+            other => Err(Error::Unsupported(format!(
+                "model type {other} ({})",
+                self.architecture
+            ))),
         }
     }
 }

@@ -35,7 +35,12 @@ pub struct TextPipeline {
 
 impl TextPipeline {
     /// `tools`: parse tool calls, typing XML-form parameters by these tool definitions.
-    pub fn new(stops: Vec<String>, skip_special: bool, reasoning: Option<bool>, tools: Option<Vec<Value>>) -> Self {
+    pub fn new(
+        stops: Vec<String>,
+        skip_special: bool,
+        reasoning: Option<bool>,
+        tools: Option<Vec<Value>>,
+    ) -> Self {
         Self {
             detok: Detokenizer::new(skip_special),
             stop: StopMatcher::new(stops),
@@ -60,7 +65,11 @@ impl TextPipeline {
     pub fn push(&mut self, tokenizer: &Tokenizer, token: u32) -> Delta {
         let text = self.detok.push(tokenizer, token);
         self.tokens += 1;
-        let text = if self.tokens <= self.min_tokens { text } else { self.stop.push(&text) };
+        let text = if self.tokens <= self.min_tokens {
+            text
+        } else {
+            self.stop.push(&text)
+        };
         self.route(&text)
     }
 
@@ -68,9 +77,15 @@ impl TextPipeline {
         let mut delta = match &mut self.reasoning {
             Some(r) => {
                 let d = r.push(text);
-                Delta { reasoning: d.reasoning, content: d.content }
+                Delta {
+                    reasoning: d.reasoning,
+                    content: d.content,
+                }
             }
-            None => Delta { reasoning: String::new(), content: text.to_string() },
+            None => Delta {
+                reasoning: String::new(),
+                content: text.to_string(),
+            },
         };
         if let Some(t) = &mut self.tools {
             delta.content = t.push(&delta.content);

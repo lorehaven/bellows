@@ -27,7 +27,9 @@ pub struct ChatTemplate {
 
 impl std::fmt::Debug for ChatTemplate {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ChatTemplate").field("eos_token", &self.eos_token).finish_non_exhaustive()
+        f.debug_struct("ChatTemplate")
+            .field("eos_token", &self.eos_token)
+            .finish_non_exhaustive()
     }
 }
 
@@ -35,7 +37,11 @@ impl std::fmt::Debug for ChatTemplate {
 fn token_text(v: Option<&Value>) -> String {
     match v {
         Some(Value::String(s)) => s.clone(),
-        Some(Value::Object(m)) => m.get("content").and_then(Value::as_str).unwrap_or_default().to_string(),
+        Some(Value::Object(m)) => m
+            .get("content")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
         _ => String::new(),
     }
 }
@@ -61,8 +67,15 @@ impl ChatTemplate {
                 _ => None,
             },
         };
-        let Some(source) = source else { return Ok(None) };
-        Self::new(&source, &token_text(config.get("bos_token")), &token_text(config.get("eos_token"))).map(Some)
+        let Some(source) = source else {
+            return Ok(None);
+        };
+        Self::new(
+            &source,
+            &token_text(config.get("bos_token")),
+            &token_text(config.get("eos_token")),
+        )
+        .map(Some)
     }
 
     pub fn new(source: &str, bos_token: &str, eos_token: &str) -> Result<Self, Error> {
@@ -71,23 +84,42 @@ impl ChatTemplate {
         env.set_lstrip_blocks(true);
         env.add_filter("tojson", |v, args| {
             let indent = args.get(0, "indent");
-            Ok(Value::String(python_dumps(v, indent.and_then(Value::as_u64).map(|n| n as usize))))
+            Ok(Value::String(python_dumps(
+                v,
+                indent.and_then(Value::as_u64).map(|n| n as usize),
+            )))
         });
         env.add_function("raise_exception", |args| {
-            let msg = args.positional.first().and_then(Value::as_str).unwrap_or("raise_exception").to_string();
+            let msg = args
+                .positional
+                .first()
+                .and_then(Value::as_str)
+                .unwrap_or("raise_exception")
+                .to_string();
             Err(TemplateError::new(ErrorKind::InvalidOperation, msg))
         });
         env.add_function("strftime_now", |args| {
             // Templates use it for "today's date" (Llama 3 asks for `%d %b %Y`). UTC.
-            let format = args.positional.first().and_then(Value::as_str).unwrap_or("%d %b %Y");
-            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+            let format = args
+                .positional
+                .first()
+                .and_then(Value::as_str)
+                .unwrap_or("%d %b %Y");
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
             Ok(Value::String(strftime(format, now)))
         });
-        env.add_template("chat", source).map_err(|e| Error(e.to_string()))?;
-        Ok(Self { env, bos_token: bos_token.into(), eos_token: eos_token.into() })
+        env.add_template("chat", source)
+            .map_err(|e| Error(e.to_string()))?;
+        Ok(Self {
+            env,
+            bos_token: bos_token.into(),
+            eos_token: eos_token.into(),
+        })
     }
 
-    /// Renders `messages` (OpenAI shape). `extra` holds `chat_template_kwargs` such as
+    /// Renders `messages` (`OpenAI` shape). `extra` holds `chat_template_kwargs` such as
     /// `enable_thinking`; they become template variables.
     pub fn render(
         &self,
@@ -109,22 +141,28 @@ impl ChatTemplate {
                 ctx.insert(k.clone(), v.clone());
             }
         }
-        self.env.render("chat", &Value::Object(ctx)).map_err(|e| Error(e.to_string()))
+        self.env
+            .render("chat", &Value::Object(ctx))
+            .map_err(|e| Error(e.to_string()))
     }
 }
 
-/// OpenAI requests may send tool-call `arguments` as a JSON string; templates expect a mapping
+/// `OpenAI` requests may send tool-call `arguments` as a JSON string; templates expect a mapping
 /// (vLLM and transformers parse it the same way). Content given as a list of text parts is kept
 /// as is: templates handle both forms.
 fn normalise_messages(messages: &Value) -> Value {
-    let Value::Array(list) = messages else { return messages.clone() };
+    let Value::Array(list) = messages else {
+        return messages.clone();
+    };
     Value::Array(
         list.iter()
             .map(|m| {
                 let mut m = m.clone();
                 if let Some(Value::Array(calls)) = m.get_mut("tool_calls") {
                     for call in calls {
-                        if let Some(args) = call.get_mut("function").and_then(|f| f.get_mut("arguments"))
+                        if let Some(args) = call
+                            .get_mut("function")
+                            .and_then(|f| f.get_mut("arguments"))
                             && let Value::String(text) = args
                             && let Ok(parsed) = quench_serde::json::parse(text)
                         {
@@ -141,9 +179,29 @@ fn normalise_messages(messages: &Value) -> Value {
 /// Python's `strftime` for a Unix time in UTC: `%Y %y %m %d %e %j %H %I %M %S %p %a %A %b %B
 /// %h %F %T %D %%`; any other `%x` is written as it stands.
 pub(crate) fn strftime(format: &str, unix_secs: u64) -> String {
-    const MONTHS: [&str; 12] =
-        ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
-    const DAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+    const MONTHS: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    const DAYS: [&str; 7] = [
+        "Sunday",
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+    ];
     /// Days before each month in a common year.
     const BEFORE: [i64; 12] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
     let days = (unix_secs / 86_400) as i64;
@@ -211,8 +269,14 @@ mod tests {
         // python3 -c 'import time; print(time.strftime(F, time.gmtime(T)))'
         let t = 1_796_390_228; // 2026-12-04 13:17:08 UTC, a Friday
         assert_eq!(strftime("%d %b %Y", t), "04 Dec 2026");
-        assert_eq!(strftime("%A %B %e, %Y %I:%M %p", t), "Friday December  4, 2026 01:17 PM");
-        assert_eq!(strftime("%F %T %j %y %D %a %h %%", t), "2026-12-04 13:17:08 338 26 12/04/26 Fri Dec %");
+        assert_eq!(
+            strftime("%A %B %e, %Y %I:%M %p", t),
+            "Friday December  4, 2026 01:17 PM"
+        );
+        assert_eq!(
+            strftime("%F %T %j %y %D %a %h %%", t),
+            "2026-12-04 13:17:08 338 26 12/04/26 Fri Dec %"
+        );
         assert_eq!(strftime("%Y-%m-%d %H %q", 951_782_400), "2000-02-29 00 %q"); // leap day
         assert_eq!(strftime("%j", 978_220_800), "366"); // 2000-12-31
         assert_eq!(strftime("%a %F", 0), "Thu 1970-01-01");

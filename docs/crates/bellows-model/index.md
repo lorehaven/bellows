@@ -6,7 +6,7 @@ has_children: true
 permalink: /crates/bellows-model/
 ---
 
-`bellows-model` (crate `bellows_model`) finds a model, reads its weights and configuration, and runs it on the GPU through [bellows-kernels](../bellows-kernels/index.md). It reads Hugging Face model directories (`config.json` plus `.safetensors` files, single or sharded) and GGUF files (llama.cpp's format, single or split), and runs three kinds of network: decoder language models ([`DenseModel`](api-dense.md#densemodel)), RoBERTa-family cross-encoders ([`EncoderModel`](api-encoder.md#encodermodel)) and the Qwen3.5 vision tower ([`VisionTower`](api-vision.md#visiontower)). Every GPU model has a CPU twin in f32 that exists to check it. It replaces what vLLM, PyTorch and HF transformers do for bellows: loading, quantized weights, the forward pass and the KV cache layout. Scheduling, sampling and the block manager live in [bellows-engine](../bellows-engine/index.md).
+`bellows-model` (crate `bellows_model`) finds a model, reads its weights and configuration, and runs it on the GPU through [bellows-kernels](../bellows-kernels/index.md). It reads Hugging Face model directories (`config.json` plus `.safetensors` files, single or sharded) and GGUF files (llama.cpp's format, single or split), and runs three kinds of network: decoder language models ([`DenseModel`](api-dense.md#densemodel)), RoBERTa-family cross-encoders ([`EncoderModel`](api-encoder.md#encodermodel)) and the Qwen3.5 vision tower ([`VisionTower`](api-vision.md#visiontower)). Every GPU model has a CPU twin in f32 that exists to check it; the dense decoders and the encoders also have fast CPU versions for serving ([`CpuModel`](api-cpu.md#cpumodel), [`CpuEncoder`](api-cpu.md#cpuencoder)). It replaces what vLLM, PyTorch and HF transformers do for bellows: loading, quantized weights, the forward pass and the KV cache layout. Scheduling, sampling and the block manager live in [bellows-engine](../bellows-engine/index.md).
 
 * Version: `0.1.0`. Edition 2024. `rust-version = "1.90"`. License MIT. No features. The workspace sets `unsafe_code = "forbid"`; the crate has no `unsafe`.
 * Architectures (decoders): Qwen2/Qwen2.5, Qwen3, Qwen3-MoE, Qwen3.5 hybrids (gated `DeltaNet` linear attention + gated attention, interleaved M-RoPE), Llama, Mistral (accepted, untested). Encoders: XLM-RoBERTa / RoBERTa sequence classifiers (rerankers). Vision: the Qwen3.5 ViT. See [Architectures](architectures.md).
@@ -41,6 +41,7 @@ No other crates. `quench-image` is a dev-dependency only: the library takes alre
 |---|---|---|
 | crate root | `Error`, `Result`, `resolve` | [API: crate root](api.md) |
 | `config` | `ModelConfig` and its parts, read from `config.json` | [API: config](api-config.md) |
+| `cpu` | `CpuModel`, `CpuEncoder`, `CpuOptions`: the models on the CPU for serving (`--device cpu`) | [API: cpu](api-cpu.md) |
 | `dense` | `DenseModel`, `ModelOptions`, `Batch`, `Row`, `Output`, `BatchOutput`, `KvFormat` | [API: dense](api-dense.md) |
 | `encoder` | `EncoderConfig`, `EncoderModel`, `ReferenceEncoder`, `is_encoder` | [API: encoder](api-encoder.md) |
 | `gguf` | the GGUF file reader: `Gguf`, `GgufTensor`, `GgmlType`, `MetaValue` | [API: gguf](api-gguf.md) |
@@ -52,7 +53,7 @@ No other crates. `quench-image` is a dev-dependency only: the library takes alre
 ## Where to go next
 
 * [Usage](usage.md): worked examples, from resolving a model to image prompts.
-* API reference: [crate root](api.md), [config](api-config.md), [dense](api-dense.md), [encoder](api-encoder.md), [gguf](api-gguf.md), [gguf_model](api-gguf-model.md), [reference](api-reference.md), [safetensors](api-safetensors.md), [vision](api-vision.md).
+* API reference: [crate root](api.md), [config](api-config.md), [cpu](api-cpu.md), [dense](api-dense.md), [encoder](api-encoder.md), [gguf](api-gguf.md), [gguf_model](api-gguf-model.md), [reference](api-reference.md), [safetensors](api-safetensors.md), [vision](api-vision.md).
 * [Configuration](configuration.md): `ModelOptions` fields, defaults and ranges; files and environment variables read.
 * [Errors](errors.md): the `Error` variants and the messages each loader produces.
 * [Architectures](architectures.md): every accepted `model_type`, the config keys read and what is refused.

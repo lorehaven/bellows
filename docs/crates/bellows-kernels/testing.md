@@ -15,7 +15,7 @@ cargo test --release -p bellows-kernels
 
 * Every GPU test opens `Context::new(None)` and `Kernels::new`. With `BELLOWS_SKIP_GPU` set (any value) they return immediately and pass; without a usable device they panic in `Context::new(None).unwrap()`.
 * Inputs are deterministic pseudo-random values in [-1, 1) (xorshift); weights are rounded through bf16 (or fp8/int4) first, so the reference sees exactly the weights the GPU sees.
-* On the dev box (Radeon 7900 XTX) all 14 tests pass in about 65 s in release mode; `paged_attention_and_kv_store_match_reference` takes most of it.
+* On the dev box (Radeon 7900 XTX) all 15 tests pass in about 65 s in release mode (the float8 test skips there); `paged_attention_and_kv_store_match_reference` takes most of it. On ossiriand's R9700 (RDNA4) all 15 run, in about 35 s.
 
 | Test | What it checks |
 |---|---|
@@ -23,6 +23,7 @@ cargo test --release -p bellows-kernels
 | `matmul_matches_reference` | `matmul` (Auto) with accumulation on 4 shapes, including `k = 2` (the Basic kernel) |
 | `every_matmul_kernel_matches_reference` | `Basic`, `Matvec`, `Auto` and (with device support) `Coop` on 9 shapes covering 1-8 rows, row blocks past 8, GEMM tile edges in M and N; tolerance `1e-3` (f32 kernels) or `1e-3 + 2e-3 * sqrt(k) * magnitude` (f16 GEMM) |
 | `fp8_matmul_matches_reference` | fp8 weights with per-tensor, per-channel and 128 x 128 block scales through `Matvec`, `Auto`, `Coop` |
+| `fp8_act_matmul_matches_reference` | the float8 path (skipped without e4m3 cooperative matrices, so it runs only on RDNA4): `quant_fp8` gives each row the scale `max / 448`, every byte the nearest e4m3 to `x / scale` or its neighbour (the rounding goes through f16), zero padding rows with scale 0; then `matmul_fp8_act` matches, to `1e-4` per row, a reference built from the GPU's own bytes and scales. Rows spanning 10^-3 to 10^3 and an all-zero row; 1 to 300 rows, `n` 64 to 512 (272 for an edge tile); per-channel and per-tensor scales, with bias and with accumulation |
 | `int4_matmul_matches_reference` | int4 weights with groups, scale and zero, same kinds |
 | `matmul_bias_matches_reference` | a bias is added once per output, with and without accumulation, by every build |
 | `embed_rmsnorm_silu_match_reference` | `embed`, `rmsnorm` and `silu_mul` |
@@ -56,6 +57,9 @@ Not covered by any automated test: grids above the device's y/z workgroup limit.
 |---|---|---|
 | `matmul_bench` | `cargo run --release -p bellows-kernels --example matmul_bench [kind]` | Times `Matvec` and `Coop` (or only the `kind` given, case-insensitive) on Qwen3-1.7B/8B weight shapes for 1 to 1024 rows; prints µs, GB/s and TFLOP/s. Uses enough weight copies to defeat a 96 MiB last-level cache. Matvec is skipped above 64 rows. |
 | `attention_bench` | `cargo run --release -p bellows-kernels --example attention_bench [rows] [keys]` | Times `paged_attention` with scratch (key splits) for 16 q heads, 8 KV heads, dim 128, block size 16, for f16 and fp8 caches; defaults 8 rows, 2048 keys; prints µs and GB/s per pipeline. |
+| `elementwise_bench` | `cargo run --release -p bellows-kernels --example elementwise_bench` | Times `silu_mul` at 1 to 2048 rows of 12288. |
+| `mlp_bench` | `cargo run --release -p bellows-kernels --example mlp_bench` | One Qwen3.5-9B-shaped MLP block (FP8 per channel: gate_up, `silu_mul`, down) at 1 to 2048 rows, with the time per command. `NO_SILU=1`, `TWICE=1`, `NORM_FIRST=1`, `MATVEC=1` vary the sequence (used to find the profiler caveat below). |
+| `coop_sweep` | `cargo run --release -p bellows-kernels --example coop_sweep` | FP8 gate_up (24576 x 4096) and down (4096 x 12288) at the rows in `MS` (default `16,32,64,128`) with `KIND=coop|matvec` (default Auto), or with `F8=1` the float8 path (quantization timed apart). One warm-up submission, then the best of three. |
 | `subgroup_size` | `cargo run --release -p bellows-kernels --example subgroup_size -- <shader.spv>` | Loads a user-supplied SPIR-V (`sgsize.spv`, one binding, spec constant 0 = coop flag) and prints the subgroup size and count the driver uses, with and without cooperative matrices. The shader is not in the repository. |
 
 ## Testing code that uses the kernels
@@ -63,3 +67,5 @@ Not covered by any automated test: grids above the device's y/z workgroup limit.
 * Compare against `bellows-core`'s `ops` on the CPU, as the tests do: round inputs through the storage type first, then allow `1e-3` for f32 kernels and a `sqrt(k)`-scaled tolerance where the GEMM or flash attention computes in f16.
 * Use `MatmulKind` via `matmul_with` to force each kernel, and `has_coop()`/`flash_block_rows()` to skip what the device lacks.
 * Set `BELLOWS_SKIP_GPU=1` in CI without a GPU and follow the same skip convention in your own tests.
+
+**Reading the timestamps.** Each command's time runs from the previous timestamp, so the command after a heavy one can carry part of its cost: after a GEMM, `silu_mul` showed 230 us where it takes 8 alone, and the down projection after it 4 us. Compare whole sequences (with and without a command) rather than one line of a profile. And warm the GPU up first: an R9700 with runtime power management (`power/control = auto`) suspends after 5 s idle and starts at 600 MHz, which made back-to-back runs of one binary differ by 20-30% until `coop_sweep` added its warm-up.

@@ -17,7 +17,7 @@
 //! become (t, h, w) triples ([`mrope_positions`]).
 
 use bellows_core::{f32_bytes, ops, u32_bytes};
-use bellows_kernels::{AttentionShape, KvFormat, Kernels, QkvLayout};
+use bellows_kernels::{AttentionShape, Kernels, KvFormat, QkvLayout};
 use bellows_vk::{Buffer, Context, MemoryKind};
 use quench_serde::Value;
 
@@ -58,18 +58,31 @@ impl VisionConfig {
     pub fn from_dir(dir: &std::path::Path) -> Result<Option<Self>> {
         let read = |name: &str| -> Result<Option<Value>> {
             match std::fs::read_to_string(dir.join(name)) {
-                Ok(t) => Ok(Some(quench_serde::json::parse(&t).map_err(|e| Error::Format(format!("{name}: {e}")))?)),
+                Ok(t) => Ok(Some(
+                    quench_serde::json::parse(&t)
+                        .map_err(|e| Error::Format(format!("{name}: {e}")))?,
+                )),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
                 Err(e) => Err(Error::Io(format!("{}: {e}", dir.join(name).display()))),
             }
         };
-        let Some(config) = read("config.json")? else { return Ok(None) };
-        let Some(v) = config.get("vision_config").filter(|v| v.is_object()) else { return Ok(None) };
+        let Some(config) = read("config.json")? else {
+            return Ok(None);
+        };
+        let Some(v) = config.get("vision_config").filter(|v| v.is_object()) else {
+            return Ok(None);
+        };
         let pre = read("preprocessor_config.json")?.unwrap_or(Value::Null);
         let num = |o: &Value, k: &str| o.get(k).and_then(Value::as_u64);
-        let req = |k: &str| num(v, k).map(|n| n as usize).ok_or_else(|| Error::Format(format!("vision_config has no {k}")));
+        let req = |k: &str| {
+            num(v, k)
+                .map(|n| n as usize)
+                .ok_or_else(|| Error::Format(format!("vision_config has no {k}")))
+        };
         let id = |k: &str| {
-            num(&config, k).map(|n| n as u32).ok_or_else(|| Error::Format(format!("config.json has no {k}")))
+            num(&config, k)
+                .map(|n| n as u32)
+                .ok_or_else(|| Error::Format(format!("config.json has no {k}")))
         };
         let triple = |k: &str| -> [f32; 3] {
             match pre.get(k).and_then(Value::as_array) {
@@ -81,11 +94,17 @@ impl VisionConfig {
             }
         };
         let size = pre.get("size");
-        let act = v.get("hidden_act").and_then(Value::as_str).unwrap_or("gelu_pytorch_tanh");
+        let act = v
+            .get("hidden_act")
+            .and_then(Value::as_str)
+            .unwrap_or("gelu_pytorch_tanh");
         if act != "gelu_pytorch_tanh" {
             return Err(Error::Unsupported(format!("vision activation {act}")));
         }
-        if v.get("deepstack_visual_indexes").and_then(Value::as_array).is_some_and(|a| !a.is_empty()) {
+        if v.get("deepstack_visual_indexes")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty())
+        {
             return Err(Error::Unsupported("deepstack vision features".into()));
         }
         Ok(Some(Self {
@@ -146,10 +165,18 @@ impl VisionInput {
 
 /// HF's `smart_resize`: sides rounded to multiples of `factor` (ties to even, as Python's
 /// `round`), then scaled into `[min_pixels, max_pixels]`.
-pub fn smart_resize(height: u32, width: u32, factor: u32, min_pixels: u64, max_pixels: u64) -> Result<(u32, u32)> {
+pub fn smart_resize(
+    height: u32,
+    width: u32,
+    factor: u32,
+    min_pixels: u64,
+    max_pixels: u64,
+) -> Result<(u32, u32)> {
     let (h, w, f) = (f64::from(height), f64::from(width), f64::from(factor));
     if height == 0 || width == 0 || h.max(w) / h.min(w) > 200.0 {
-        return Err(Error::Format(format!("image of {width}x{height}: aspect ratio over 200")));
+        return Err(Error::Format(format!(
+            "image of {width}x{height}: aspect ratio over 200"
+        )));
     }
     let mut hb = ((h / f).round_ties_even() * f).max(f);
     let mut wb = ((w / f).round_ties_even() * f).max(f);
@@ -189,7 +216,9 @@ fn resample_weights(src: usize, dst: usize) -> Vec<(usize, Vec<f64>)> {
             let center = (i as f64 + 0.5) * scale;
             let lo = ((center - support + 0.5).floor().max(0.0)) as usize;
             let hi = ((center + support + 0.5).floor() as usize).min(src);
-            let mut w: Vec<f64> = (lo..hi).map(|x| bicubic((x as f64 - center + 0.5) / ss)).collect();
+            let mut w: Vec<f64> = (lo..hi)
+                .map(|x| bicubic((x as f64 - center + 0.5) / ss))
+                .collect();
             let sum: f64 = w.iter().sum();
             if sum != 0.0 {
                 for v in &mut w {
@@ -208,7 +237,11 @@ fn resize_x(rgb: &[u8], w: usize, h: usize, nw: usize) -> Vec<u8> {
     for y in 0..h {
         for (x, (lo, ws)) in weights.iter().enumerate() {
             for c in 0..3 {
-                let s: f64 = ws.iter().enumerate().map(|(j, wt)| wt * f64::from(rgb[(y * w + lo + j) * 3 + c])).sum();
+                let s: f64 = ws
+                    .iter()
+                    .enumerate()
+                    .map(|(j, wt)| wt * f64::from(rgb[(y * w + lo + j) * 3 + c]))
+                    .sum();
                 out[(y * nw + x) * 3 + c] = s.round().clamp(0.0, 255.0) as u8;
             }
         }
@@ -222,7 +255,11 @@ fn resize_y(rgb: &[u8], w: usize, h: usize, nh: usize) -> Vec<u8> {
     for (y, (lo, ws)) in weights.iter().enumerate() {
         for x in 0..w {
             for c in 0..3 {
-                let s: f64 = ws.iter().enumerate().map(|(j, wt)| wt * f64::from(rgb[((lo + j) * w + x) * 3 + c])).sum();
+                let s: f64 = ws
+                    .iter()
+                    .enumerate()
+                    .map(|(j, wt)| wt * f64::from(rgb[((lo + j) * w + x) * 3 + c]))
+                    .sum();
                 out[(y * w + x) * 3 + c] = s.round().clamp(0.0, 255.0) as u8;
             }
         }
@@ -234,7 +271,10 @@ fn resize_y(rgb: &[u8], w: usize, h: usize, nh: usize) -> Vec<u8> {
 pub fn preprocess(rgba: &[u8], width: u32, height: u32, c: &VisionConfig) -> Result<VisionInput> {
     let (w, h) = (width as usize, height as usize);
     if rgba.len() != w * h * 4 {
-        return Err(Error::Format(format!("{} bytes for a {width}x{height} RGBA image", rgba.len())));
+        return Err(Error::Format(format!(
+            "{} bytes for a {width}x{height} RGBA image",
+            rgba.len()
+        )));
     }
     if c.channels != 3 {
         return Err(Error::Unsupported(format!("{} image channels", c.channels)));
@@ -273,7 +313,8 @@ pub fn preprocess(rgba: &[u8], width: u32, height: u32, c: &VisionConfig) -> Res
                         for _frame in 0..t {
                             for y in 0..p {
                                 for x in 0..p {
-                                    let v = f32::from(img[((py + y) * nw + px + x) * 3 + ch]) / 255.0;
+                                    let v =
+                                        f32::from(img[((py + y) * nw + px + x) * 3 + ch]) / 255.0;
                                     patches.push((v - c.mean[ch]) / c.std[ch]);
                                 }
                             }
@@ -283,7 +324,10 @@ pub fn preprocess(rgba: &[u8], width: u32, height: u32, c: &VisionConfig) -> Res
             }
         }
     }
-    Ok(VisionInput { patches, grid: [1, gh as u32, gw as u32] })
+    Ok(VisionInput {
+        patches,
+        grid: [1, gh as u32, gw as u32],
+    })
 }
 
 /// (row, column) of each patch, in the tower's (merge-grouped) order.
@@ -311,7 +355,15 @@ fn linspace(end: f32, steps: usize) -> Vec<f32> {
     }
     let step = end / (steps - 1) as f32;
     let half = steps / 2;
-    (0..steps).map(|i| if i < half { i as f32 * step } else { end - (steps - 1 - i) as f32 * step }).collect()
+    (0..steps)
+        .map(|i| {
+            if i < half {
+                i as f32 * step
+            } else {
+                end - (steps - 1 - i) as f32 * step
+            }
+        })
+        .collect()
 }
 
 /// The learned position embeddings (`table [side * side, dim]`) bilinearly interpolated to the
@@ -334,7 +386,12 @@ fn position_embeddings(table: &[f32], dim: usize, grid: [u32; 3], merge: usize) 
             (y1 * side + x1, dy * dx),
         ];
         for i in 0..dim {
-            out.push(corners.iter().map(|&(at, wt)| table[at * dim + i] * wt).sum());
+            out.push(
+                corners
+                    .iter()
+                    .map(|&(at, wt)| table[at * dim + i] * wt)
+                    .sum(),
+            );
         }
     }
     out
@@ -344,11 +401,17 @@ fn position_embeddings(table: &[f32], dim: usize, grid: [u32; 3], merge: usize) 
 /// the patch's row, the second by its column (theta 10000 over `head_dim / 2`).
 fn rotary_table(grid: [u32; 3], merge: usize, head_dim: usize) -> Vec<f32> {
     let quarter = head_dim / 4;
-    let inv: Vec<f64> = (0..quarter).map(|j| 1.0 / 10_000f64.powf((2 * j) as f64 / (head_dim / 2) as f64)).collect();
+    let inv: Vec<f64> = (0..quarter)
+        .map(|j| 1.0 / 10_000f64.powf((2 * j) as f64 / (head_dim / 2) as f64))
+        .collect();
     let mut out = Vec::new();
     for (r, c) in patch_coords(grid, merge) {
         for i in 0..2 * quarter {
-            let angle = if i < quarter { r as f64 * inv[i] } else { c as f64 * inv[i - quarter] };
+            let angle = if i < quarter {
+                r as f64 * inv[i]
+            } else {
+                c as f64 * inv[i - quarter]
+            };
             out.push(angle.cos() as f32);
             out.push(angle.sin() as f32);
         }
@@ -360,7 +423,12 @@ fn rotary_table(grid: [u32; 3], merge: usize, head_dim: usize) -> Vec<f32> {
 /// three by one; each run of `image_token` takes the next grid of `grids`, its tokens at
 /// (p, p + row, p + column) of the merged grid, and moves p on by the larger merged side.
 /// Returns the positions and the offset of what follows (position = index + delta).
-pub fn mrope_positions(tokens: &[u32], image_token: u32, grids: &[[u32; 3]], merge: usize) -> Result<(Vec<[u32; 3]>, i64)> {
+pub fn mrope_positions(
+    tokens: &[u32],
+    image_token: u32,
+    grids: &[[u32; 3]],
+    merge: usize,
+) -> Result<(Vec<[u32; 3]>, i64)> {
     let mut out = Vec::with_capacity(tokens.len());
     let mut grids = grids.iter();
     let mut p = 0u32;
@@ -372,11 +440,15 @@ pub fn mrope_positions(tokens: &[u32], image_token: u32, grids: &[[u32; 3]], mer
             i += 1;
             continue;
         }
-        let g = grids.next().ok_or_else(|| Error::Format("more images in the prompt than given".into()))?;
+        let g = grids
+            .next()
+            .ok_or_else(|| Error::Format("more images in the prompt than given".into()))?;
         let (t, h, w) = (g[0] as usize, g[1] as usize / merge, g[2] as usize / merge);
         let n = t * h * w;
         if tokens.len() < i + n || tokens[i..i + n].iter().any(|&x| x != image_token) {
-            return Err(Error::Format(format!("an image needs {n} placeholder tokens")));
+            return Err(Error::Format(format!(
+                "an image needs {n} placeholder tokens"
+            )));
         }
         for ti in 0..t {
             for r in 0..h {
@@ -390,7 +462,9 @@ pub fn mrope_positions(tokens: &[u32], image_token: u32, grids: &[[u32; 3]], mer
         i += n;
     }
     if grids.next().is_some() {
-        return Err(Error::Format("fewer images in the prompt than given".into()));
+        return Err(Error::Format(
+            "fewer images in the prompt than given".into(),
+        ));
     }
     Ok((out, i64::from(p) - tokens.len() as i64))
 }
@@ -398,9 +472,16 @@ pub fn mrope_positions(tokens: &[u32], image_token: u32, grids: &[[u32; 3]], mer
 /// The rotary table of rows with (t, h, w) positions, interleaved as Qwen3.5: frequency pair
 /// `i` (of `rot / 2`) turns by h when `i % 3 == 1` and `i < 3 * section[1]`, by w when
 /// `i % 3 == 2` and `i < 3 * section[2]`, else by t. Row `r` holds `rot / 2` (cos, sin) pairs.
-pub fn mrope_table(positions: &[[u32; 3]], rot: usize, theta: f64, section: [usize; 3]) -> Vec<f32> {
+pub fn mrope_table(
+    positions: &[[u32; 3]],
+    rot: usize,
+    theta: f64,
+    section: [usize; 3],
+) -> Vec<f32> {
     let half = rot / 2;
-    let inv: Vec<f64> = (0..half).map(|i| 1.0 / theta.powf((2 * i) as f64 / rot as f64)).collect();
+    let inv: Vec<f64> = (0..half)
+        .map(|i| 1.0 / theta.powf((2 * i) as f64 / rot as f64))
+        .collect();
     let mut out = Vec::with_capacity(positions.len() * rot);
     for p in positions {
         for (i, f) in inv.iter().enumerate() {
@@ -432,7 +513,10 @@ pub struct ImagePrompt {
 impl ImagePrompt {
     /// Rotary position of token `p` of the sequence.
     pub fn position(&self, p: usize) -> [u32; 3] {
-        self.positions.get(p).copied().unwrap_or_else(|| [(p as i64 + self.delta).max(0) as u32; 3])
+        self.positions
+            .get(p)
+            .copied()
+            .unwrap_or_else(|| [(p as i64 + self.delta).max(0) as u32; 3])
     }
 }
 
@@ -465,15 +549,25 @@ pub struct VisionTower {
 
 impl std::fmt::Debug for VisionTower {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("VisionTower").field("config", &self.config).finish_non_exhaustive()
+        f.debug_struct("VisionTower")
+            .field("config", &self.config)
+            .finish_non_exhaustive()
     }
 }
 
 /// Reads a linear layer (weight and bias) of the tower, reshaped to `[n, k]`.
-fn tower_linear(ckpt: &Checkpoint, name: &str, n: usize, k: usize) -> Result<(crate::safetensors::Linear, Option<Vec<f32>>)> {
+fn tower_linear(
+    ckpt: &Checkpoint,
+    name: &str,
+    n: usize,
+    k: usize,
+) -> Result<(crate::safetensors::Linear, Option<Vec<f32>>)> {
     let mut w = ckpt.linear(&format!("{PREFIX}{name}.weight"))?;
     if w.shape.iter().product::<usize>() != n * k {
-        return Err(Error::Format(format!("{name}: shape {:?}, expected {n} x {k}", w.shape)));
+        return Err(Error::Format(format!(
+            "{name}: shape {:?}, expected {n} x {k}",
+            w.shape
+        )));
     }
     w.shape = vec![n, k];
     let b = ckpt.bias_of(&format!("{PREFIX}{name}.weight"))?;
@@ -497,7 +591,10 @@ impl VisionTower {
             if w.len() != n || b.len() != n {
                 return Err(Error::Format(format!("{name}: norm of the wrong size")));
             }
-            Ok(Norm { w: ctx.buffer_from(&f32_bytes(&w))?, b: ctx.buffer_from(&f32_bytes(&b))? })
+            Ok(Norm {
+                w: ctx.buffer_from(&f32_bytes(&w))?,
+                b: ctx.buffer_from(&f32_bytes(&b))?,
+            })
         };
         let blocks = (0..c.depth)
             .map(|i| -> Result<Block> {
@@ -535,10 +632,23 @@ impl VisionTower {
         let c = &self.config;
         let n = input.patches_len();
         let merge2 = c.merge * c.merge;
-        if n == 0 || !n.is_multiple_of(merge2) || input.patches.len() != n * c.patch_len() || input.grid[0] != 1 {
-            return Err(Error::Format(format!("image input of grid {:?} and {} values", input.grid, input.patches.len())));
+        if n == 0
+            || !n.is_multiple_of(merge2)
+            || input.patches.len() != n * c.patch_len()
+            || input.grid[0] != 1
+        {
+            return Err(Error::Format(format!(
+                "image input of grid {:?} and {} values",
+                input.grid,
+                input.patches.len()
+            )));
         }
-        let (h, heads, d, inter) = (c.hidden as u32, c.heads as u32, c.head_dim() as u32, c.intermediate as u32);
+        let (h, heads, d, inter) = (
+            c.hidden as u32,
+            c.heads as u32,
+            c.head_dim() as u32,
+            c.intermediate as u32,
+        );
         let rows = n as u32;
         let out_rows = (n / merge2) as u32;
         let merged = h * merge2 as u32;
@@ -548,15 +658,18 @@ impl VisionTower {
         let flash_rows = kernels
             .flash_block_rows(d, KvFormat::F16)
             .ok_or_else(|| Error::Unsupported(format!("vision head dim {d}")))?;
-        let dev = |floats: u64| -> Result<Buffer> { Ok(ctx.buffer(floats.max(1) * 4, MemoryKind::Device)?) };
+        let dev = |floats: u64| -> Result<Buffer> {
+            Ok(ctx.buffer(floats.max(1) * 4, MemoryKind::Device)?)
+        };
         let r = u64::from(rows);
         // The buffers below are per image (they scale with its size, up to the preprocessor's
         // max_pixels). Refuse an image that would not fit in the free device memory instead of
         // failing an allocation midway.
-        let need = 4 * (input.patches.len() as u64
-            + r * u64::from(h) * 7
-            + r * u64::from(inter.max(merged))
-            + 2 * u64::from(out_rows) * c.out_hidden as u64)
+        let need = 4
+            * (input.patches.len() as u64
+                + r * u64::from(h) * 7
+                + r * u64::from(inter.max(merged))
+                + 2 * u64::from(out_rows) * c.out_hidden as u64)
             + 4 * u64::from(nblocks * bs) * u64::from(h);
         if let Some(live) = ctx.memory_budget()
             && live.available() < need
@@ -568,8 +681,14 @@ impl VisionTower {
             )));
         }
         let x = ctx.buffer_from(&f32_bytes(&input.patches))?;
-        let hs = ctx.buffer_from(&f32_bytes(&position_embeddings(&self.pos_table, c.hidden, input.grid, c.merge)))?;
-        let table = ctx.buffer_from(&f32_bytes(&rotary_table(input.grid, c.merge, c.head_dim())))?;
+        let hs = ctx.buffer_from(&f32_bytes(&position_embeddings(
+            &self.pos_table,
+            c.hidden,
+            input.grid,
+            c.merge,
+        )))?;
+        let table =
+            ctx.buffer_from(&f32_bytes(&rotary_table(input.grid, c.merge, c.head_dim())))?;
         let ids: Vec<u32> = (0..rows).collect();
         let positions = ctx.buffer_from(&u32_bytes(&ids))?;
         let tables = ctx.buffer_from(&u32_bytes(&(0..nblocks).collect::<Vec<u32>>()))?;
@@ -588,7 +707,10 @@ impl VisionTower {
         let cache_bytes = u64::from(nblocks * bs) * u64::from(h) * 2;
         let k_cache = ctx.buffer(cache_bytes, MemoryKind::Device)?;
         let v_cache = ctx.buffer(cache_bytes, MemoryKind::Device)?;
-        let host = ctx.buffer(u64::from(out_rows) * c.out_hidden as u64 * 4, MemoryKind::Readback)?;
+        let host = ctx.buffer(
+            u64::from(out_rows) * c.out_hidden as u64 * 4,
+            MemoryKind::Readback,
+        )?;
         let shape = AttentionShape {
             rows,
             hq: heads,
@@ -602,10 +724,37 @@ impl VisionTower {
         };
         let k = kernels;
         let mut rec = ctx.record()?;
-        k.matmul(&mut rec, x.all(), self.patch_embed.get(), hs.all(), rows, h, c.patch_len() as u32, true)?;
+        k.matmul(
+            &mut rec,
+            x.all(),
+            self.patch_embed.get(),
+            hs.all(),
+            rows,
+            h,
+            c.patch_len() as u32,
+            true,
+        )?;
         for blk in &self.blocks {
-            k.layernorm(&mut rec, hs.all(), blk.norm1.w.all(), blk.norm1.b.all(), xn.all(), rows, h, NORM_EPS)?;
-            k.matmul(&mut rec, xn.all(), blk.qkv.get(), qkv.all(), rows, 3 * h, h, false)?;
+            k.layernorm(
+                &mut rec,
+                hs.all(),
+                blk.norm1.w.all(),
+                blk.norm1.b.all(),
+                xn.all(),
+                rows,
+                h,
+                NORM_EPS,
+            )?;
+            k.matmul(
+                &mut rec,
+                xn.all(),
+                blk.qkv.get(),
+                qkv.all(),
+                rows,
+                3 * h,
+                h,
+                false,
+            )?;
             k.qkv_rope_store_with(
                 &mut rec,
                 [qkv.all(), positions.all(), table.all(), positions.all()],
@@ -618,7 +767,11 @@ impl VisionTower {
                 heads,
                 d,
                 KvFormat::F16,
-                QkvLayout { rot: d, stride: 3 * h, norm_offset: 0.0 },
+                QkvLayout {
+                    rot: d,
+                    stride: 3 * h,
+                    norm_offset: 0.0,
+                },
             )?;
             k.flash_attention_bidirectional(
                 &mut rec,
@@ -631,18 +784,63 @@ impl VisionTower {
                 n_attn,
                 shape,
             )?;
-            k.matmul(&mut rec, attn.all(), blk.proj.get(), hs.all(), rows, h, h, true)?;
-            k.layernorm(&mut rec, hs.all(), blk.norm2.w.all(), blk.norm2.b.all(), xn.all(), rows, h, NORM_EPS)?;
+            k.matmul(
+                &mut rec,
+                attn.all(),
+                blk.proj.get(),
+                hs.all(),
+                rows,
+                h,
+                h,
+                true,
+            )?;
+            k.layernorm(
+                &mut rec,
+                hs.all(),
+                blk.norm2.w.all(),
+                blk.norm2.b.all(),
+                xn.all(),
+                rows,
+                h,
+                NORM_EPS,
+            )?;
             let a = act.slice(0, r * u64::from(inter) * 4)?;
             k.matmul(&mut rec, xn.all(), blk.fc1.get(), a, rows, inter, h, false)?;
             k.gelu_tanh(&mut rec, a, rows * inter)?;
             k.matmul(&mut rec, a, blk.fc2.get(), hs.all(), rows, h, inter, true)?;
         }
-        k.layernorm(&mut rec, hs.all(), self.merger_norm.w.all(), self.merger_norm.b.all(), xn.all(), rows, h, NORM_EPS)?;
+        k.layernorm(
+            &mut rec,
+            hs.all(),
+            self.merger_norm.w.all(),
+            self.merger_norm.b.all(),
+            xn.all(),
+            rows,
+            h,
+            NORM_EPS,
+        )?;
         let m1 = act.slice(0, u64::from(out_rows) * u64::from(merged) * 4)?;
-        k.matmul(&mut rec, xn.all(), self.merger_fc1.get(), m1, out_rows, merged, merged, false)?;
+        k.matmul(
+            &mut rec,
+            xn.all(),
+            self.merger_fc1.get(),
+            m1,
+            out_rows,
+            merged,
+            merged,
+            false,
+        )?;
         k.gelu(&mut rec, m1, out_rows * merged)?;
-        k.matmul(&mut rec, m1, self.merger_fc2.get(), out.all(), out_rows, c.out_hidden as u32, merged, false)?;
+        k.matmul(
+            &mut rec,
+            m1,
+            self.merger_fc2.get(),
+            out.all(),
+            out_rows,
+            c.out_hidden as u32,
+            merged,
+            false,
+        )?;
         rec.copy(out.all(), host.all())?;
         rec.submit()?;
         Ok(host.read_f32(0, out_rows as usize * c.out_hidden)?)
@@ -685,10 +883,13 @@ fn linear(x: &[f32], (w, b): &(Vec<f32>, Vec<f32>), rows: usize, n: usize, k: us
 
 impl ReferenceVision {
     pub fn load(dir: &std::path::Path) -> Result<Self> {
-        let config = VisionConfig::from_dir(dir)?.ok_or_else(|| Error::Format("no vision tower".into()))?;
+        let config =
+            VisionConfig::from_dir(dir)?.ok_or_else(|| Error::Format("no vision tower".into()))?;
         let ckpt = Checkpoint::open(dir)?;
         let t = |name: &str| ckpt.f32(&format!("{PREFIX}{name}"));
-        let wb = |name: &str| -> Result<(Vec<f32>, Vec<f32>)> { Ok((t(&format!("{name}.weight"))?, t(&format!("{name}.bias"))?)) };
+        let wb = |name: &str| -> Result<(Vec<f32>, Vec<f32>)> {
+            Ok((t(&format!("{name}.weight"))?, t(&format!("{name}.bias"))?))
+        };
         let blocks = (0..config.depth)
             .map(|i| -> Result<RefBlock> {
                 let p = |s: &str| format!("blocks.{i}.{s}");
@@ -718,7 +919,10 @@ impl ReferenceVision {
         let n = input.patches_len();
         let (h, heads, d) = (c.hidden, c.heads, c.head_dim());
         let mut x = linear(&input.patches, &self.patch_embed, n, h, c.patch_len());
-        ops::add_in_place(&mut x, &position_embeddings(&self.pos_table, h, input.grid, c.merge));
+        ops::add_in_place(
+            &mut x,
+            &position_embeddings(&self.pos_table, h, input.grid, c.merge),
+        );
         let table = rotary_table(input.grid, c.merge, d);
         let half = d / 2;
         for b in &self.blocks {
@@ -736,7 +940,8 @@ impl ReferenceVision {
                 for (r, row) in t.chunks_mut(h).enumerate() {
                     for head in row.chunks_mut(d) {
                         for i in 0..half {
-                            let (cs, sn) = (table[(r * half + i) * 2], table[(r * half + i) * 2 + 1]);
+                            let (cs, sn) =
+                                (table[(r * half + i) * 2], table[(r * half + i) * 2 + 1]);
                             let (x0, x1) = (head[i], head[i + half]);
                             head[i] = x0 * cs - x1 * sn;
                             head[i + half] = x1 * cs + x0 * sn;
@@ -744,7 +949,17 @@ impl ReferenceVision {
                     }
                 }
             }
-            let attn = ops::attention_bidirectional(&q, &k, &v, n, heads, heads, d, n, 1.0 / (d as f32).sqrt());
+            let attn = ops::attention_bidirectional(
+                &q,
+                &k,
+                &v,
+                n,
+                heads,
+                heads,
+                d,
+                n,
+                1.0 / (d as f32).sqrt(),
+            );
             ops::add_in_place(&mut x, &linear(&attn, &b.proj, n, h, h));
             let xn = ops::layernorm(&x, &b.norm2.0, &b.norm2.1, h, NORM_EPS);
             let mut a = linear(&xn, &b.fc1, n, c.intermediate, h);

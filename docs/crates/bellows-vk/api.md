@@ -202,6 +202,10 @@ pub struct DeviceInfo {
     /// Subgroup-scope matrix shapes with f16 inputs and f32 accumulation, as `[m, n, k]`
     /// (empty without `VK_KHR_cooperative_matrix`).
     pub coop_f16: Vec<[u32; 3]>,
+    /// Subgroup-scope matrix shapes with float8 e4m3 inputs and f32 accumulation (empty
+    /// without `VK_EXT_shader_float8` and its cooperative-matrix feature, which are then
+    /// enabled on the device). RDNA4 has them.
+    pub coop_fp8: Vec<[u32; 3]>,
 }
 ```
 
@@ -227,11 +231,12 @@ pub struct DeviceInfo {
 | `storage16`, `storage8` | `storageBuffer16BitAccess`, `storageBuffer8BitAccess` |
 | `subgroup_size` | `VkPhysicalDeviceSubgroupProperties::subgroupSize` |
 | `coop_f16` | `vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR`, entries with subgroup scope, A/B f16, C/result f32 |
+| `coop_fp8` | the same query, A/B `VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT`, C/result f32; only when `cooperative_matrix` holds and the device lists `VK_EXT_shader_float8` with both `shaderFloat8` and `shaderFloat8CooperativeMatrix` |
 | `priority` | `None` from `devices()`; from `Context::info()`, `Some(requested)` when the device was created with the global priority extension, `None` when the driver has neither extension or refused the priority (any error from the first `vkCreateDevice`) |
 
-What is enabled on the device (as opposed to only reported): `shaderFloat16`, `shaderInt8`, `storageBuffer16BitAccess`, `storageBuffer8BitAccess` and `cooperativeMatrix` when supported, and the extensions `VK_KHR_push_descriptor`, `VK_EXT_memory_budget`, `VK_KHR_cooperative_matrix` and one global priority extension when present. `VK_KHR_shader_bfloat16` and `VK_KHR_shader_integer_dot_product` are **reported but not enabled**: `bfloat16` and `integer_dot` say the driver has them, not that shaders may use them on this context (see the gap report).
+What is enabled on the device (as opposed to only reported): `shaderFloat16`, `shaderInt8`, `storageBuffer16BitAccess`, `storageBuffer8BitAccess` and `cooperativeMatrix` when supported, `shaderFloat8` and `shaderFloat8CooperativeMatrix` when `coop_fp8` is not empty, and the extensions `VK_KHR_push_descriptor`, `VK_EXT_memory_budget`, `VK_KHR_cooperative_matrix`, `VK_EXT_shader_float8` (with `coop_fp8`) and one global priority extension when present. `VK_KHR_shader_bfloat16` and `VK_KHR_shader_integer_dot_product` are **reported but not enabled**: `bfloat16` and `integer_dot` say the driver has them, not that shaders may use them on this context (see the gap report).
 
-Values on lorien's 7900 XTX (RADV): `max_shared_memory` 65536, `max_workgroup_count` `[4294967295, 65535, 65535]`, `max_workgroup_invocations` 1024, `max_storage_buffer_range` 4294967295, `max_push_constants` 256, `storage_offset_alignment` 4, `subgroup_size` 64, `coop_f16` `[[16, 16, 16]]`, `bfloat16` false.
+Values on lorien's 7900 XTX (RADV): `max_shared_memory` 65536, `max_workgroup_count` `[4294967295, 65535, 65535]`, `max_workgroup_invocations` 1024, `max_storage_buffer_range` 4294967295, `max_push_constants` 256, `storage_offset_alignment` 4, `subgroup_size` 64, `coop_f16` `[[16, 16, 16]]`, `coop_fp8` `[]`, `bfloat16` false. On ossiriand's Radeon AI PRO R9700 (RADV GFX1201, Mesa 26.3): `coop_f16` and `coop_fp8` both `[[16, 16, 16]]`, `bfloat16` true; the driver also lists bf16 x bf16 and int8 matrices, which bellows does not read.
 
 ## `MemoryKind`
 

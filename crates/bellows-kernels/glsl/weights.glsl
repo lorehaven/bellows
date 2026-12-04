@@ -275,4 +275,17 @@ void wdecode(W_RAW q, uint n, uint j, out vec4 lo, out vec4 hi) {
     hi = fp8x4(q.y) * s;
 }
 #define W_ZERO uvec2(0)
+
+// Whether the scale is constant along K (per tensor or per output channel). The matvec and
+// GEMM kernels then skip wdecode's per-weight scaling and the integer divisions that find the
+// scale: they take fp8x4_raw (or the f16 bits), and scale each output once with
+// fp8_column_scale.
+bool fp8_late_scale() {
+    return p.bk >= p.k && (p.bn == 1u || p.bn >= p.n);
+}
+
+// 256 * the scale of output column n (when fp8_late_scale).
+float fp8_column_scale(uint n) {
+    return 256.0 * wscale[p.bn == 1u ? n : 0u];
+}
 #endif
