@@ -8,7 +8,7 @@ permalink: /crates/bellows-chat/
 
 `bellows-chat` (crate `bellows_chat`) turns chat requests into prompt text and generated tokens back into response text. It renders a model's Hugging Face chat template the way `transformers` does, detokenises a token stream without splitting a character, holds back text that may start an OpenAI `stop` string, splits `<think>...</think>` reasoning from content, and parses tool calls in the hermes format (`<tool_call>{json}</tool_call>`). It replaces the Python pieces vLLM uses for the same jobs (`transformers`' `apply_chat_template` with Jinja2, the incremental detokeniser, the `hermes` tool-call parser and the `qwen3` / `deepseek_r1` reasoning parsers). [bellows-server](../bellows-server/index.md) is its only user in the workspace.
 
-* Version: `0.2.0`. Edition 2024. MSRV (`rust-version`) 1.90. License MIT.
+* Version: `0.3.0`. Edition 2024. MSRV (`rust-version`) 1.90. License MIT.
 * No Cargo features. The workspace lints set `unsafe_code = "forbid"`; the crate has no `unsafe`.
 * No I/O except [`ChatTemplate::from_model_dir`](api.md#chattemplatefrom_model_dir), which reads two files, and the system clock (`strftime_now` in templates).
 * Every public type implements `Debug` (workspace lint `missing_debug_implementations = "deny"`).

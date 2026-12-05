@@ -8,7 +8,7 @@ permalink: /crates/bellows-vk/
 
 `bellows-vk` (crate `bellows_vk`) is the minimal Vulkan compute layer under bellows: it opens the Vulkan loader at run time, picks one device with one compute queue, and exposes device memory, compute pipelines built from SPIR-V, and command buffers of dispatches, copies and fills behind a safe API. It replaces `ash`/`wgpu` (and, for the engine as a whole, ROCm/HIP): the Vulkan declarations it needs are written by hand in a private `ffi` module. It is the crate of the workspace that contains `unsafe` code (the only other is one call in [bellows-core](../bellows-core/api-cpu.md#the-one-unsafe-call)); every other crate reaches the GPU through the types here, mostly via [bellows-kernels](../bellows-kernels/index.md).
 
-* Version: `0.2.0`. Edition 2024. MSRV (`rust-version`) 1.90. License MIT. All from the workspace `Cargo.toml`.
+* Version: `0.3.0`. Edition 2024. MSRV (`rust-version`) 1.90. License MIT. All from the workspace `Cargo.toml`.
 * No features. No dependencies, no dev-dependencies. At run time it needs `libvulkan.so.1` (the Vulkan loader) and a driver with `VK_KHR_push_descriptor`; it is developed and tested on Mesa's RADV.
 * Linux only in practice: the loader is opened with `dlopen`/`dlsym` from the C library, by the file names `libvulkan.so.1` / `libvulkan.so`.
 * Synchronous: every submission is waited for before `submit` returns. There are no semaphores, events or timeline values in the API.

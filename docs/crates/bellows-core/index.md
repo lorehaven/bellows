@@ -8,7 +8,7 @@ permalink: /crates/bellows-core/
 
 `bellows-core` (crate `bellows_core`) holds the element types of checkpoints, the conversions between them and `f32`, little-endian byte helpers, and the CPU reference ops: plain, single-purpose Rust versions of what the GPU kernels compute. Every kernel in [bellows-kernels](../bellows-kernels/index.md) is tested against these ops, and [bellows-model](../bellows-model/index.md) runs whole models with them to check the GPU forward pass layer by layer. It is the bottom of the workspace: no other bellows crate is below it, and it has no dependencies.
 
-* Version: `0.2.0`. Edition 2024. MSRV (`rust-version`) 1.90. License MIT. All from the workspace `Cargo.toml`.
+* Version: `0.3.0`. Edition 2024. MSRV (`rust-version`) 1.90. License MIT. All from the workspace `Cargo.toml`.
 * No features. No dependencies, no dev-dependencies.
 * Lints: the workspace's list, copied into its own `Cargo.toml` with one change: `unsafe_code = "deny"` instead of `"forbid"` (forbid cannot be lifted for one item), plus `unsafe_op_in_unsafe_fn = "deny"` and `clippy::undocumented_unsafe_blocks = "deny"`. The crate has exactly one `unsafe` block, in `cpu_bf16::call`, which enters the AVX-512 BF16 kernels after checking that the CPU has them; see [The one `unsafe` call](api-cpu.md#the-one-unsafe-call).
 * Everything is `f32` (row-major slices) except where noted: rotary tables and the YaRN/Llama 3 frequency formulas are computed in `f64`, exact GELU in `f64`.

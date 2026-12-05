@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Bellows
-  version: 0.2.0
+  version: 0.3.0
   description: >-
     The OpenAI-compatible HTTP API of `bellows serve`, shaped like vLLM's so clients written for
     vLLM need no change. One model per server. There is no authentication: the server is meant
@@ -64,7 +64,7 @@ paths:
                 type: object
                 required: [version]
                 properties:
-                  version: {type: string, examples: ['0.2.0']}
+                  version: {type: string, examples: ['0.3.0']}
   /v1/models:
     get:
       tags: [info]
