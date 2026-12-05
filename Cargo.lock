@@ -29,7 +29,7 @@ dependencies = [
 
 [[package]]
 name = "bellows-core"
-version = "0.3.0"
+version = "0.2.0"
 
 [[package]]
 name = "bellows-engine"
@@ -41,7 +41,7 @@ dependencies = [
 
 [[package]]
 name = "bellows-guide"
-version = "0.3.0"
+version = "0.2.0"
 dependencies = [
  "quench-serde",
 ]

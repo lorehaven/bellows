@@ -25,9 +25,9 @@ readme = "README.md"
 
 [workspace.dependencies]
 bellows-chat = { path = "crates/bellows-chat", registry = "ennor", version = "0.3.0" }
-bellows-core = { path = "crates/bellows-core", registry = "ennor", version = "0.3.0" }
+bellows-core = { path = "crates/bellows-core", registry = "ennor", version = "0.2.0" }
 bellows-engine = { path = "crates/bellows-engine", registry = "ennor", version = "0.3.0" }
-bellows-guide = { path = "crates/bellows-guide", registry = "ennor", version = "0.3.0" }
+bellows-guide = { path = "crates/bellows-guide", registry = "ennor", version = "0.2.0" }
 bellows-kernels = { path = "crates/bellows-kernels", registry = "ennor", version = "0.3.0" }
 bellows-model = { path = "crates/bellows-model", registry = "ennor", version = "0.3.0" }
 bellows-server = { path = "crates/bellows-server", registry = "ennor", version = "0.3.0" }
