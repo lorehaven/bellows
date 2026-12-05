@@ -14,7 +14,8 @@ members = [
 ]
 
 [workspace.package]
-version = "0.3.0"
+# No shared version: each crate has its own, which `anvil release` bumps (it cannot bump
+# `version.workspace = true`).
 edition = "2024"
 rust-version = "1.90"
 authors = ["Paweł Walus <pawel.walus@protonmail.com>"]
