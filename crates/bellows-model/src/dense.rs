@@ -66,6 +66,16 @@ pub struct ModelOptions {
     /// as vLLM does for FP8-dynamic checkpoints. Otherwise (and with `BELLOWS_FP8_ACT=0`,
     /// whatever this says) such weights go through the f16 GEMM with unquantized activations.
     pub fp8_activations: bool,
+    /// Speculative decoding: draft rows one sequence may add to a pass, and sequences per pass
+    /// that may have them. Models with recurrent state keep a state snapshot per draft row of
+    /// each (`draft_rows * draft_seqs` more state slots) to roll a rejected draft back
+    /// ([`DenseModel::rewind`]); attention needs nothing, rejected K/V are just overwritten.
+    pub draft_rows: u32,
+    pub draft_seqs: u32,
+    /// Load the checkpoint's multi-token-prediction head (`mtp.*`, Qwen3.5), when it has one,
+    /// for drafting with [`DenseModel::mtp_draft`]: one more attention layer with its own KV
+    /// cache.
+    pub mtp: bool,
 }
 
 /// Bytes the model may still allocate: up to `gpu_memory_utilization` of the heap, and, where
@@ -111,6 +121,9 @@ impl Default for ModelOptions {
             vision: true,
             reserve_bytes: 1 << 30,
             fp8_activations: true,
+            draft_rows: 0,
+            draft_seqs: 0,
+            mtp: false,
         }
     }
 }
@@ -149,6 +162,51 @@ pub struct Batch {
     /// Input embeddings replacing the token embeddings of rows `first..` (image features): first
     /// row and `rows * hidden` values.
     pub embeds: Vec<(u32, Vec<f32>)>,
+    /// Per sequence, the draft area (`< draft_seqs`, distinct) of a sequence whose last rows are
+    /// drafts, or [`NO_DRAFT`]; empty when none has drafts. Recurrent models keep the state after
+    /// each of its rows there, for [`DenseModel::rewind`]; others ignore it.
+    pub drafts: Vec<u32>,
+    /// Keep the final-normed hidden state of every row on the device, for the
+    /// [`DenseModel::mtp_draft`] that follows (models with an MTP head).
+    pub keep_hidden: bool,
+}
+
+/// What a forward pass runs: the model, or its MTP head with, per row, the kept row whose
+/// hidden state it takes.
+#[derive(Debug, Clone, Copy)]
+enum Pass<'a> {
+    Main,
+    Mtp(&'a [u32]),
+}
+
+/// One sequence's work for [`DenseModel::mtp_draft`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MtpSeq {
+    /// The first of this sequence's rows in the last forward pass (run with
+    /// [`Batch::keep_hidden`]) that the head continues from; one row per token of `next`.
+    pub first_row: u32,
+    /// The token that followed each of those rows: the next prompt token, an accepted draft,
+    /// and last the token just sampled.
+    pub next: Vec<u32>,
+    /// Position of the first of those rows.
+    pub position: u32,
+    /// The sequence's block table; it must cover the positions of the rows that feed drafts
+    /// back too (up to `position + next.len() + drafts - 2`).
+    pub table: Vec<u32>,
+    /// Draft tokens wanted after the last token of `next` (0: only fill the head's KV cache).
+    pub drafts: u32,
+}
+
+/// [`Batch::drafts`] of a sequence without draft rows.
+pub const NO_DRAFT: u32 = u32::MAX;
+
+/// Rolls a sequence's recurrent state back to an earlier row of its last pass: the state as it
+/// was after row `row` of the run (0 = its first row), kept in draft area `draft`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rewind {
+    pub state: u32,
+    pub draft: u32,
+    pub row: u32,
 }
 
 /// Results in the order of [`Batch::outputs`] (each list holds only its kind).
@@ -310,6 +368,17 @@ struct Layer {
     ffn: Ffn,
 }
 
+/// The multi-token-prediction head (Qwen3.5's `mtp.*`): the next token's embedding and the
+/// model's final hidden state, each normed, concatenated and projected by `fc`; one full
+/// attention decoder layer; its own final norm; the model's LM head.
+struct Mtp {
+    fc: Weight,
+    enorm: Buffer,
+    hnorm: Buffer,
+    norm: Buffer,
+    layer: Layer,
+}
+
 /// The MLP: dense `SwiGLU`, or a mixture of experts.
 #[allow(clippy::large_enum_variant)] // one per layer
 enum Ffn {
@@ -351,9 +420,10 @@ struct DeltaLayer {
     /// Gated norm weight, f32 `[v_dim]`.
     norm: Buffer,
     out: Weight,
-    /// f32 `[max_seqs, kernel - 1, conv_dim]`.
+    /// f32 `[slots, kernel - 1, conv_dim]`: one slot per sequence, then the draft snapshots
+    /// (`state_slots`).
     conv_state: Buffer,
-    /// f32 `[max_seqs, v_heads, k_dim, v_dim]`.
+    /// f32 `[slots, v_heads, k_dim, v_dim]`.
     state: Buffer,
 }
 
@@ -402,6 +472,18 @@ struct Workspace {
     logits: Buffer,
     /// Partial softmax states of split attention.
     attn_scratch: Buffer,
+    /// The MTP head: the model's final-normed hidden state of every row of the last pass (and,
+    /// after an MTP pass, the head's own output rows, for the next draft); the normed embedding
+    /// and hidden rows stacked, then interleaved into rows of `2 * hidden`; which kept row each
+    /// MTP row reads, and the interleave order. One float each without the head.
+    mtp_in: Buffer,
+    mtp_stack: Buffer,
+    mtp_cat: Buffer,
+    mtp_idx: Buffer,
+    mtp_mix: Buffer,
+    /// The head's greedy picks (index, probability bits) per logits row, and their host copy.
+    mtp_pick: Buffer,
+    mtp_pick_host: Buffer,
     /// Host-visible copies of the outputs, filled in the forward's own command buffer.
     logits_host: Buffer,
     hidden_host: Buffer,
@@ -417,6 +499,7 @@ pub struct DenseModel {
     final_norm: Buffer,
     rope: Buffer,
     layers: Vec<Layer>,
+    mtp: Option<Mtp>,
     vision: Option<VisionTower>,
     num_blocks: u32,
     max_blocks_per_seq: u32,
@@ -437,8 +520,15 @@ impl std::fmt::Debug for DenseModel {
 /// Logits rows one pass can return: one per sequence, and no more than its rows (a pass has at
 /// most `max_seqs` sequences and `max_batch_tokens` rows), so the buffers do not grow with
 /// `max_seqs` past the batch.
+/// Most logits rows of a pass: one per sequence, and each draft row.
 fn logit_rows(o: &ModelOptions) -> u64 {
-    u64::from(o.max_seqs.min(o.max_batch_tokens))
+    u64::from(o.max_seqs + o.draft_rows * o.draft_seqs.min(o.max_seqs))
+        .min(u64::from(o.max_batch_tokens))
+}
+
+/// State slots of a recurrent model: one per sequence, then the draft snapshots.
+fn state_slots(o: &ModelOptions) -> u64 {
+    u64::from(o.max_seqs) + u64::from(o.draft_rows) * u64::from(o.draft_seqs.min(o.max_seqs))
 }
 
 pub(crate) fn prefix(ckpt: &Checkpoint) -> &'static str {
@@ -557,11 +647,25 @@ impl DenseModel {
             let (w, bias) = read_linear(parts)?;
             Weight::upload_runs(ctx, &w, bias.as_deref())
         };
-        let mut weights = Vec::with_capacity(c.layers);
-        for l in 0..c.layers {
-            let n = |s: &str| format!("{p}layers.{l}.{s}");
+        let has_mtp = o.mtp && ckpt.has("mtp.fc.weight");
+        if has_mtp && c.moe.is_some() {
+            return Err(Error::Unsupported(
+                "the multi-token-prediction head of a mixture-of-experts model".into(),
+            ));
+        }
+        let mut weights = Vec::with_capacity(c.layers + 1);
+        // The decoder layers, then the MTP head's layer (full attention, dense MLP).
+        for l in 0..c.layers + usize::from(has_mtp) {
+            let mtp_layer = l == c.layers;
+            let n = |s: &str| {
+                if mtp_layer {
+                    format!("mtp.layers.0.{s}")
+                } else {
+                    format!("{p}layers.{l}.{s}")
+                }
+            };
             let ffn = match c.moe {
-                Some(m) if c.moe_layers[l] => {
+                Some(m) if !mtp_layer && c.moe_layers[l] => {
                     let mi = m.intermediate;
                     let ex = |e: usize, s: &str| n(&format!("mlp.experts.{e}.{s}_proj.weight"));
                     let gate_up: Vec<(String, [usize; 2])> = (0..m.experts)
@@ -596,7 +700,12 @@ impl DenseModel {
                     down: linear(&[(n("mlp.down_proj.weight"), [h, c.intermediate])])?,
                 },
             };
-            let mixer = match c.layer_kinds[l] {
+            let kind = if mtp_layer {
+                LayerKind::Attention
+            } else {
+                c.layer_kinds[l]
+            };
+            let mixer = match kind {
                 LayerKind::Attention => {
                     let qkv = if c.attn_output_gate {
                         gated_qkv(&ckpt, &n, c)?
@@ -656,6 +765,16 @@ impl DenseModel {
             Some(linear(&[("lm_head.weight".into(), [c.vocab, h])])?)
         };
         let final_norm = upload(&format!("{p}norm.weight"), &[h])?;
+        let mtp_parts = if has_mtp {
+            Some((
+                linear(&[("mtp.fc.weight".into(), [h, 2 * h])])?,
+                upload("mtp.pre_fc_norm_embedding.weight", &[h])?,
+                upload("mtp.pre_fc_norm_hidden.weight", &[h])?,
+                upload("mtp.norm.weight", &[h])?,
+            ))
+        } else {
+            None
+        };
         let rope = ctx.buffer_from(&f32_bytes(&ops::rope_table_scaled(
             o.max_model_len as usize,
             c.rotary_dim,
@@ -745,11 +864,21 @@ impl DenseModel {
             out_rows: up(rows)?,
             attn_blocks: up(rows * 4)?,
             attn_rowmap: up(rows)?,
-            seqs: up(seqs * 4)?,
+            seqs: up(seqs * u64::from(bellows_kernels::SEQ_RUN))?,
             conv_info: up(rows * 3)?,
             rope_rows: up(rows * c.rotary_dim as u64)?,
             rope_ids: up(rows)?,
             embeds: up(rows * h as u64)?,
+            mtp_in: dev(if has_mtp { rows * h as u64 } else { 1 })?,
+            mtp_stack: dev(if has_mtp { 2 * rows * h as u64 } else { 1 })?,
+            mtp_cat: dev(if has_mtp { 2 * rows * h as u64 } else { 1 })?,
+            mtp_idx: up(if has_mtp { rows } else { 1 })?,
+            mtp_mix: up(if has_mtp { 2 * rows } else { 1 })?,
+            mtp_pick: dev(if has_mtp { 2 * logit_rows(o) } else { 1 })?,
+            mtp_pick_host: alloc(
+                if has_mtp { 2 * logit_rows(o) * 4 } else { 4 },
+                MemoryKind::Readback,
+            )?,
             logits_host: alloc(logit_rows(o) * c.vocab as u64 * 4, MemoryKind::Readback)?,
             hidden_host: alloc(rows * h as u64 * 4, MemoryKind::Readback)?,
         };
@@ -786,8 +915,11 @@ impl DenseModel {
             }
         }
 
-        // Recurrent state of linear layers: one slot per sequence of a batch. Refused up front
-        // when it leaves no room for one sequence's KV cache, naming a --max-num-seqs that fits.
+        // Recurrent state of linear layers: one slot per sequence of a batch, and the snapshots of
+        // draft rows. Refused up front when it leaves no room for one sequence's KV cache, naming
+        // a --max-num-seqs that fits.
+        let slots = state_slots(o);
+        let snapshots = slots - seqs;
         if let Some(la) = lin_sizes {
             let linear_layers = c
                 .layer_kinds
@@ -801,7 +933,8 @@ impl DenseModel {
                 .layer_kinds
                 .iter()
                 .filter(|k| **k == LayerKind::Attention)
-                .count() as u64;
+                .count() as u64
+                + u64::from(has_mtp);
             let one_seq_kv = u64::from(max_blocks_per_seq)
                 * u64::from(o.block_size)
                 * kvd as u64
@@ -809,12 +942,17 @@ impl DenseModel {
                 * 2
                 * attention_layers;
             let room = device_room(ctx, o, "the weights and workspace")?;
-            if seqs * per_seq + one_seq_kv > room {
-                let fits = room.saturating_sub(one_seq_kv) / per_seq;
+            if slots * per_seq + one_seq_kv > room {
+                let fits = (room.saturating_sub(one_seq_kv) / per_seq).saturating_sub(snapshots);
+                let drafts = if snapshots > 0 {
+                    format!(" and {snapshots} draft snapshots")
+                } else {
+                    String::new()
+                };
                 return Err(Error::Format(format!(
-                    "the recurrent state of {seqs} sequences takes {:.2} GiB ({:.1} MiB each) but {:.2} GiB is left \
-                     after the weights; {}",
-                    gib(seqs * per_seq),
+                    "the recurrent state of {seqs} sequences{drafts} takes {:.2} GiB ({:.1} MiB each) but {:.2} GiB is \
+                     left after the weights; {}",
+                    gib(slots * per_seq),
                     per_seq as f64 / f64::from(1u32 << 20),
                     gib(room),
                     if fits == 0 {
@@ -828,17 +966,18 @@ impl DenseModel {
         let mut states = Vec::new();
         if let Some(la) = lin_sizes {
             for _ in c.layer_kinds.iter().filter(|k| **k == LayerKind::Linear) {
-                let conv = seqs * ((la.conv_kernel - 1) * la.conv_dim()) as u64;
-                let state = seqs * (la.v_heads * la.k_dim * la.v_dim) as u64;
+                let conv = slots * ((la.conv_kernel - 1) * la.conv_dim()) as u64;
+                let state = slots * (la.v_heads * la.k_dim * la.v_dim) as u64;
                 states.push((dev(conv)?, dev(state)?));
             }
         }
-        // KV cache: K and V, every attention layer.
+        // KV cache: K and V, every attention layer (the MTP head's too).
         let attention_layers = c
             .layer_kinds
             .iter()
             .filter(|k| **k == LayerKind::Attention)
-            .count();
+            .count()
+            + usize::from(has_mtp);
         let block_bytes_per_buffer = u64::from(o.block_size) * kvd as u64 * o.kv.bytes();
         let block_bytes = block_bytes_per_buffer * 2 * attention_layers.max(1) as u64;
         let free = device_room(ctx, o, "the weights and workspace")?;
@@ -915,6 +1054,18 @@ impl DenseModel {
                 ffn,
             });
         }
+        let mtp = match mtp_parts {
+            Some((fc, enorm, hnorm, norm)) => Some(Mtp {
+                fc,
+                enorm,
+                hnorm,
+                norm,
+                layer: layers
+                    .pop()
+                    .ok_or_else(|| Error::Format("no MTP layer".into()))?,
+            }),
+            None => None,
+        };
         Ok(Self {
             config,
             options,
@@ -925,6 +1076,7 @@ impl DenseModel {
             final_norm,
             rope,
             layers,
+            mtp,
             vision,
             num_blocks,
             max_blocks_per_seq,
@@ -1038,8 +1190,8 @@ impl DenseModel {
             .iter()
             .filter(|(_, k)| *k == Output::Logits)
             .count();
-        if logits > o.max_seqs as usize {
-            return bad(format!("{logits} logits outputs (max {})", o.max_seqs));
+        if logits as u64 > logit_rows(o) {
+            return bad(format!("{logits} logits outputs (max {})", logit_rows(o)));
         }
         for t in &batch.tables {
             if t.len() > self.max_blocks_per_seq as usize {
@@ -1130,14 +1282,215 @@ impl DenseModel {
                     }
                 }
             }
+            if !batch.drafts.is_empty() {
+                if batch.drafts.len() != batch.tables.len() {
+                    return bad(format!(
+                        "{} draft areas for {} sequences",
+                        batch.drafts.len(),
+                        batch.tables.len()
+                    ));
+                }
+                let mut taken = vec![false; o.draft_seqs as usize];
+                for (seq, &d) in batch.drafts.iter().enumerate() {
+                    if d == NO_DRAFT {
+                        continue;
+                    }
+                    match taken.get_mut(d as usize) {
+                        Some(f) if !*f => *f = true,
+                        _ => return bad(format!("draft area {d} out of range or repeated")),
+                    }
+                    let rows = batch.rows.iter().filter(|r| r.seq as usize == seq).count();
+                    if rows > o.draft_rows as usize + 1 {
+                        return bad(format!(
+                            "{rows} rows with a draft area; at most {} (--speculative tokens + 1)",
+                            o.draft_rows + 1
+                        ));
+                    }
+                }
+            }
         }
         Ok(())
     }
 
-    /// Runs one batch.
+    /// Whether the MTP head is loaded ([`ModelOptions::mtp`] and a checkpoint that has one).
+    pub fn has_mtp(&self) -> bool {
+        self.mtp.is_some()
+    }
+
+    /// Drafts with the MTP head after a forward pass that kept its hidden states. For each
+    /// sequence, one head pass over its rows of that pass (row `first_row + i` with token
+    /// `next[i]` at position `position + i`) writes the head's K/V there and, from the last
+    /// row, predicts the first draft; each further draft is one more head pass of one row,
+    /// fed the head's own output and the draft before it (vLLM's MTP proposer). Drafts are
+    /// greedy; a sequence stops drafting at a pick whose probability is below `min_prob` (the
+    /// pick is dropped; 0 keeps every draft). Returns the drafts per sequence, in order.
     #[allow(clippy::too_many_lines)]
+    pub fn mtp_draft(&self, seqs: &[MtpSeq], min_prob: f32) -> Result<Vec<Vec<u32>>> {
+        if self.mtp.is_none() {
+            return Err(Error::Unsupported("the model has no MTP head".into()));
+        }
+        let bs = self.options.block_size;
+        let mut drafts: Vec<Vec<u32>> = vec![Vec::new(); seqs.len()];
+        // Sequences that stopped at an unsure pick.
+        let mut stopped = vec![false; seqs.len()];
+        if seqs.is_empty() {
+            return Ok(drafts);
+        }
+        for s in seqs {
+            // The last draft is predicted, never fed back: the rows reach one position less.
+            let last = (s.position + s.next.len() as u32 + s.drafts).saturating_sub(2);
+            if s.next.is_empty()
+                || last >= self.options.max_model_len
+                || (last / bs) as usize >= s.table.len()
+            {
+                return Err(Error::Format(format!(
+                    "MTP work at position {} with {} tokens and {} drafts: not covered by its {} blocks",
+                    s.position,
+                    s.next.len(),
+                    s.drafts,
+                    s.table.len()
+                )));
+            }
+        }
+        // First pass: every sequence's rows; logits from the last row of those that draft.
+        let mut batch = Batch {
+            tables: seqs.iter().map(|s| s.table.clone()).collect(),
+            states: (0..seqs.len() as u32).collect(),
+            ..Batch::default()
+        };
+        let mut kept = Vec::new();
+        // (sequence, position of its last row) of the rows that give logits, in output order.
+        let mut drafting: Vec<(usize, u32)> = Vec::new();
+        for (i, s) in seqs.iter().enumerate() {
+            for (j, &token) in s.next.iter().enumerate() {
+                batch.rows.push(Row {
+                    token,
+                    position: s.position + j as u32,
+                    seq: i as u32,
+                });
+                kept.push(s.first_row + j as u32);
+            }
+            if s.drafts > 0 {
+                batch
+                    .outputs
+                    .push((batch.rows.len() as u32 - 1, Output::Logits));
+                drafting.push((i, s.position + s.next.len() as u32 - 1));
+            }
+        }
+        if drafting.is_empty() {
+            self.check(&batch)?;
+            self.run(&batch, Pass::Mtp(&kept))?;
+            return Ok(drafts);
+        }
+        self.check(&batch)?;
+        let (_, picks) = self.run(&batch, Pass::Mtp(&kept))?;
+        for (&(i, _), (t, p)) in drafting.iter().zip(picks) {
+            if p < min_prob {
+                stopped[i] = true;
+            } else {
+                drafts[i].push(t);
+            }
+        }
+        // Further drafts: one row per sequence that wants more, from the head's last output
+        // (kept rows 0.. in output order).
+        let mut step = 1;
+        loop {
+            let next: Vec<(usize, usize, u32)> = drafting
+                .iter()
+                .enumerate()
+                .filter(|(_, (i, _))| !stopped[*i] && drafts[*i].len() < seqs[*i].drafts as usize)
+                .map(|(k, &(i, p))| (k, i, p + step))
+                .collect();
+            if next.is_empty() {
+                break;
+            }
+            let batch = Batch {
+                rows: next
+                    .iter()
+                    .enumerate()
+                    .map(|(r, &(_, i, position))| Row {
+                        token: *drafts[i].last().expect("a first draft"),
+                        position,
+                        seq: r as u32,
+                    })
+                    .collect(),
+                tables: next
+                    .iter()
+                    .map(|&(_, i, _)| seqs[i].table.clone())
+                    .collect(),
+                outputs: (0..next.len() as u32)
+                    .map(|r| (r, Output::Logits))
+                    .collect(),
+                states: (0..next.len() as u32).collect(),
+                ..Batch::default()
+            };
+            let kept: Vec<u32> = next.iter().map(|&(k, ..)| k as u32).collect();
+            self.check(&batch)?;
+            let (_, picks) = self.run(&batch, Pass::Mtp(&kept))?;
+            for (&(_, i, _), (t, p)) in next.iter().zip(picks) {
+                if p < min_prob {
+                    stopped[i] = true;
+                } else {
+                    drafts[i].push(t);
+                }
+            }
+            // The output rows are now the kept rows, in this pass's order.
+            drafting = next.iter().map(|&(_, i, p)| (i, p - step)).collect();
+            step += 1;
+        }
+        Ok(drafts)
+    }
+
+    /// Rolls sequences' recurrent state back after rejected drafts: each to the state after
+    /// row `row` of its last pass, which ran with draft area `draft` ([`Batch::drafts`]). Rows
+    /// past it are forgotten; their K/V are overwritten when the positions are computed again.
+    /// Nothing to do for models without recurrent state.
+    pub fn rewind(&self, rewinds: &[Rewind]) -> Result<()> {
+        if !self.recurrent() || rewinds.is_empty() {
+            return Ok(());
+        }
+        let o = &self.options;
+        for r in rewinds {
+            if r.state >= o.max_seqs
+                || r.draft >= o.draft_seqs.min(o.max_seqs)
+                || r.row >= o.draft_rows
+            {
+                return Err(Error::Format(format!("bad rewind {r:?}")));
+            }
+        }
+        let mut rec = self.ctx.record()?;
+        for layer in &self.layers {
+            let Mixer::Linear(dl) = &layer.mixer else {
+                continue;
+            };
+            for buf in [&dl.conv_state, &dl.state] {
+                let slot = buf.size() / state_slots(o);
+                for r in rewinds {
+                    let from = u64::from(o.max_seqs + r.draft * o.draft_rows + r.row);
+                    rec.copy(
+                        buf.slice(from * slot, slot)?,
+                        buf.slice(u64::from(r.state) * slot, slot)?,
+                    )?;
+                }
+            }
+        }
+        rec.submit()?;
+        Ok(())
+    }
+
+    /// Runs one batch.
     pub fn forward(&self, batch: &Batch) -> Result<BatchOutput> {
         self.check(batch)?;
+        if batch.keep_hidden && self.mtp.is_none() {
+            return Err(Error::Format("keep_hidden without an MTP head".into()));
+        }
+        Ok(self.run(batch, Pass::Main)?.0)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    /// A forward pass; an MTP pass returns, instead of logits, the greedy pick and its
+    /// probability per logits row.
+    fn run(&self, batch: &Batch, pass: Pass<'_>) -> Result<(BatchOutput, Vec<(u32, f32)>)> {
         let w = self
             .work
             .lock()
@@ -1163,19 +1516,27 @@ impl DenseModel {
         // Runs of rows per sequence, for the linear layers.
         let mut seq_runs: Vec<u32> = Vec::new();
         let mut conv_info: Vec<u32> = Vec::with_capacity(batch.rows.len() * 3);
-        if self.recurrent() {
+        // The MTP head has no linear layers.
+        if self.recurrent() && matches!(pass, Pass::Main) {
             for (i, r) in batch.rows.iter().enumerate() {
                 if i == 0 || batch.rows[i - 1].seq != r.seq {
-                    seq_runs.extend([i as u32, 0, batch.states[r.seq as usize], r.position]);
+                    let snapshot = match batch.drafts.get(r.seq as usize) {
+                        Some(&d) if d != NO_DRAFT => {
+                            self.options.max_seqs + d * self.options.draft_rows
+                        }
+                        _ => bellows_kernels::NO_SNAPSHOT,
+                    };
+                    let state = batch.states[r.seq as usize];
+                    seq_runs.extend([i as u32, 0, state, r.position, snapshot]);
                 }
-                let n = seq_runs.len();
-                seq_runs[n - 3] += 1;
-                conv_info.extend([seq_runs[n - 2], seq_runs[n - 4], seq_runs[n - 1]]);
+                let run = seq_runs.len() - bellows_kernels::SEQ_RUN as usize;
+                seq_runs[run + 1] += 1;
+                conv_info.extend([seq_runs[run + 2], seq_runs[run], seq_runs[run + 3]]);
             }
             self.ctx.upload(&w.seqs, 0, &u32_bytes(&seq_runs))?;
             self.ctx.upload(&w.conv_info, 0, &u32_bytes(&conv_info))?;
         }
-        let n_runs = (seq_runs.len() / 4) as u32;
+        let n_runs = (seq_runs.len() / bellows_kernels::SEQ_RUN as usize) as u32;
         let mut tables = vec![0u32; batch.tables.len() * mbs];
         for (s, t) in batch.tables.iter().enumerate() {
             tables[s * mbs..][..t.len()].copy_from_slice(t);
@@ -1279,15 +1640,90 @@ impl DenseModel {
             self.ctx.upload(&w.embeds, b(first * h), &f32_bytes(e))?;
         }
 
+        let norm_off_mtp = norm_off;
+        let mtp_inputs = match (pass, &self.mtp) {
+            (Pass::Mtp(kept), Some(_)) => {
+                if kept.len() != rows as usize {
+                    return Err(Error::Format(format!(
+                        "{} kept rows for {rows} MTP rows",
+                        kept.len()
+                    )));
+                }
+                self.ctx.upload(&w.mtp_idx, 0, &u32_bytes(kept))?;
+                let mix: Vec<u32> = (0..rows).flat_map(|r| [r, rows + r]).collect();
+                self.ctx.upload(&w.mtp_mix, 0, &u32_bytes(&mix))?;
+                true
+            }
+            (Pass::Mtp(_), None) => {
+                return Err(Error::Unsupported("the model has no MTP head".into()));
+            }
+            (Pass::Main, _) => false,
+        };
         let mut rec = self.ctx.record()?;
-        k.embed(
-            &mut rec,
-            w.ids.slice(0, b(rows))?,
-            self.embed.all(),
-            hs,
-            rows,
-            h,
-        )?;
+        if let (true, Some(mtp)) = (mtp_inputs, &self.mtp) {
+            // fc([enorm(embed(token)), hnorm(kept hidden)]): the two halves stacked as rows
+            // 0..rows and rows..2 rows, then interleaved into rows of 2 * hidden.
+            let stack = w.mtp_stack.slice(0, b(2 * rows * h))?;
+            let (emb, hid) = (
+                w.mtp_stack.slice(0, b(rows * h))?,
+                w.mtp_stack.slice(b(rows * h), b(rows * h))?,
+            );
+            k.embed(
+                &mut rec,
+                w.ids.slice(0, b(rows))?,
+                self.embed.all(),
+                emb,
+                rows,
+                h,
+            )?;
+            k.gather_rows(
+                &mut rec,
+                w.mtp_in.all(),
+                w.mtp_idx.slice(0, b(rows))?,
+                hid,
+                rows,
+                h,
+            )?;
+            k.rmsnorm_offset(
+                &mut rec,
+                emb,
+                mtp.enorm.all(),
+                emb,
+                rows,
+                h,
+                c.rms_eps,
+                norm_off_mtp,
+            )?;
+            k.rmsnorm_offset(
+                &mut rec,
+                hid,
+                mtp.hnorm.all(),
+                hid,
+                rows,
+                h,
+                c.rms_eps,
+                norm_off_mtp,
+            )?;
+            let cat = w.mtp_cat.slice(0, b(2 * rows * h))?;
+            k.gather_rows(
+                &mut rec,
+                stack,
+                w.mtp_mix.slice(0, b(2 * rows))?,
+                cat,
+                2 * rows,
+                h,
+            )?;
+            mtp.fc.matmul(k, &mut rec, cat, hs, rows, h, 2 * h, false)?;
+        } else {
+            k.embed(
+                &mut rec,
+                w.ids.slice(0, b(rows))?,
+                self.embed.all(),
+                hs,
+                rows,
+                h,
+            )?;
+        }
         for (first, e) in &batch.embeds {
             let at = b(first * h);
             let len = e.len() as u64 * 4;
@@ -1296,7 +1732,11 @@ impl DenseModel {
         // Layers per submission: a submission past a few seconds is taken for a hang and the
         // driver resets the GPU ring (a 27B prefill of 2048 rows is ~2 s on lorien).
         let group = (SUBMIT_ROWS / rows.max(1)).max(1) as usize;
-        for (i, layer) in self.layers.iter().enumerate() {
+        let layers: &[Layer] = match (pass, &self.mtp) {
+            (Pass::Mtp(_), Some(mtp)) => std::slice::from_ref(&mtp.layer),
+            _ => &self.layers,
+        };
+        for (i, layer) in layers.iter().enumerate() {
             if i > 0 && i % group == 0 {
                 rec = rec.resubmit()?;
             }
@@ -1376,7 +1816,7 @@ impl DenseModel {
                     let proj = w.proj.slice(0, b(rows * pw))?;
                     let conv = w.conv.slice(0, b(rows * cd))?;
                     let delta = w.delta.slice(0, b(rows * vd))?;
-                    let runs = w.seqs.slice(0, b(n_runs * 4))?;
+                    let runs = w.seqs.slice(0, b(n_runs * bellows_kernels::SEQ_RUN))?;
                     dl.proj.matmul(k, &mut rec, xn, proj, rows, pw, h, false)?;
                     k.conv1d(
                         &mut rec,
@@ -1490,10 +1930,27 @@ impl DenseModel {
                 }
             }
         }
+        if batch.keep_hidden {
+            // The final-normed hidden state of every row, for the MTP head.
+            k.rmsnorm_offset(
+                &mut rec,
+                hs,
+                self.final_norm.all(),
+                w.mtp_in.slice(0, b(rows * h))?,
+                rows,
+                h,
+                c.rms_eps,
+                norm_off,
+            )?;
+        }
+        let final_norm = match (pass, &self.mtp) {
+            (Pass::Mtp(_), Some(mtp)) => &mtp.norm,
+            _ => &self.final_norm,
+        };
         let mut out = BatchOutput::default();
         if n_out == 0 {
             rec.submit()?;
-            return Ok(out);
+            return Ok((out, Vec::new()));
         }
         let gathered = w.gathered.slice(0, b(n_out * h))?;
         k.gather_rows(
@@ -1507,13 +1964,17 @@ impl DenseModel {
         k.rmsnorm_offset(
             &mut rec,
             gathered,
-            self.final_norm.all(),
+            final_norm.all(),
             gathered,
             n_out,
             h,
             c.rms_eps,
             norm_off,
         )?;
+        if matches!(pass, Pass::Mtp(_)) {
+            // The head's output rows feed the next draft (kept rows 0..n_out).
+            rec.copy(gathered, w.mtp_in.slice(0, b(n_out * h))?)?;
+        }
         let vocab = c.vocab as u32;
         if n_logits > 0 {
             let head = self
@@ -1531,7 +1992,13 @@ impl DenseModel {
                 h,
                 false,
             )?;
-            rec.copy(logits, w.logits_host.slice(0, b(n_logits * vocab))?)?;
+            if matches!(pass, Pass::Mtp(_)) {
+                let pick = w.mtp_pick.slice(0, b(2 * n_logits))?;
+                k.argmax(&mut rec, logits, pick, n_logits, vocab)?;
+                rec.copy(pick, w.mtp_pick_host.slice(0, b(2 * n_logits))?)?;
+            } else {
+                rec.copy(logits, w.logits_host.slice(0, b(n_logits * vocab))?)?;
+            }
         }
         let n_hidden = n_out - n_logits;
         if n_hidden > 0 {
@@ -1541,13 +2008,22 @@ impl DenseModel {
             )?;
         }
         rec.submit()?;
-        if n_logits > 0 {
+        let mut picks = Vec::new();
+        if n_logits > 0 && matches!(pass, Pass::Mtp(_)) {
+            let raw = w.mtp_pick_host.read_f32(0, (2 * n_logits) as usize)?;
+            picks = raw
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&[id, p]| (id.to_bits(), p))
+                .collect();
+        } else if n_logits > 0 {
             out.logits = w.logits_host.read_f32(0, (n_logits * vocab) as usize)?;
         }
         if n_hidden > 0 {
             out.hidden = w.hidden_host.read_f32(0, (n_hidden * h) as usize)?;
         }
-        Ok(out)
+        Ok((out, picks))
     }
 }
 

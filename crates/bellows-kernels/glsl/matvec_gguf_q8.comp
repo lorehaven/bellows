@@ -1,0 +1,113 @@
+#version 450
+// Decode matrix-vector product with GGUF weights and int8 activations (quant_q8): y[m, n] (+)=
+// sum over blocks of 32 of d_x * d_w * (int8 x . int8 w), the int8 dot products 4 at a time on
+// the packed-dot instructions (llama.cpp's MMVQ). IQ3_XXS only (type in spec constant 1).
+// Workgroup: COLS groups of 64 threads; a group owns CPT neighbouring output columns; each
+// thread takes whole 32-weight sub-blocks (the q8 blocks of x line up with them).
+// Bindings: 0 x q8 words [M, K / 4], 1 W, 2 y, 3 tables, 4 bias, 5 x scales [M, K / 32].
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_integer_dot_product : require
+#define W_GGUF
+#define GGML_TYPE_ID 1
+#define GGUF_SHARED_TABLES
+#include "weights.glsl"
+layout(constant_id = 0) const uint NR = 1;
+layout(constant_id = 2) const uint CPT = 1;
+const uint COLS = 4;
+layout(local_size_x = 64, local_size_y = 4) in;
+layout(std430, binding = 0) readonly buffer XQ { uvec4 xq[]; };
+layout(std430, binding = 5) readonly buffer XD { float xd[]; };
+shared float part[COLS * CPT][8][NR];
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint col = gl_LocalInvocationID.y;
+    uint block = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    uint n0 = (block * COLS + col) * CPT;
+    uint m0 = gl_WorkGroupID.z * NR;
+    for (uint i = 512u + gl_LocalInvocationIndex; i < 768u; i += 256u) stab[i] = gtab[i];
+    barrier();
+    float acc[NR * CPT];
+    for (uint i = 0; i < NR * CPT; i++) acc[i] = 0.0;
+    if (n0 < p.n) {
+        uint k32 = p.k / 32u;
+        uint rows[NR];
+        for (uint i = 0; i < NR; i++) rows[i] = min(m0 + i, p.m - 1) * k32;
+        uint cols[CPT];
+        for (uint c = 0; c < CPT; c++) cols[c] = min(n0 + c, p.n - 1);
+        const uint SU = CPT >= 4u ? 1u : (CPT >= 2u ? 2u : 4u);
+        for (uint s0 = lane; s0 < k32; s0 += 64u * SU) {
+            uvec4 ra[SU * CPT];
+            uvec2 rb[SU * CPT];
+            for (uint u = 0; u < SU; u++) {
+                uint sb = min(s0 + 64u * u, k32 - 1u);
+                uint ib = sb % 8u;
+                for (uint c = 0; c < CPT; c++) {
+                    uint base = (cols[c] * (p.k / 256u) + sb / 8u) * SLOT;
+                    ra[u * CPT + c] = uvec4(w[base], w[base + 16u + ib], w[base + 17u + ib], w[base + 2u * ib]);
+                    rb[u * CPT + c] = uvec2(w[base + 2u * ib + 1u], w[base + 2u * ib + 2u]);
+                }
+            }
+            for (uint u = 0; u < SU; u++) {
+                uint sb = s0 + 64u * u;
+                if (sb >= k32) break;
+                // The sub-block's 32 weights as 8 words of signed int8, per column.
+                uint wq[CPT][8];
+                float db[CPT];
+                for (uint c = 0; c < CPT; c++) {
+                    uvec4 r = ra[u * CPT + c];
+                    uvec2 r2 = rb[u * CPT + c];
+                    uint aux = (r.y >> 16) | (r.z << 16);
+                    db[c] = unpackHalf2x16(r.x).x * (0.5 + float(aux >> 28)) * 0.5;
+                    uvec2 qs = uvec2((r.w >> 16) | (r2.x << 16), (r2.x >> 16) | (r2.y << 16));
+                    for (uint l = 0; l < 4u; l++) {
+                        uint pair = (l < 2u ? qs.x : qs.y) >> (16u * (l & 1u));
+                        uint sg = ksign(aux >> (7u * l));
+                        for (uint h = 0; h < 2u; h++) {
+                            uint g = iq3xxs_grid((pair >> (8u * h)) & 0xffu);
+                            // Byte mask of the 4 negative weights; grid values are never 0, so
+                            // (g ^ m) + 1 per negative byte cannot carry into the next byte.
+                            uint m = (((sg >> (4u * h)) & 0xfu) * 0x00204081u) & 0x01010101u;
+                            wq[c][2u * l + h] = (g ^ (m * 0xffu)) + m;
+                        }
+                    }
+                }
+                for (uint i = 0; i < NR; i++) {
+                    uint xi = rows[i] + sb;
+                    uvec4 x0 = xq[2u * xi];
+                    uvec4 x1 = xq[2u * xi + 1u];
+                    float dx = xd[xi];
+                    for (uint c = 0; c < CPT; c++) {
+                        int s = dotPacked4x8EXT(int(x0.x), int(wq[c][0])) + dotPacked4x8EXT(int(x0.y), int(wq[c][1]))
+                              + dotPacked4x8EXT(int(x0.z), int(wq[c][2])) + dotPacked4x8EXT(int(x0.w), int(wq[c][3]))
+                              + dotPacked4x8EXT(int(x1.x), int(wq[c][4])) + dotPacked4x8EXT(int(x1.y), int(wq[c][5]))
+                              + dotPacked4x8EXT(int(x1.z), int(wq[c][6])) + dotPacked4x8EXT(int(x1.w), int(wq[c][7]));
+                        acc[i * CPT + c] += dx * db[c] * float(s);
+                    }
+                }
+            }
+        }
+    }
+    uint per_col = max(64 / gl_SubgroupSize, 1);
+    uint sub = (lane / gl_SubgroupSize) % per_col;
+    for (uint i = 0; i < NR; i++) {
+        for (uint c = 0; c < CPT; c++) {
+            float s = subgroupAdd(acc[i * CPT + c]);
+            if (subgroupElect()) part[col * CPT + c][sub][i] = s;
+        }
+    }
+    barrier();
+    if (lane < NR * CPT) {
+        uint i = lane / CPT;
+        uint c = lane % CPT;
+        uint m = m0 + i;
+        uint n = n0 + c;
+        if (m < p.m && n < p.n) {
+            float v = 0.0;
+            for (uint s = 0; s < per_col; s++) v += part[col * CPT + c][s][i];
+            uint yi = m * p.ystride + n;
+            y[yi] = y_out(yi, n, v);
+        }
+    }
+}

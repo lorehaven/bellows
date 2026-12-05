@@ -179,6 +179,8 @@ struct Features {
     coop: bool,
     /// `VK_EXT_shader_float8` with float8 cooperative matrices.
     float8_coop: bool,
+    /// `shaderIntegerDotProduct` (`VK_KHR_shader_integer_dot_product`).
+    integer_dot: bool,
 }
 
 /// What a device is and what it allows, read once when the context is created.
@@ -213,8 +215,9 @@ pub struct DeviceInfo {
     /// The driver offers `VK_KHR_shader_bfloat16`. Not enabled on the device (no kernel uses
     /// it), so SPIR-V that needs it is refused.
     pub bfloat16: bool,
-    /// The driver offers `VK_KHR_shader_integer_dot_product`. Not enabled on the device (no
-    /// kernel uses it), so SPIR-V that needs it is refused.
+    /// `VK_KHR_shader_integer_dot_product` is enabled on the device and packed 4 x int8 dot
+    /// products (`OpSDot` with `PackedVectorFormat4x8Bit`) run on dedicated instructions
+    /// (`v_dot4_i32_i8` on RDNA). Without acceleration the feature is left off.
     pub integer_dot: bool,
     /// f16 arithmetic in shaders (`shaderFloat16`).
     pub float16: bool,
@@ -524,9 +527,19 @@ impl InstanceHandle {
             push_constant: 0,
             input_output: 0,
         };
+        let has_dot = self.has_extension(pd, ffi::INTEGER_DOT_EXTENSION)?;
+        let mut dot = ffi::IntegerDotFeatures {
+            s_type: ffi::ST_INTEGER_DOT_FEATURES,
+            p_next: (&raw mut s16).cast(),
+            shader_integer_dot_product: 0,
+        };
         let mut f16 = ffi::Float16Int8Features {
             s_type: ffi::ST_FLOAT16_INT8_FEATURES,
-            p_next: (&raw mut s16).cast(),
+            p_next: if has_dot {
+                (&raw mut dot).cast()
+            } else {
+                (&raw mut s16).cast()
+            },
             shader_float16: 0,
             shader_int8: 0,
         };
@@ -547,13 +560,28 @@ impl InstanceHandle {
             float8_coop: has_float8
                 && f8.shader_float8 != 0
                 && f8.shader_float8_cooperative_matrix != 0,
+            integer_dot: has_dot
+                && dot.shader_integer_dot_product != 0
+                && self.subgroup_and_dot(pd).1,
         })
     }
 
     fn subgroup_size(&self, pd: ffi::PhysicalDevice) -> u32 {
+        self.subgroup_and_dot(pd).0
+    }
+
+    /// The subgroup size, and whether packed signed 4 x int8 dot products are accelerated
+    /// (read with the subgroup properties; false without the extension, whose struct the
+    /// driver then leaves untouched).
+    fn subgroup_and_dot(&self, pd: ffi::PhysicalDevice) -> (u32, bool) {
+        let mut dot = ffi::IntegerDotProperties {
+            s_type: ffi::ST_INTEGER_DOT_PROPERTIES,
+            p_next: ptr::null_mut(),
+            accelerated: [0; 30],
+        };
         let mut sub = ffi::SubgroupProperties {
             s_type: ffi::ST_SUBGROUP_PROPERTIES,
-            p_next: ptr::null_mut(),
+            p_next: (&raw mut dot).cast(),
             subgroup_size: 0,
             supported_stages: 0,
             supported_operations: 0,
@@ -565,9 +593,9 @@ impl InstanceHandle {
             // SAFETY: plain data; the driver overwrites it.
             properties: unsafe { std::mem::zeroed() },
         };
-        // SAFETY: both structs are live locals with their sType set.
+        // SAFETY: every struct in the chain is a live local with its sType set.
         unsafe { (self.fns.get_physical_device_properties2)(pd, &raw mut p2) };
-        sub.subgroup_size
+        (sub.subgroup_size, dot.accelerated[4] != 0)
     }
 
     /// Subgroup-scope matrix shapes with both inputs of `input` type and f32 accumulation.
@@ -650,7 +678,7 @@ impl InstanceHandle {
             push_descriptor: self.has_extension(pd, ffi::PUSH_DESCRIPTOR_EXTENSION)?,
             cooperative_matrix: feat.coop,
             bfloat16: self.has_extension(pd, ffi::BFLOAT16_EXTENSION)?,
-            integer_dot: self.has_extension(pd, ffi::INTEGER_DOT_EXTENSION)?,
+            integer_dot: feat.integer_dot,
             float16: feat.float16,
             int8: feat.int8,
             storage16: feat.storage16,
@@ -952,9 +980,21 @@ impl Context {
             push_constant: 0,
             input_output: 0,
         };
+        let mut dot = ffi::IntegerDotFeatures {
+            s_type: ffi::ST_INTEGER_DOT_FEATURES,
+            p_next: (&raw mut s16).cast(),
+            shader_integer_dot_product: 1,
+        };
+        if feat.integer_dot {
+            extensions.push(ffi::INTEGER_DOT_EXTENSION.as_ptr());
+        }
         let f16 = ffi::Float16Int8Features {
             s_type: ffi::ST_FLOAT16_INT8_FEATURES,
-            p_next: (&raw mut s16).cast(),
+            p_next: if feat.integer_dot {
+                (&raw mut dot).cast()
+            } else {
+                (&raw mut s16).cast()
+            },
             shader_float16: b(feat.float16),
             shader_int8: b(feat.int8),
         };

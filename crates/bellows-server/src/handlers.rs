@@ -121,6 +121,8 @@ fn count_success(s: &Server, reason: FinishReason, n: usize) {
     s.successes[slot].fetch_add(n as u64, Ordering::Relaxed);
 }
 
+// One call per metric: long, but flat.
+#[allow(clippy::too_many_lines)]
 fn metrics(s: &Server) -> Response {
     let st = s.engine.stats();
     let label = format!(
@@ -192,6 +194,18 @@ fn metrics(s: &Server) -> Response {
         "counter",
         "Prompt tokens found in the prefix cache.",
         st.prefix_hits as f64,
+    );
+    metric(
+        "vllm:spec_decode_num_draft_tokens_total",
+        "counter",
+        "Draft tokens proposed (speculative decoding).",
+        st.draft_tokens as f64,
+    );
+    metric(
+        "vllm:spec_decode_num_accepted_tokens_total",
+        "counter",
+        "Draft tokens accepted.",
+        st.accepted_tokens as f64,
     );
     metric(
         "bellows:engine_steps_total",
@@ -554,7 +568,11 @@ async fn chat(s: &Arc<Server>, body: &Value) -> ApiResult<Response> {
             .collect::<ApiResult<_>>()?;
         prompt = expand_image_pads(&prompt, &request.images, vision)?;
     }
-    let reasoning = s.options.reasoning_parser;
+    // A template that opens the block in the prompt (Qwen3.5 and later with thinking on) starts
+    // the output inside it, whatever the parser: only `</think>` will appear.
+    let reasoning = s.options.reasoning_parser.map(|inside| {
+        inside || crate::budget::Start::of(&prompt_text) == crate::budget::Start::Inside
+    });
     // With a reasoning parser, guided output starts once the reasoning block is closed (it may
     // already be closed in the prompt, as Qwen3 does with thinking off).
     if request.guide.is_some()
@@ -562,6 +580,9 @@ async fn chat(s: &Arc<Server>, body: &Value) -> ApiResult<Response> {
         && !prompt_text.trim_end().ends_with("</think>")
     {
         request.guide_after = s.tokenizer.added_token("</think>");
+    }
+    if s.options.reasoning_budget.is_some() {
+        request.thinking = Some(crate::budget::Start::of(&prompt_text));
     }
     let mut job = Job::submit(s, &prompt, &request, &|_| {
         TextPipeline::new(
@@ -598,14 +619,35 @@ async fn chat(s: &Arc<Server>, body: &Value) -> ApiResult<Response> {
                 }
                 let mut message = Map::new();
                 message.insert("role", Value::from("assistant"));
-                let content = if c.text.content.is_empty() && !c.calls.is_empty() { Value::Null } else { Value::String(c.text.content) };
+                let content = if c.text.content.is_empty() && !c.calls.is_empty() {
+                    Value::Null
+                } else {
+                    Value::String(c.text.content)
+                };
                 message.insert("content", content);
                 if reasoning.is_some() {
-                    let r = if c.text.reasoning.is_empty() { Value::Null } else { Value::String(c.text.reasoning) };
+                    let r = if c.text.reasoning.is_empty() {
+                        Value::Null
+                    } else {
+                        Value::String(c.text.reasoning)
+                    };
                     message.insert("reasoning_content", r);
                 }
-                message.insert("tool_calls", Value::Array(c.calls.iter().enumerate().map(|(k, t)| tool_call_json(t, &s.id("chatcmpl-tool"), k, false)).collect()));
-                let logprobs = if request.logprobs.is_some() { chat_logprobs(s, &c.logprobs) } else { Value::Null };
+                message.insert(
+                    "tool_calls",
+                    Value::Array(
+                        c.calls
+                            .iter()
+                            .enumerate()
+                            .map(|(k, t)| tool_call_json(t, &s.id("chatcmpl-tool"), k, false))
+                            .collect(),
+                    ),
+                );
+                let logprobs = if request.logprobs.is_some() {
+                    chat_logprobs(s, &c.logprobs)
+                } else {
+                    Value::Null
+                };
                 json!({
                     "index": i,
                     "message": Value::Object(message),
@@ -881,14 +923,25 @@ impl Job {
                     ignore_eos: request.ignore_eos,
                     logprobs: request.logprobs,
                 },
-                constraint: match (&request.guide, &vocab) {
-                    (Some(g), Some(v)) => Some(Box::new(guided::Guided::new(
-                        g,
-                        v.clone(),
-                        eos.clone(),
-                        request.guide_after,
-                    ))),
-                    _ => None,
+                constraint: {
+                    let guided: Option<Box<dyn bellows_engine::Constraint>> =
+                        match (&request.guide, &vocab) {
+                            (Some(g), Some(v)) => Some(Box::new(guided::Guided::new(
+                                g,
+                                v.clone(),
+                                eos.clone(),
+                                request.guide_after,
+                            ))),
+                            _ => None,
+                        };
+                    match (&s.options.reasoning_budget, request.thinking) {
+                        (Some(b), Some(start)) => Some(Box::new(crate::budget::Limited::new(
+                            b.clone(),
+                            start,
+                            guided,
+                        ))),
+                        _ => guided,
+                    }
                 },
                 sink: Box::new(move |e| {
                     !flags[i].load(Ordering::Relaxed) && tx.send((i, e)).is_ok()

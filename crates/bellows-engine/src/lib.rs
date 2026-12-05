@@ -7,15 +7,18 @@
 //!   one forward pass and samples.
 //! * [`handle::EngineHandle`]: the engine on its own thread, fed through a channel.
 //! * [`sampler::Sampler`]: OpenAI/vLLM sampling parameters, O(vocab) per token.
+//! * [`draft::Drafter`]: draft tokens for speculative decoding ([`Engine::speculate`]).
 //!
 //! The engine runs any [`Model`]: [`DenseModel`](bellows_model::dense::DenseModel) and the encoder
 //! on the GPU, [`CpuModel`](bellows_model::cpu::CpuModel) and the CPU encoder; tests use a fake.
 
 pub mod blocks;
+pub mod draft;
 pub mod engine;
 pub mod handle;
 pub mod sampler;
 
+pub use draft::{Drafter, Ngram};
 pub use engine::{
     Constraint, Engine, EngineStats, ErrorKind, Event, FinishReason, Request, RequestKind, Sink,
 };
@@ -23,7 +26,7 @@ pub use handle::{EngineHandle, FatalHook, HandleOptions};
 pub use sampler::{Logprob, Sampler, SamplingParams, logprobs};
 
 use bellows_model::cpu::{CpuEncoder, CpuModel};
-use bellows_model::dense::{Batch, BatchOutput, DenseModel};
+use bellows_model::dense::{Batch, BatchOutput, DenseModel, MtpSeq, Rewind};
 use bellows_model::encoder::EncoderModel;
 use bellows_model::vision::{ImagePrompt, VisionInput};
 
@@ -60,6 +63,25 @@ pub trait Model: Send {
     /// Whether the device is gone (hung or lost): the engine then fails every request and stops.
     fn device_lost(&self) -> bool {
         false
+    }
+    /// Draft rows one sequence may add to a pass, and sequences per pass that may have them
+    /// ([`Batch::drafts`]); `(0, 0)` when the model takes no drafts.
+    fn draft_limits(&self) -> (u32, u32) {
+        (0, 0)
+    }
+    /// Rolls recurrent state back after rejected drafts (see [`DenseModel::rewind`]).
+    fn rewind(&self, _rewinds: &[Rewind]) -> Result<(), String> {
+        Ok(())
+    }
+    /// Whether the model drafts for itself (a multi-token-prediction head): forward passes
+    /// then keep their hidden states ([`Batch::keep_hidden`]) and [`mtp_draft`](Self::mtp_draft)
+    /// follows each.
+    fn has_mtp(&self) -> bool {
+        false
+    }
+    /// Feeds the head the rows of the last pass and drafts (see [`DenseModel::mtp_draft`]).
+    fn mtp_draft(&self, _seqs: &[MtpSeq], _min_prob: f32) -> Result<Vec<Vec<u32>>, String> {
+        Err("the model has no MTP head".into())
     }
 }
 
@@ -124,6 +146,19 @@ impl Model for DenseModel {
     }
     fn recurrent(&self) -> bool {
         Self::recurrent(self)
+    }
+    fn draft_limits(&self) -> (u32, u32) {
+        let o = &self.options;
+        (o.draft_rows, o.draft_seqs.min(o.max_seqs))
+    }
+    fn rewind(&self, rewinds: &[Rewind]) -> Result<(), String> {
+        Self::rewind(self, rewinds).map_err(|e| e.to_string())
+    }
+    fn has_mtp(&self) -> bool {
+        Self::has_mtp(self)
+    }
+    fn mtp_draft(&self, seqs: &[MtpSeq], min_prob: f32) -> Result<Vec<Vec<u32>>, String> {
+        Self::mtp_draft(self, seqs, min_prob).map_err(|e| e.to_string())
     }
     fn prepare_images(
         &self,

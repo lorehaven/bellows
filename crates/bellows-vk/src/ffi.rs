@@ -97,6 +97,8 @@ pub struct SubgroupProperties {
     pub quad_operations_in_all_stages: u32,
 }
 pub const ST_FLOAT16_INT8_FEATURES: u32 = 1_000_082_000;
+pub const ST_INTEGER_DOT_FEATURES: u32 = 1_000_280_000;
+pub const ST_INTEGER_DOT_PROPERTIES: u32 = 1_000_280_001;
 pub const ST_16BIT_STORAGE_FEATURES: u32 = 1_000_083_000;
 pub const ST_8BIT_STORAGE_FEATURES: u32 = 1_000_177_000;
 pub const ST_COOPERATIVE_MATRIX_FEATURES: u32 = 1_000_506_000;
@@ -114,6 +116,23 @@ pub struct PhysicalDeviceFeatures2 {
     pub s_type: u32,
     pub p_next: *mut c_void,
     pub features: [u32; 55],
+}
+
+/// `VkPhysicalDeviceShaderIntegerDotProductFeatures`.
+#[repr(C)]
+pub struct IntegerDotFeatures {
+    pub s_type: u32,
+    pub p_next: *mut c_void,
+    pub shader_integer_dot_product: u32,
+}
+
+/// `VkPhysicalDeviceShaderIntegerDotProductProperties`: 30 `VkBool32`s, which dot products run
+/// on dedicated instructions. Index 4 is `integerDotProduct4x8BitPackedSignedAccelerated`.
+#[repr(C)]
+pub struct IntegerDotProperties {
+    pub s_type: u32,
+    pub p_next: *mut c_void,
+    pub accelerated: [u32; 30],
 }
 
 /// `VkPhysicalDeviceShaderFloat16Int8Features`.

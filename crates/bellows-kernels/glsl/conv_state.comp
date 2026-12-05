@@ -1,8 +1,10 @@
 #version 450
 // After conv1d: each sequence's state becomes its last K - 1 inputs (layout as in conv1d.comp).
-// seqs uint [n, 4] = (first row, rows, state slot, first position). Updated in place: entry j
-// reads entry rows + j of the old state (or a batch row), so ascending j never reads a
-// rewritten entry. Grid: x = channels / 256, y = sequences.
+// seqs uint [n, 5] = (first row, rows, state slot, first position, snapshot slot). Updated in
+// place: entry j reads entry rows + j of the old state (or a batch row), so ascending j never
+// reads a rewritten entry. A snapshot slot other than ~0 (a pass with draft rows) first gets,
+// in slot `snapshot + t`, the state as it is after row t, for every row but the last.
+// Grid: x = channels / 256, y = sequences.
 layout(local_size_x = 256) in;
 layout(constant_id = 0) const uint K = 4;
 layout(std430, binding = 0) readonly buffer X { float x[]; };
@@ -14,10 +16,24 @@ void main() {
     uint ch = gl_GlobalInvocationID.x;
     uint s = gl_WorkGroupID.y;
     if (ch >= p.channels || s >= p.seqs) return;
-    uint first = seqs[4 * s];
-    int n = int(seqs[4 * s + 1]);
-    uint slot = seqs[4 * s + 2];
-    int p0 = int(seqs[4 * s + 3]);
+    uint first = seqs[5 * s];
+    int n = int(seqs[5 * s + 1]);
+    uint slot = seqs[5 * s + 2];
+    int p0 = int(seqs[5 * s + 3]);
+    uint snap = seqs[5 * s + 4];
+    // Snapshots read the old state, so they go before it is rewritten.
+    for (int t = 0; snap != ~0u && t + 1 < n; t++) {
+        for (uint j = 0; j < K - 1; j++) {
+            int q = p0 + t + 1 - int(K - 1) + int(j);
+            float v = 0.0;
+            if (q >= p0) {
+                v = x[(first + uint(q - p0)) * p.stride + ch];
+            } else if (q >= 0) {
+                v = state[(slot * (K - 1) + uint(q - p0 + int(K) - 1)) * p.channels + ch];
+            }
+            state[((snap + uint(t)) * (K - 1) + j) * p.channels + ch] = v;
+        }
+    }
     for (uint j = 0; j < K - 1; j++) {
         // Position of entry j once the batch's rows are in.
         int q = p0 + n - int(K - 1) + int(j);

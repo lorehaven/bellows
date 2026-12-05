@@ -223,6 +223,16 @@ Measured on the R9700 (ossiriand), Qwen3.5-9B shapes, `examples/coop_sweep.rs`:
 
 The stack build streams the weight at 530-570 GB/s from 8 to 64 rows. The quantization adds 6 us (64 x 4096) to 80 us (2048 x 4096).
 
+### `Kernels::gguf_int8_activations`
+
+```rust
+pub fn gguf_int8_activations(&self, ty: u32) -> bool
+```
+
+Whether the matvec of ggml type `ty` quantizes x to int8 first and multiplies on the packed int8 dot-product instructions (`quant_q8` + `matvec_gguf_q8`, see [Shaders](shaders.md#quant_q8-and-matvec_gguf_q8-int8-activations-for-iq3_xxs)). True for IQ3_XXS (18) once `prepare_gguf` has built it on a device with `DeviceInfo::integer_dot`, unless the environment sets `BELLOWS_Q8=0` (read on every call). The `Matvec` path then also needs `m * k` within its scratch (64 x 32768 values); larger inputs and the GEMM keep f32 x.
+
+Results differ from the f32 path by the rounding of x: each block of 32 is scaled by `max |x| / 127` and rounded half to even. On the random data of bellows-model's `gpu_kernels_decode_every_type` that is up to 0.4-0.6% of the largest output. llama.cpp's GPU backends make the same trade for their quantized matvecs. The 27B's greedy output for the code-edit benchmark was unchanged.
+
 ### `Kernels::has_fp8_act`
 
 ```rust
@@ -271,7 +281,8 @@ pub fn prepare_gguf(&mut self, types: &[u32], moe: bool) -> Result<()>
 
 Builds the GGUF pipelines of the given ggml types; types already built are skipped. For each type:
 
-* matvec builds for 1, 2, 4, 8 rows (`matvec_gguf{ty}x{nr}`, spec `[nr, ty]`);
+* matvec builds for 1-6 and 8 rows (`matvec_gguf{ty}x{nr}`, spec `[nr, ty, cpt]`, `cpt` 4 from 2 rows up);
+* for IQ3_XXS (18) on a device with `DeviceInfo::integer_dot`, once: the int8-activation builds `matvec_gguf_q8_18x{nr}` (same rows and spec), `quant_q8`, and its scratch (2 MiB of int8 x, 256 KiB of scales, device-local);
 * when `has_coop()`, the three GEMM builds (`matmul_coop_gguf{ty}_0`, `_1`, `_2` = strip, stack, block; spec `[wm, wn, sgm, sgn, bk, ty]`);
 * with `moe`, the MoE matvec builds for 1 and 8 pairs (`moe_matvec_gguf{ty}x{nr}`, spec `[nr, ty]`). A type prepared earlier without `moe` gets its MoE builds on a later call with `moe = true`.
 

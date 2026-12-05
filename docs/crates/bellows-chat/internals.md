@@ -35,7 +35,7 @@ Limits:
 
 ## Reasoning (`<think>`)
 
-Two styles, chosen by the caller (bellows-server maps `--reasoning-parser qwen3` to `starts_inside = false` and `deepseek_r1` to `true`):
+Two styles, chosen by the caller (bellows-server maps `--reasoning-parser deepseek_r1` to `starts_inside = true`, and `qwen3` to `true` only when the rendered prompt ends inside an open `<think>` block, else `false`):
 
 | Style | Output looks like | `starts_inside` |
 |---|---|---|

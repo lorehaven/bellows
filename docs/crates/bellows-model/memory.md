@@ -60,6 +60,9 @@ Activations and per-batch inputs, sized for the largest batch (`rows = max_batch
 | logits | device | `min(seqs, rows) * vocab` (one row per sequence, never more than the batch's rows) |
 | attention scratch | device | `attention_scratch_bytes(heads, head_dim)` bytes (split-attention partial softmax states) |
 | logits copy, hidden copy | readback | `min(seqs, rows) * vocab`, `rows * h` |
+| MTP head (with [`mtp`](configuration.md#modeloptions) and a head): kept hidden states, stacked and interleaved inputs | device | `rows * h`, `2 * rows * h`, `2 * rows * h` |
+| MTP head: kept-row and interleave indexes | upload | `rows`, `2 * rows` |
+| MTP head: picks and their copy | device, readback | `2 * logits rows` each |
 
 With `fp8_activations` on, a device with float8 matrices (`Kernels::has_fp8_act`) and at least one weight that can take the float8 GEMM (a single FP8 part with per-channel or per-tensor scales, `Weight::fp8_act_k`), two more device buffers hold the quantized activations: `fp8_act_rows(rows) * k_max` bytes and `fp8_act_rows(rows)` floats, `fp8_act_rows` rounding up to a multiple of 256 and `k_max` the largest such weight's input size. Qwen3.5-9B-FP8-dynamic with 8192 rows: 8192 * 12288 bytes = 96 MiB. They are allocated with the rest of the workspace, so they come out of the KV pool.
 
@@ -67,20 +70,20 @@ Example, Qwen3.5-0.8B with the defaults (2048 rows): `qkv_w = (8 + 4 + 8) * 256 
 
 ## Recurrent state
 
-Hybrid models keep, per linear-attention layer and per state slot (`max_seqs` slots), an f32 conv state `[kernel - 1, conv_dim]` and an f32 delta-rule state `[v_heads, k_dim, v_dim]`:
+Hybrid models keep, per linear-attention layer and per state slot, an f32 conv state `[kernel - 1, conv_dim]` and an f32 delta-rule state `[v_heads, k_dim, v_dim]`. There are `slots = max_seqs + draft_rows * min(draft_seqs, max_seqs)` slots: one per sequence, then the snapshots speculative passes keep for [`rewind`](api-dense.md#densemodelrewind) (`max_seqs + d * draft_rows + row` is draft area `d`'s state after row `row`):
 
 ```text
 per_seq    = 4 * linear_layers * ((conv_kernel - 1) * conv_dim + v_heads * k_dim * v_dim)   bytes
 one_seq_kv = ceil(max_model_len / block_size) * block_size * kv_heads * head_dim * kv_bytes * 2 * attention_layers
 ```
 
-Before allocating them, `load` takes `room = device_room(..., "the weights and workspace")` and refuses when `max_seqs * per_seq + one_seq_kv > room` (the states must leave room for at least one sequence's KV cache):
+Before allocating them, `load` takes `room = device_room(..., "the weights and workspace")` and refuses when `slots * per_seq + one_seq_kv > room` (the states must leave room for at least one sequence's KV cache):
 
 ```text
-the recurrent state of {max_seqs} sequences takes {X} GiB ({per_seq} MiB each) but {room} GiB is left after the weights; use --max-num-seqs {n} or less
+the recurrent state of {max_seqs} sequences[ and {k} draft snapshots] takes {X} GiB ({per_seq} MiB each) but {room} GiB is left after the weights; use --max-num-seqs {n} or less
 ```
 
-with `n = min((room - one_seq_kv) / per_seq, max_seqs - 1)`; when not even one slot fits the advice is `lower --max-model-len or raise --gpu-memory-utilization`. Example, Qwen3.5-0.8B (18 linear layers, `conv_dim` 6144, 16 value heads of 128 x 128): `per_seq = 4 * 18 * (3 * 6144 + 16 * 128 * 128) = 20 201 472` bytes, 19.3 MiB, so the default 64 slots take 1.2 GiB. The project's notes give 9.4 GiB for 64 sequences of the 27B, which is why `--max-num-seqs` matters for these models. The engine hands a slot to a sequence on admission ([bellows-engine](../bellows-engine/index.md)).
+with `n = min((room - one_seq_kv) / per_seq - snapshots, max_seqs - 1)`; when not even one slot fits the advice is `lower --max-model-len or raise --gpu-memory-utilization`. Example, Qwen3.5-0.8B (18 linear layers, `conv_dim` 6144, 16 value heads of 128 x 128): `per_seq = 4 * 18 * (3 * 6144 + 16 * 128 * 128) = 20 201 472` bytes, 19.3 MiB, so the default 64 slots take 1.2 GiB. The project's notes give 9.4 GiB for 64 sequences of the 27B, which is why `--max-num-seqs` matters for these models. The engine hands a slot to a sequence on admission ([bellows-engine](../bellows-engine/index.md)). Speculative decoding on the 27B with the default 4 draft tokens for 1 sequence adds 4 snapshots, about 0.57 GiB, taken from the KV pool.
 
 ## KV cache
 
@@ -88,7 +91,7 @@ Per attention layer two buffers, K and V, each a pool of `num_blocks` blocks of 
 
 ```text
 block_bytes_per_buffer = block_size * kv_heads * head_dim * kv_bytes      (kv_bytes: 2 for F16, 1 for Fp8)
-block_bytes            = block_bytes_per_buffer * 2 * max(attention_layers, 1)
+block_bytes            = block_bytes_per_buffer * 2 * max(attention_layers, 1)      (attention_layers counts a loaded MTP head's layer)
 num_blocks             = kv_blocks, or min(room / block_bytes, max_storage_buffer_range / block_bytes_per_buffer)
 ```
 

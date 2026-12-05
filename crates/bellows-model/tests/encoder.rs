@@ -30,8 +30,8 @@ fn model_dir() -> Option<std::path::PathBuf> {
 
 // "what is the capital of Poland?" / "Warsaw is the capital and largest city of Poland."
 const RELEVANT: &[u32] = &[
-    0, 2367, 83, 70, 10323, 111, 76128, 32, 2, 2, 165_092, 83, 70, 10323, 136, 4842, 525, 6406, 111,
-    76128, 5, 2,
+    0, 2367, 83, 70, 10323, 111, 76128, 32, 2, 2, 165_092, 83, 70, 10323, 136, 4842, 525, 6406,
+    111, 76128, 5, 2,
 ];
 // The same question with an unrelated document.
 const UNRELATED: &[u32] = &[

@@ -187,8 +187,9 @@ pub struct DeviceInfo {
     /// The driver offers `VK_KHR_shader_bfloat16`. Not enabled on the device (no kernel uses
     /// it), so SPIR-V that needs it is refused.
     pub bfloat16: bool,
-    /// The driver offers `VK_KHR_shader_integer_dot_product`. Not enabled on the device (no
-    /// kernel uses it), so SPIR-V that needs it is refused.
+    /// `VK_KHR_shader_integer_dot_product` is enabled on the device and packed 4 x int8 dot
+    /// products (`OpSDot` with `PackedVectorFormat4x8Bit`) run on dedicated instructions
+    /// (`v_dot4_i32_i8` on RDNA). Without acceleration the feature is left off.
     pub integer_dot: bool,
     /// f16 arithmetic in shaders (`shaderFloat16`).
     pub float16: bool,
@@ -225,7 +226,8 @@ pub struct DeviceInfo {
 | `storage_offset_alignment` | `limits.minStorageBufferOffsetAlignment` |
 | `device_local_bytes` | largest heap with `VK_MEMORY_HEAP_DEVICE_LOCAL_BIT` |
 | `memory_budget`, `push_descriptor` | the device lists the extension |
-| `bfloat16`, `integer_dot` | the device lists the extension; it is **not** enabled on the device, so these are information only |
+| `bfloat16` | the device lists the extension; it is **not** enabled on the device, so this is information only |
+| `integer_dot` | the device lists `VK_KHR_shader_integer_dot_product`, reports `shaderIntegerDotProduct`, and `VkPhysicalDeviceShaderIntegerDotProductProperties::integerDotProduct4x8BitPackedSignedAccelerated` (read in the same `vkGetPhysicalDeviceProperties2` call as the subgroup size); then the feature and extension are enabled on the device |
 | `cooperative_matrix` | the device lists `VK_KHR_cooperative_matrix` **and** reports the `cooperativeMatrix` feature |
 | `float16`, `int8` | `VkPhysicalDeviceShaderFloat16Int8Features` |
 | `storage16`, `storage8` | `storageBuffer16BitAccess`, `storageBuffer8BitAccess` |
@@ -234,7 +236,7 @@ pub struct DeviceInfo {
 | `coop_fp8` | the same query, A/B `VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT`, C/result f32; only when `cooperative_matrix` holds and the device lists `VK_EXT_shader_float8` with both `shaderFloat8` and `shaderFloat8CooperativeMatrix` |
 | `priority` | `None` from `devices()`; from `Context::info()`, `Some(requested)` when the device was created with the global priority extension, `None` when the driver has neither extension or refused the priority (any error from the first `vkCreateDevice`) |
 
-What is enabled on the device (as opposed to only reported): `shaderFloat16`, `shaderInt8`, `storageBuffer16BitAccess`, `storageBuffer8BitAccess` and `cooperativeMatrix` when supported, `shaderFloat8` and `shaderFloat8CooperativeMatrix` when `coop_fp8` is not empty, and the extensions `VK_KHR_push_descriptor`, `VK_EXT_memory_budget`, `VK_KHR_cooperative_matrix`, `VK_EXT_shader_float8` (with `coop_fp8`) and one global priority extension when present. `VK_KHR_shader_bfloat16` and `VK_KHR_shader_integer_dot_product` are **reported but not enabled**: `bfloat16` and `integer_dot` say the driver has them, not that shaders may use them on this context (see the gap report).
+What is enabled on the device (as opposed to only reported): `shaderFloat16`, `shaderInt8`, `storageBuffer16BitAccess`, `storageBuffer8BitAccess` and `cooperativeMatrix` when supported, `shaderFloat8` and `shaderFloat8CooperativeMatrix` when `coop_fp8` is not empty, and the extensions `VK_KHR_push_descriptor`, `VK_EXT_memory_budget`, `VK_KHR_cooperative_matrix`, `VK_EXT_shader_float8` (with `coop_fp8`), `VK_KHR_shader_integer_dot_product` with `shaderIntegerDotProduct` (with `integer_dot`) and one global priority extension when present. `VK_KHR_shader_bfloat16` is **reported but not enabled**: `bfloat16` says the driver has it, not that shaders may use it on this context. lorien's 7900 XTX and ossiriand's R9700 both have `integer_dot`.
 
 Values on lorien's 7900 XTX (RADV): `max_shared_memory` 65536, `max_workgroup_count` `[4294967295, 65535, 65535]`, `max_workgroup_invocations` 1024, `max_storage_buffer_range` 4294967295, `max_push_constants` 256, `storage_offset_alignment` 4, `subgroup_size` 64, `coop_f16` `[[16, 16, 16]]`, `coop_fp8` `[]`, `bfloat16` false. On ossiriand's Radeon AI PRO R9700 (RADV GFX1201, Mesa 26.3): `coop_f16` and `coop_fp8` both `[[16, 16, 16]]`, `bfloat16` true; the driver also lists bf16 x bf16 and int8 matrices, which bellows does not read.
 

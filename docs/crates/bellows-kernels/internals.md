@@ -53,7 +53,7 @@ Loads and decodes are split so the matvec can issue several independent loads be
 
 0. FP8 weight with a scale constant along `k`, `m >= 3`, float8 builds present (`has_fp8_act()`), scratch set and large enough, `n % 16 == 0`, a float8 build whose slice divides `k` -> **`quant_fp8` + float8 GEMM** (below).
 1. `k % 8 != 0` -> **Basic** (`matmul_bf16.comp`; bf16, no bias, `ystride == n` only).
-2. `m <= 8` (FP8 weights: `m <= 2`) -> **Matvec**, the build for `NR` = the smallest of 1, 2, 4, 8 that is `>= m`.
+2. `m <= 8` (FP8 weights: `m <= 2`) -> **Matvec**, the build for `NR` = the smallest of 1-6 and 8 that is `>= m`.
 3. `has_coop()` and `k % 32 == 0` -> **Coop**, the first GEMM build that fits (below).
 4. otherwise **Matvec** with `NR = 8`, `ceil(m / 8)` row blocks in z.
 

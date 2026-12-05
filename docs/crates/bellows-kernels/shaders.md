@@ -24,10 +24,23 @@ One entry per `glsl/*.comp` (36), grouped by family, with the include files they
 
 * Bindings: 0 `x` (as `vec4`), 1 `W`, 2 `y`, 3 scales / GGUF tables (bf16: the weight slice again, unused), 4 `bias` (or `y`, unused).
 * Push: `m, n, k, accumulate, bn, bk, kblocks, has_bias, ystride`.
-* Spec: 0 `NR` (rows per workgroup: 1, 2, 4, 8); GGUF: 1 `GGML_TYPE` (default 8).
-* Workgroup 64 x 4: 4 output columns (`COLS`), 64 threads each; a thread loads 8 weights per step, with `UNROLL` = 4, 2, 1 independent loads in flight for `NR` < 4, < 8, = 8. Partial sums reduce with `subgroupAdd`, then across the subgroups of a column in shared memory. Rows past `m` re-read the last row and are not written.
-* Grid: x·y = `ceil(n / 4)` column blocks (spread), z = `ceil(m / NR)`.
+* Spec: 0 `NR` (rows per workgroup: 1-6, 8); GGUF: 1 `GGML_TYPE` (default 8); 2 `CPT` (output columns per thread group, default 1).
+* Workgroup 64 x 4: 4 thread groups (`COLS`) of 64 threads, each owning `CPT` neighbouring output columns; per step a thread loads 8 weights of each of its columns, decodes them, then loads its 8 values of each row of x once and uses them for all `CPT` columns. `UNROLL` = (4, 2, 1 for `NR` < 4, < 8, = 8) / `CPT` (at least 1) steps of loads in flight. Partial sums reduce with `subgroupAdd`, then across the subgroups of a group in shared memory (`part[COLS * CPT][8][NR]`). Rows past `m` re-read the last row and columns past `n` the last column; neither is written.
+* `CPT` = 4 for GGUF builds of 2 rows or more, else 1 (`matvec_cpt`): x (32 bytes per row for 8 weights) outweighs GGUF weights (2-9 bytes per 8), so sharing its loads lets a few rows cost about what one does; one row is fastest with `CPT` 1, and bf16 weights gain nothing.
+* GGUF builds (`GGUF_SHARED_TABLES`): the workgroup first copies its type's lookup table (IQ2_XXS grid, IQ3_XXS grid or IQ4 levels) from binding 3 into shared memory (`stab`, read through `gtab_at`). Q8_0, Q6_K, IQ4_XS and IQ2_XXS decode unscaled (`gguf_decode` / `wdecode_s` give the 8 weights and their scale apart), and the scale multiplies the 8-weight dot product once. IQ3_XXS keeps the per-weight scaled decode on this path: the unscaled form and the XOR sign trick were about 10% slower at 3 rows and more.
+* IQ3_XXS with 1 or 2 rows takes a separate loop: each thread decodes a whole 32-weight sub-block (its scale and sign words loaded once) instead of 8 weights, with 1-4 sub-blocks in flight. On the 27B's shapes, 1 row went from 100-117 us to 83-93 us. With 3 rows or more its strided x loads made it slower, so those builds keep the 8-weight loop (they usually take `matvec_gguf_q8`, below).
+* Grid: x·y = `ceil(n / (4 * CPT))` column blocks (spread), z = `ceil(m / NR)`.
 * Requires `k % 8 == 0`.
+
+### `quant_q8` and `matvec_gguf_q8` (int8 activations for IQ3_XXS)
+
+What `matmul` runs instead of `matvec_gguf` for IQ3_XXS weights when the device has accelerated packed int8 dot products (`DeviceInfo::integer_dot`; see [`gguf_int8_activations`](api-matmul.md#kernelsgguf_int8_activations)). It is llama.cpp's MMVQ approach: x goes to int8 first, then the products run on `v_dot4_i32_i8` (4 multiply-adds per instruction) instead of f32 FMAs.
+
+`quant_q8`: x f32 `[m, k]` in blocks of 32 (one thread each) to `q` (4 int8 per word, `k = 4i + b` at bits `8b`) and `d [m, k / 32]` f32, with `d = max |x| / 127` and each value `roundEven(x / d)` clamped to ±127 (all zero for an all-zero block). Bindings 0 `x`, 1 `q` (`uvec4`), 2 `d`; push `rows, k`; workgroup 64; grid `ceil(m * k / 32 / 64)`. `k % 32 == 0`.
+
+`matvec_gguf_q8`: `y (+)= sum over blocks of d_x * d_w * (int8 x . int8 w)`. The same layout as `matvec_gguf` (4 thread groups of 64, `CPT` columns each, spec 0 `NR`, 1 `GGML_TYPE` (18), 2 `CPT`), but each thread takes whole 32-weight sub-blocks, which line up with x's blocks. Per sub-block a thread decodes its 32 grid bytes into 8 words of signed int8: the 4 sign bits of a word make a byte mask `m`, and `(g ^ (m * 0xff)) + m` negates those bytes (grid values are never 0, so the `+ 1` cannot carry into the next byte). Then for each row, 8 `dotPacked4x8EXT` against x's 8 words give one integer sum, multiplied once by `d_x * d_w`. Bindings 0 `q` (`uvec4`), 1 `W`, 2 `y`, 3 tables, 4 `bias`, 5 `d`; push as the matvec.
+
+Cost on lorien (7900 XTX), 27B shapes (`gguf_matvec_bench 18`, quantization included): 34816 x 5120 at 1/3/5/8 rows 94-102/99/102/126 us (f32 path 94/156/184/244); 5120 x 17408 at 1 and 5 rows 66 and 63 us (89 and 107). x is 4 times smaller and the dot product 4 times cheaper, so extra rows cost little.
 
 ### `matmul_coop`, `matmul_coop_fp8`, `matmul_coop_int4`, `matmul_coop_gguf` (body `matmul_coop.glsl`)
 
@@ -141,7 +154,7 @@ Causal depthwise convolution of a batch's rows, then SiLU (gated DeltaNet's shor
 
 ### `conv_state`
 
-After `conv1d`: each sequence's state becomes its last `K - 1` inputs, updated in place (entry `j` reads entry `rows + j` of the old state or a batch row, so ascending `j` never reads a rewritten entry). Bindings: 0 `x`, 1 `state`, 2 `seqs [n, 4]` = (first row, rows, slot, first position). Push: `seqs, channels, stride`. Spec: 0 `K`. Grid `[ceil(channels / 256), n, 1]`.
+After `conv1d`: each sequence's state becomes its last `K - 1` inputs, updated in place (entry `j` reads entry `rows + j` of the old state or a batch row, so ascending `j` never reads a rewritten entry). Bindings: 0 `x`, 1 `state`, 2 `seqs [n, 5]` = (first row, rows, slot, first position, snapshot slot). A snapshot slot other than `~0` first writes, for each row `t` but the last, the window ending at row `t` into slot `snapshot + t` (read from the old state and the batch rows, so before the in-place update). Push: `seqs, channels, stride`. Spec: 0 `K`. Grid `[ceil(channels / 256), n, 1]`.
 
 ### `gated_delta`
 
@@ -154,7 +167,7 @@ o_j = S[:, j] . q;  out_j = o_j / rms(o) * w_j * silu(z_j)
 
 with q, k L2-normalised (q also divided by `sqrt(DK)`), `beta = sigmoid(b)`, `g = -exp(A_log) * softplus(a + dt_bias)` (softplus returns `x` above 20). Value head `h` reads key head `h / (nv / nk)`, or `h % nk` with `tiled`.
 
-* Bindings: 0 `conv`, 1 `proj`, 2 `a_log`, 3 `dt_bias`, 4 `norm_w`, 5 `state [slots, nv, DK, DV]`, 6 `seqs [n, 4]`, 7 `out [rows, nv, DV]`.
+* Bindings: 0 `conv`, 1 `proj`, 2 `a_log`, 3 `dt_bias`, 4 `norm_w`, 5 `state [slots, nv, DK, DV]`, 6 `seqs [n, 5]` (as in `conv_state`), 7 `out [rows, nv, DV]`. With a snapshot slot other than `~0`, after each row `t` but the last the threads also store their part of S into slot `snapshot + t`.
 * Push: `nk, nv, channels, pstride, z_off, b_off, a_off, eps, tiled` (36 bytes). Spec: 0 `D` (128, `DK == DV == D`; the workgroup's x size), 1 `SPLIT` (`DELTA_SPLIT` = 4; its y size).
 * Why the split: a whole column per thread took more than 128 VGPRs, so few waves fitted, and decode (which only streams the state in and out) reached a quarter of the memory bandwidth. With 32 values per thread, batch-64 decode of Qwen3.5-9B on the R9700 went from 962 to 1127 tok/s; `SPLIT = 8` measured slower (1.02 against 0.80 ms per call).
 * A sequence whose first position is 0 starts from `S = 0`; the state is written back after its last token. Grid `[nv, n, 1]`.
@@ -188,3 +201,7 @@ In place: `op = 0` exact GELU (`x * 0.5 * (1 + erf(x / sqrt 2))`, erf by Abramow
 ### `gather_rows`
 
 `out[i, :] = x[idx[i], :]`. Bindings: 0 `x`, 1 `idx`, 2 `out`. Push: `rows, width`. Grid `[ceil(width / 256), rows, 1]`.
+
+### `argmax`
+
+Per row, the first index of the largest value and its softmax probability. One workgroup of 256 threads per row: each thread strides over the row keeping a running maximum, its index and the sum of `exp(v - max)` (rescaled when the maximum moves), then a shared-memory tree combines the triples (lower index on equal maxima). Bindings: 0 `x`, 1 `out` (u32 pairs: index, probability bits). Push: `rows, n`. Grid `[1, rows, 1]`. A 248,320-wide row (Qwen3.5's vocabulary) is one pass over 1 MB per row.

@@ -156,6 +156,8 @@ struct Setup {
     /// Qwen3.5-0.8B (vision tower config, image template) instead of Qwen3-1.7B.
     vision: bool,
     max_images: Option<usize>,
+    /// `--reasoning-budget` and its message.
+    reasoning_budget: Option<(usize, &'static str)>,
 }
 
 fn start(task: Task) -> Option<Fixture> {
@@ -213,6 +215,9 @@ fn start_with(task: Task, setup: Setup) -> Option<Fixture> {
         eos: vec![eos, eot],
         vision,
         max_images: setup.max_images,
+        reasoning_budget: setup
+            .reasoning_budget
+            .and_then(|(n, message)| bellows_server::budget::Budget::new(n, message, &tokenizer)),
     };
     let server = Arc::new(Server::new(
         engine,
@@ -584,7 +589,13 @@ fn logprobs_chat_and_completions() {
         "/v1/chat/completions",
         &body.replace(r#""top_logprobs": 2,"#, ""),
     );
-    assert_eq!(r["choices"][0]["logprobs"]["content"][0]["top_logprobs"].as_array().unwrap().len(), 0);
+    assert_eq!(
+        r["choices"][0]["logprobs"]["content"][0]["top_logprobs"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
     // Without logprobs the field is null.
     let (_, r) = f.json(
         "/v1/chat/completions",
@@ -1107,4 +1118,39 @@ fn images_reach_the_model() {
             .unwrap()
             .contains("text-only model")
     );
+}
+
+/// `--reasoning-budget`: after the budget the block is closed for the model, with the message.
+#[test]
+fn reasoning_is_cut_at_the_budget() {
+    let script = "alpha beta gamma delta epsilon</think>\n\nThe answer.";
+    let body = r#"{"messages": [{"role": "user", "content": "think"}], "max_tokens": 64, "temperature": 0, "chat_template_kwargs": {"enable_thinking": true}}"#;
+    let reasoning = |budget| {
+        let setup = Setup {
+            vision: true,
+            reasoning_budget: budget,
+            ..Setup::default()
+        };
+        let f = start_with(Task::Generate, setup)?;
+        f.say(script);
+        let (status, r) = f.json("/v1/chat/completions", body);
+        assert_eq!(status, 200, "{r:?}");
+        let m = &r["choices"][0]["message"];
+        // An empty block comes back as no reasoning at all.
+        let reasoning = m["reasoning_content"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        Some((reasoning, s(&m["content"]).to_string()))
+    };
+    // Qwen3.5's template opens the block in the prompt: the output starts inside it.
+    let Some((free, answer)) = reasoning(None) else {
+        return;
+    };
+    assert_eq!(free.trim(), "alpha beta gamma delta epsilon");
+    assert_eq!(answer.trim(), "The answer.");
+    let (cut, _) = reasoning(Some((3, "Enough thinking."))).unwrap();
+    assert_eq!(cut.trim(), "alpha beta gamma\nEnough thinking.");
+    let (none, _) = reasoning(Some((0, ""))).unwrap();
+    assert_eq!(none.trim(), "");
 }

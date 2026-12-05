@@ -6,7 +6,7 @@
 > * Lost flag: every device-level call goes through `Shared::note`, so `VK_ERROR_DEVICE_LOST` from any of them marks the context lost.
 > * `Buffer` `Send`/`Sync`: copies through the mapping now hold a per-buffer lock; the SAFETY comment no longer cites documentation that did not exist.
 > * `ContextOptions::device` doc names the integrated-GPU and device-0 fallbacks.
-> * Item 4: `bfloat16` and `integer_dot` are documented as "offered, not enabled" (no kernel uses them; enabling them waits for one that does).
+> * Item 4: `bfloat16` is documented as "offered, not enabled" (no kernel uses it). `integer_dot` is enabled since 2026-12-05, when it is accelerated: `matvec_gguf_q8` uses it.
 > * Item 5: any error from the device creation with a priority falls back to a device without one (which reports a real error if there is one).
 > * Item 7: `Recorder::copy` refuses overlapping ranges of one buffer.
 > * Item 8: `Context::kernel` refuses more than 32 bindings (the guaranteed `maxPushDescriptors`).

@@ -41,11 +41,14 @@ pub struct ModelOptions {
     pub vision: bool,
     pub reserve_bytes: u64,
     pub fp8_activations: bool,
+    pub draft_rows: u32,
+    pub draft_seqs: u32,
+    pub mtp: bool,
 }
 impl Default for ModelOptions;
 ```
 
-Sizing of a loaded model. Every field, its default and its valid range are in [Configuration](configuration.md#modeloptions). Defaults: `max_model_len` 4096, `max_batch_tokens` 2048, `max_seqs` 64, `block_size` 16, `gpu_memory_utilization` 0.9, `kv_blocks` `None`, `kv` `KvFormat::F16`, `vision` `true`, `reserve_bytes` `1 << 30` (1 GiB), `fp8_activations` `true`.
+Sizing of a loaded model. Every field, its default and its valid range are in [Configuration](configuration.md#modeloptions). Defaults: `max_model_len` 4096, `max_batch_tokens` 2048, `max_seqs` 64, `block_size` 16, `gpu_memory_utilization` 0.9, `kv_blocks` `None`, `kv` `KvFormat::F16`, `vision` `true`, `reserve_bytes` `1 << 30` (1 GiB), `fp8_activations` `true`, `draft_rows` and `draft_seqs` 0 (no speculative decoding), `mtp` `false`.
 
 ## `Row`
 
@@ -83,7 +86,11 @@ pub struct Batch {
     pub states: Vec<u32>,
     pub rope3: Vec<[u32; 3]>,
     pub embeds: Vec<(u32, Vec<f32>)>,
+    pub drafts: Vec<u32>,
+    pub keep_hidden: bool,
 }
+
+pub const NO_DRAFT: u32 = u32::MAX;
 ```
 
 A forward pass: a flat list of rows; a batch freely mixes prefill chunks with single decode tokens of different sequences.
@@ -96,6 +103,8 @@ A forward pass: a flat list of rows; a batch freely mixes prefill chunks with si
 | `states` | Recurrent state slot of each sequence (`< max_seqs`, distinct), for models with linear attention layers; others ignore it. |
 | `rope3` | Multimodal rotary positions (t, h, w), one per row, or empty for `position` everywhere. |
 | `embeds` | Input embeddings replacing the token embeddings of rows `first..`: `(first row, rows * hidden values)` (image features). |
+| `drafts` | Speculative decoding: per sequence, the draft area (`< draft_seqs`, distinct) of a sequence whose last rows are draft tokens, or `NO_DRAFT`; empty when no sequence has drafts. A recurrent model keeps its state after each of that sequence's rows but the last in the area, for [`rewind`](#densemodelrewind); others ignore it. |
+| `keep_hidden` | Keep every row's final-normed hidden state on the device for the [`mtp_draft`](#densemodelmtp_draft) that follows (until the next pass). Needs a loaded MTP head: `Format("keep_hidden without an MTP head")` otherwise. |
 
 `DenseModel::forward` checks a batch before running it; see [`forward`](#densemodelforward) for the rules.
 
@@ -156,20 +165,23 @@ Runs one batch. The batch is checked first; every violation is `Error::Format` a
 |---|---|
 | `1 <= rows.len() <= max_batch_tokens` | `{n} rows (1..={max_batch_tokens} allowed)` |
 | `tables.len() <= max_seqs` | `{n} sequences (max {max_seqs})` |
-| `Logits` outputs `<= max_seqs` | `{n} logits outputs (max {max_seqs})` |
+| `Logits` outputs `<= max_seqs + draft_rows * min(draft_seqs, max_seqs)` (capped at `max_batch_tokens`) | `{n} logits outputs (max {m})` |
 | each table at most `ceil(max_model_len / block_size)` long | `block table longer than max_model_len` |
 | every block id `< num_blocks()` | `block {b} outside the pool of {num_blocks}` |
 | every row's `seq` has a table | `row of sequence {seq} without a table` |
 | every token `< vocab` | `token {t} is outside the vocabulary` |
 | `position < max_model_len` and covered by its table | `position {p} not covered by its block table` |
 | every output row index `< rows.len()` | `output row {i} out of range` |
-| at most `min(max_seqs, max_batch_tokens)` `Logits` outputs | `{n} logits outputs; at most {m} per pass` |
+| the same bound, from the logits buffer | `{n} logits outputs; at most {m} per pass` |
 | `rope3` empty or one per row | `{n} multimodal positions for {rows} rows` |
 | each `embeds` entry non-empty, a whole number of rows, inside the batch | `embeddings for rows {first}.. do not fit the batch` |
 | recurrent models: one state slot per table | `{n} state slots for {m} sequences` |
 | recurrent models: slots `< max_seqs` and distinct | `state slot {s} out of range or repeated` |
 | recurrent models: rows of a sequence at consecutive positions | `rows of a sequence must be consecutive positions` |
 | recurrent models: one run of rows per sequence | `sequence {s} split across the batch` |
+| recurrent models: `drafts` empty or one per table | `{n} draft areas for {m} sequences` |
+| recurrent models: draft areas `< draft_seqs` and distinct | `draft area {d} out of range or repeated` |
+| recurrent models: a sequence with a draft area has at most `draft_rows + 1` rows | `{n} rows with a draft area; at most {m} (--speculative tokens + 1)` |
 
 Then it writes each row's K and V into slot `table[position / block_size] * block_size + position % block_size`, attends over the sequence's blocks (positions `0..=position`), and for recurrent models continues each sequence from its state slot (a sequence whose first row is position 0 starts from a zero state). The pass is recorded into command buffers and submitted, resubmitting every `4096 / rows` layers (see [Memory](memory.md#submission-splitting)); the call blocks until the GPU is done and the outputs are read back. A poisoned workspace lock gives `Format("workspace lock poisoned")`; GPU failures are `Error::Gpu`.
 
@@ -201,6 +213,46 @@ pub fn prepare_images(&self, prompt: &[u32], images: &[VisionInput]) -> Result<I
 Runs the vision tower over a prompt's images (in order) and places the results: each image takes the next run of `image_token` tokens in `prompt`, which must have exactly the image's embedding count ([`VisionInput::tokens`](api-vision.md#visioninputtokens)). For models with `mrope_section` it also computes the prompt's (t, h, w) positions with [`mrope_positions`](api-vision.md#mrope_positions); otherwise `positions` is empty and `delta` 0. Errors: `Unsupported("this model takes no images")` without a loaded tower; `Format("more images than placeholders in the prompt")`, `Format("an image needs {n} placeholder tokens in the prompt")`, `Format("more placeholders than images in the prompt")`; tower errors from [`VisionTower::encode`](api-vision.md#visiontowerencode).
 
 The caller then feeds the prompt in one or more batches with `Batch::embeds` holding the parts of `ImagePrompt::embeds` that fall in each batch (row indexes relative to the batch) and `Batch::rope3` from [`ImagePrompt::position`](api-vision.md#imageprompt). See [Usage: image prompts](usage.md#7-a-prompt-with-an-image).
+
+### `DenseModel::rewind`
+
+```rust
+pub fn rewind(&self, rewinds: &[Rewind]) -> Result<()>
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rewind { pub state: u32, pub draft: u32, pub row: u32 }
+```
+
+Rolls sequences' recurrent state back after rejected drafts: state slot `state` gets the conv and delta state as it was after row `row` of its last pass (0 = the run's first row), which ran with draft area `draft`. One submission of buffer copies (per linear layer two copies per rewind: about 147 MiB for the 27B), blocking. Rows after `row` are forgotten; their K/V stay in the cache and are overwritten when those positions are computed again, as attention never reads past a row's own position. Nothing to do (`Ok`) for models without recurrent state or an empty list. Error: `Format("bad rewind {r:?}")` when `state >= max_seqs`, `draft >= min(draft_seqs, max_seqs)` or `row >= draft_rows`. A rewind must come before the next `forward` that uses the same draft area, which overwrites the snapshots. Test: `tests/qwen35.rs` `draft_rows_roll_back_to_the_accepted_state`.
+
+### `DenseModel::has_mtp`
+
+```rust
+pub fn has_mtp(&self) -> bool
+```
+
+Whether the multi-token-prediction head is loaded: [`ModelOptions::mtp`](configuration.md#modeloptions) and a checkpoint that has one.
+
+### `DenseModel::mtp_draft`
+
+```rust
+pub fn mtp_draft(&self, seqs: &[MtpSeq], min_prob: f32) -> Result<Vec<Vec<u32>>>
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MtpSeq {
+    pub first_row: u32,
+    pub next: Vec<u32>,
+    pub position: u32,
+    pub table: Vec<u32>,
+    pub drafts: u32,
+}
+```
+
+Drafts with the MTP head after a [`forward`](#densemodelforward) with `keep_hidden`. Per sequence: rows `first_row ..` of that pass, at positions `position ..`, each paired with the token that followed it (`next[i]`: the next prompt token, an accepted draft, and last the token just sampled). One head pass over all of them writes the head's K/V at those positions (the head attends over every earlier position, so it must be fed every row the model computes, prefill included) and, from each sequence's last row, picks the first draft; each further draft is a one-row head pass fed the head's own output hidden state and the draft before it, as vLLM's MTP proposer does. `drafts` is the most wanted (0: only feed the rows); a sequence stops at a pick whose softmax probability is below `min_prob`, which is dropped. Picks are greedy, on the GPU (`argmax` kernel: 8 bytes read back per pick, not the logits). Returns the drafts per sequence, in order.
+
+The head is `fc(cat(enorm(embed(next)), hnorm(hidden)))`, one gated-attention decoder layer (its own KV cache, indexed by the same block tables), `norm`, and the model's LM head. Rows use plain positions: multimodal (t, h, w) positions are not applied, which only costs draft quality on prompts with images. `table` must cover the rows that feed drafts back (`position + next.len() + drafts - 2`).
+
+Errors: `Unsupported("the model has no MTP head")`; `Format` when a sequence's `next` is empty or its rows leave `max_model_len` or its table; the [`forward`](#densemodelforward) checks on the head's batches. Tests: `tests/qwen35.rs` `mtp_head_drafts_the_greedy_continuation` (Qwen/Qwen3.5-0.8B; the head's first draft matches greedy decoding 39 times of 40, and 0 times with its two inputs swapped).
 
 ### `DenseModel::recurrent`
 

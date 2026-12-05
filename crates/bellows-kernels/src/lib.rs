@@ -28,6 +28,7 @@ const ROPE: &[u8] = include_bytes!("../spv/rope.spv");
 const PAGED_ATTENTION: &[u8] = include_bytes!("../spv/paged_attention.spv");
 const KV_STORE: &[u8] = include_bytes!("../spv/kv_store.spv");
 const GATHER_ROWS: &[u8] = include_bytes!("../spv/gather_rows.spv");
+const ARGMAX: &[u8] = include_bytes!("../spv/argmax.spv");
 const SILU_MUL: &[u8] = include_bytes!("../spv/silu_mul.spv");
 const LAYERNORM: &[u8] = include_bytes!("../spv/layernorm.spv");
 const GELU: &[u8] = include_bytes!("../spv/gelu.spv");
@@ -45,6 +46,8 @@ const MOE_COMBINE: &[u8] = include_bytes!("../spv/moe_combine.spv");
 const MATVEC_GGUF: &[u8] = include_bytes!("../spv/matvec_gguf.spv");
 const MATMUL_COOP_GGUF: &[u8] = include_bytes!("../spv/matmul_coop_gguf.spv");
 const MOE_MATVEC_GGUF: &[u8] = include_bytes!("../spv/moe_matvec_gguf.spv");
+const MATVEC_GGUF_Q8: &[u8] = include_bytes!("../spv/matvec_gguf_q8.spv");
+const QUANT_Q8: &[u8] = include_bytes!("../spv/quant_q8.spv");
 
 /// Names and bytes of every compiled kernel, for the freshness test.
 pub const SPIRV: &[(&str, &[u8])] = &[
@@ -67,6 +70,7 @@ pub const SPIRV: &[(&str, &[u8])] = &[
     ("paged_attention", PAGED_ATTENTION),
     ("kv_store", KV_STORE),
     ("gather_rows", GATHER_ROWS),
+    ("argmax", ARGMAX),
     ("layernorm", LAYERNORM),
     ("gelu", GELU),
     ("conv1d", CONV1D),
@@ -83,6 +87,8 @@ pub const SPIRV: &[(&str, &[u8])] = &[
     ("matvec_gguf", MATVEC_GGUF),
     ("matmul_coop_gguf", MATMUL_COOP_GGUF),
     ("moe_matvec_gguf", MOE_MATVEC_GGUF),
+    ("matvec_gguf_q8", MATVEC_GGUF_Q8),
+    ("quant_q8", QUANT_Q8),
     ("silu_mul", SILU_MUL),
 ];
 
@@ -93,8 +99,18 @@ const MATMUL_COLS: u32 = 4;
 
 /// Output columns per matvec workgroup (COLS in `matvec_bf16.comp`).
 const MATVEC_COLS: u32 = 4;
-/// Rows of x the matvec variants are built for (NR).
-const MATVEC_ROWS: [u32; 4] = [1, 2, 4, 8];
+/// Rows of x the matvec variants are built for (NR): every count up to 6, so a pass of a few
+/// rows (speculative decoding: 1 + drafts) does not run the 8-row build.
+const MATVEC_ROWS: [u32; 7] = [1, 2, 3, 4, 5, 6, 8];
+
+/// Output columns per thread group of a matvec build (CPT in `matvec.glsl`): with GGUF
+/// weights (2-9 bytes per 8 weights against 32 bytes of x per row) builds for 2 rows and more
+/// load x once for 4 columns, so 5 rows of the 27B's `IQ3_XXS` cost about what 1 does instead of
+/// 2.8 times as much (`examples/gguf_matvec_bench.rs`). One row is fastest with one column, and
+/// bf16 (16 bytes per 8 weights) gains nothing.
+fn matvec_cpt(gguf: bool, nr: u32) -> u32 {
+    if gguf && nr > 1 { 4 } else { 1 }
+}
 /// K step of the large-tile GEMM build (BK in `matmul_coop.comp`); every build needs K to be
 /// a multiple of its own step.
 const COOP_BK: u32 = 32;
@@ -354,7 +370,22 @@ struct GgufKernels {
     matvec: HashMap<u32, Vec<Kernel>>,
     coop: HashMap<u32, Vec<Coop>>,
     moe: HashMap<u32, Vec<Kernel>>,
+    /// The int8-activation `IQ3_XXS` matvec (per row count), `quant_q8` and its scratch, on
+    /// devices with accelerated packed int8 dot products.
+    q8: Option<Q8Kernels>,
 }
+
+#[derive(Debug)]
+struct Q8Kernels {
+    matvec: Vec<Kernel>,
+    quant: Kernel,
+    /// int8 x `[Q8_MAX_ELEMS]` bytes and its block scales `[Q8_MAX_ELEMS / 32]` floats.
+    q: Buffer,
+    d: Buffer,
+}
+
+/// Elements of x (rows times k) the int8 scratch takes; larger inputs use the f32 matvec.
+const Q8_MAX_ELEMS: u64 = 64 * 32768;
 
 /// All kernels, built once per context.
 #[derive(Debug)]
@@ -383,6 +414,7 @@ pub struct Kernels {
     qkv_rope_store: [Kernel; 2],
     kv_store: Kernel,
     gather_rows: Kernel,
+    argmax: Kernel,
     silu_mul: Kernel,
     layernorm: Kernel,
     gelu: Kernel,
@@ -421,7 +453,13 @@ impl Kernels {
                     MATVEC_ROWS
                         .iter()
                         .map(|&nr| {
-                            ctx.kernel(&format!("matvec_{f}x{nr}"), spirv, 5, MATMUL_PUSH, &[nr])
+                            ctx.kernel(
+                                &format!("matvec_{f}x{nr}"),
+                                spirv,
+                                5,
+                                MATMUL_PUSH,
+                                &[nr, 0, matvec_cpt(false, nr)],
+                            )
                         })
                         .collect()
                 };
@@ -529,6 +567,7 @@ impl Kernels {
             ],
             kv_store: ctx.kernel("kv_store", KV_STORE, 3, 8, &[])?,
             gather_rows: ctx.kernel("gather_rows", GATHER_ROWS, 3, 8, &[])?,
+            argmax: ctx.kernel("argmax", ARGMAX, 2, 8, &[])?,
             silu_mul: ctx.kernel("silu_mul", SILU_MUL, 2, 8, &[])?,
             layernorm: ctx.kernel("layernorm", LAYERNORM, 4, 12, &[])?,
             gelu: ctx.kernel("gelu", GELU, 1, 8, &[])?,
@@ -700,8 +739,10 @@ impl Kernels {
         )
     }
 
-    /// After [`conv1d`](Self::conv1d): each sequence's state keeps its last inputs. `seqs [n, 4]`
-    /// = (first row, rows, state slot, first position).
+    /// After [`conv1d`](Self::conv1d): each sequence's state keeps its last inputs. `seqs [n,
+    /// SEQ_RUN]` = (first row, rows, state slot, first position, snapshot slot); a snapshot slot
+    /// other than [`NO_SNAPSHOT`] also gets the state after each row but the last, in slots
+    /// `snapshot + row`.
     #[allow(clippy::too_many_arguments)]
     pub fn conv_state<'a>(
         &'a self,
@@ -716,7 +757,12 @@ impl Kernels {
         need(stride >= channels, || {
             "conv_state: stride below channels".into()
         })?;
-        fits(&seqs, u64::from(n) * 4, "seqs", "conv_state")?;
+        fits(
+            &seqs,
+            u64::from(n) * u64::from(SEQ_RUN),
+            "seqs",
+            "conv_state",
+        )?;
         fits(&x, u64::from(channels), "x", "conv_state")?;
         whole(
             &state,
@@ -734,7 +780,8 @@ impl Kernels {
     }
 
     /// The gated delta rule over each sequence's rows, gated RMS norm included (see
-    /// `gated_delta.comp`): `[conv, proj, a_log, dt_bias, norm_w, state, seqs, out]`.
+    /// `gated_delta.comp`): `[conv, proj, a_log, dt_bias, norm_w, state, seqs, out]`, `seqs` as
+    /// in [`conv_state`](Self::conv_state) (snapshots of the state after each row but the last).
     pub fn gated_delta<'a>(
         &'a self,
         rec: &mut Recorder<'a>,
@@ -768,7 +815,7 @@ impl Kernels {
         )?;
         let [conv, proj, a_log, dt_bias, norm_w, state, seqs, out] = &buffers;
         let op = "gated_delta";
-        fits(seqs, u64::from(n) * 4, "seqs", op)?;
+        fits(seqs, u64::from(n) * u64::from(SEQ_RUN), "seqs", op)?;
         fits(conv, u64::from(channels), "conv", op)?;
         fits(proj, u64::from(pstride), "proj", op)?;
         fits(a_log, u64::from(v_heads), "a_log", op)?;
@@ -1316,7 +1363,7 @@ impl Kernels {
                             MATVEC_GGUF,
                             5,
                             MATMUL_PUSH,
-                            &[nr, ty],
+                            &[nr, ty, matvec_cpt(true, nr)],
                         )
                     })
                     .collect::<Result<Vec<_>>>()?;
@@ -1338,6 +1385,26 @@ impl Kernels {
                     .collect::<Result<Vec<_>>>()?;
                 self.gguf.coop.insert(ty, b);
             }
+            if ty == 18 && self.gguf.q8.is_none() && ctx.info().integer_dot {
+                let matvec = MATVEC_ROWS
+                    .iter()
+                    .map(|&nr| {
+                        ctx.kernel(
+                            &format!("matvec_gguf_q8_{ty}x{nr}"),
+                            MATVEC_GGUF_Q8,
+                            6,
+                            MATMUL_PUSH,
+                            &[nr, ty, matvec_cpt(true, nr)],
+                        )
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                self.gguf.q8 = Some(Q8Kernels {
+                    matvec,
+                    quant: ctx.kernel("quant_q8", QUANT_Q8, 3, 8, &[])?,
+                    q: ctx.buffer(Q8_MAX_ELEMS, bellows_vk::MemoryKind::Device)?,
+                    d: ctx.buffer(Q8_MAX_ELEMS / 32 * 4, bellows_vk::MemoryKind::Device)?,
+                });
+            }
             if moe && !self.gguf.moe.contains_key(&ty) {
                 let k = MOE_ROWS
                     .iter()
@@ -1355,6 +1422,14 @@ impl Kernels {
             }
         }
         Ok(())
+    }
+
+    /// Whether the matvec of ggml type `ty` quantizes x to int8 blocks of 32 first (`quant_q8`:
+    /// scale `max |x| / 127`, values rounded half to even) and multiplies on the packed int8 dot
+    /// instructions: `IQ3_XXS` on devices with them, unless `BELLOWS_Q8=0`. Results then differ
+    /// from f32 x by that rounding (about 0.4% of the largest output on random data).
+    pub fn gguf_int8_activations(&self, ty: u32) -> bool {
+        ty == 18 && self.gguf.q8.is_some() && std::env::var("BELLOWS_Q8").map_or(true, |v| v != "0")
     }
 
     /// The tables buffer bound in the scales slot of the GGUF kernels.
@@ -1539,7 +1614,28 @@ impl Kernels {
                     .position(|&r| r >= m)
                     .unwrap_or(MATVEC_ROWS.len() - 1);
                 let rows = MATVEC_ROWS[i];
-                let [gx, gy] = spread(&self.ctx, n.div_ceil(MATVEC_COLS));
+                let cpt = matvec_cpt(matches!(w.format, WeightFormat::Gguf { .. }), rows);
+                let [gx, gy] = spread(&self.ctx, n.div_ceil(MATVEC_COLS * cpt));
+                if let WeightFormat::Gguf { ty } = w.format
+                    && self.gguf_int8_activations(ty)
+                    && let Some(q8) = &self.gguf.q8
+                    && u64::from(m) * u64::from(k) <= Q8_MAX_ELEMS
+                {
+                    let blocks = m * (k / 32);
+                    let qpush = Push::default().u(m).u(k);
+                    rec.dispatch(
+                        &q8.quant,
+                        &[x, q8.q.all(), q8.d.all()],
+                        &qpush.0,
+                        [blocks.div_ceil(64), 1, 1],
+                    )?;
+                    return rec.dispatch(
+                        &q8.matvec[i],
+                        &[q8.q.all(), wd, y, scales, bias, q8.d.all()],
+                        &push.0,
+                        [gx, gy, m.div_ceil(rows)],
+                    );
+                }
                 let kernel = match w.format {
                     WeightFormat::Gguf { ty } => &self
                         .gguf
@@ -2088,6 +2184,24 @@ impl Kernels {
         )
     }
 
+    /// Greedy pick per row of `x` (`rows` x `n`): `out[2r]` is the first index of the largest
+    /// value (NaN skipped; 0 when the row has no number), `out[2r + 1]` the bits of its softmax
+    /// probability (f32). One workgroup per row.
+    pub fn argmax<'a>(
+        &'a self,
+        rec: &mut Recorder<'a>,
+        x: BufferSlice<'a>,
+        out: BufferSlice<'a>,
+        rows: u32,
+        n: u32,
+    ) -> Result<()> {
+        need(n > 0, || "argmax: n = 0".to_string())?;
+        fits(&x, u64::from(rows) * u64::from(n), "x", "argmax")?;
+        fits(&out, 2 * u64::from(rows), "out", "argmax")?;
+        let push = Push::default().u(rows).u(n);
+        rec.dispatch(&self.argmax, &[x, out], &push.0, [1, rows, 1])
+    }
+
     /// `out[r, i] = silu(gu[r, i]) * gu[r, inter + i]`.
     pub fn silu_mul<'a>(
         &'a self,
@@ -2135,6 +2249,11 @@ pub struct MoeShape {
 
 /// Width of the short convolution of gated `DeltaNet` layers (the one build).
 pub const CONV_KERNEL: u32 = 4;
+/// Words per sequence run of [`Kernels::conv_state`] and [`Kernels::gated_delta`]: first row,
+/// rows, state slot, first position, snapshot slot ([`NO_SNAPSHOT`] for none).
+pub const SEQ_RUN: u32 = 5;
+/// A run's snapshot slot when it keeps no per-row states (no draft rows).
+pub const NO_SNAPSHOT: u32 = u32::MAX;
 /// Key and value head size of gated `DeltaNet` layers (the one build).
 pub const DELTA_HEAD_DIM: u32 = 128;
 

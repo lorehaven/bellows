@@ -26,9 +26,17 @@ layout(constant_id = GGML_TYPE_ID) const uint GGML_TYPE = 8;
 // i-quant tables: iq2xxs_grid (512 words), iq3xxs_grid (256), the 16 IQ4 levels (f32 bits). A
 // buffer rather than const arrays: dynamically indexed const arrays end up in scratch memory.
 layout(std430, binding = 3) readonly buffer WT { uint gtab[]; };
-uvec2 iq2xxs_grid(uint i) { return uvec2(gtab[2u * i], gtab[2u * i + 1u]); }
-uint iq3xxs_grid(uint i) { return gtab[512u + i]; }
-float iq4nl_value(uint i) { return uintBitsToFloat(gtab[768u + i]); }
+// With GGUF_SHARED_TABLES (the matvec), the part of the tables the type uses is copied to
+// shared memory first (gguf_tables_to_shared): faster lookups than the buffer's.
+#if defined(GGUF_SHARED_TABLES)
+shared uint stab[784];
+uint gtab_at(uint i) { return stab[i]; }
+#else
+uint gtab_at(uint i) { return gtab[i]; }
+#endif
+uvec2 iq2xxs_grid(uint i) { return uvec2(gtab_at(2u * i), gtab_at(2u * i + 1u)); }
+uint iq3xxs_grid(uint i) { return gtab_at(512u + i); }
+float iq4nl_value(uint i) { return uintBitsToFloat(gtab_at(768u + i)); }
 #else
 #error "define W_BF16, W_FP8, W_INT4 or W_GGUF"
 #endif
@@ -137,19 +145,27 @@ uvec4 gguf_load(uint base, uint e) {
     return uvec4(0u);
 }
 
-// The 8 weights at e .. e + 7 (e % 8 == 0) of the block at word base; r from gguf_load.
-void gguf_decode(uint base, uint e, uvec4 r, out float v[8]) {
+// Bytes 0..3 of a word as floats (one v_cvt_f32_ubyte each on AMD).
+vec4 bytes4(uint w) { return vec4((uvec4(w) >> uvec4(0u, 8u, 16u, 24u)) & 0xffu); }
+// x with its sign flipped where bit i of s (i = 0..3, from bit `at`) is set.
+vec4 signs4(vec4 x, uint s, uint at) {
+    uvec4 b = ((uvec4(s) >> (uvec4(0u, 1u, 2u, 3u) + at)) & 1u) << 31;
+    return uintBitsToFloat(floatBitsToUint(x) ^ b);
+}
+
+// The 8 weights at e .. e + 7 (e % 8 == 0) of the block at word base, r from gguf_load, as
+// sc * (lo, hi): the scale shared by the 8 is returned apart, so the matvec multiplies once per
+// dot product instead of once per weight. Types with a per-block offset return sc = 1.
+void gguf_decode(uint base, uint e, uvec4 r, out vec4 lo, out vec4 hi, out float sc) {
+    float v[8];
+    sc = 1.0;
     if (GGML_TYPE == 8u) { // Q8_0: the 8 bytes at 2 + e straddle three words.
-        uint a = r.x;
-        uint b = r.y;
-        uint c = r.z;
-        float d = unpackHalf2x16(r.w).x;
-        uint lo = (a >> 16) | (b << 16);
-        uint hi = (b >> 16) | (c << 16);
-        for (uint i = 0u; i < 4u; i++) {
-            v[i] = d * float(int(lo << (24u - 8u * i)) >> 24);
-            v[i + 4u] = d * float(int(hi << (24u - 8u * i)) >> 24);
-        }
+        sc = unpackHalf2x16(r.w).x;
+        uint a = (r.x >> 16) | (r.y << 16);
+        uint b = (r.y >> 16) | (r.z << 16);
+        lo = vec4(ivec4(uvec4(a) << uvec4(24u, 16u, 8u, 0u)) >> 24);
+        hi = vec4(ivec4(uvec4(b) << uvec4(24u, 16u, 8u, 0u)) >> 24);
+        return;
     } else if (GGML_TYPE == 2u || GGML_TYPE == 3u || GGML_TYPE == 20u) { // Q4_0, Q4_1, IQ4_NL
         float d = ghalf(base, 0u);
         float m = GGML_TYPE == 3u ? ghalf(base, 2u) : 0.0;
@@ -167,8 +183,8 @@ void gguf_decode(uint base, uint e, uvec4 r, out float v[8]) {
         uint qs = one ? 8u : 6u;
         for (uint i = 0u; i < 8u; i++) {
             uint idx = e + i;
-            uint lo = idx < 16u ? gbyte(base, qs + idx) & 0xfu : gbyte(base, qs + idx - 16u) >> 4;
-            uint q = lo | (((qh >> idx) & 1u) << 4);
+            uint lo4 = idx < 16u ? gbyte(base, qs + idx) & 0xfu : gbyte(base, qs + idx - 16u) >> 4;
+            uint q = lo4 | (((qh >> idx) & 1u) << 4);
             v[i] = one ? float(q) * d + m : (float(q) - 16.0) * d;
         }
     } else if (GGML_TYPE == 12u || GGML_TYPE == 13u) { // Q4_K, Q5_K
@@ -193,40 +209,43 @@ void gguf_decode(uint base, uint e, uvec4 r, out float v[8]) {
         uint half_ = e / 128u;
         uint quarter = (e % 128u) / 32u;
         uint l0 = e % 32u;
-        float sc = d * float(int(gbyte(base, 192u + 8u * half_ + l0 / 16u + 2u * quarter) << 24) >> 24);
-        uvec2 ql = r.xy;
-        uvec2 qh = r.zw;
+        sc = d * float(int(gbyte(base, 192u + 8u * half_ + l0 / 16u + 2u * quarter) << 24) >> 24);
         uint lshift = quarter >= 2u ? 4u : 0u;
-        for (uint i = 0u; i < 8u; i++) {
-            uint bit = 8u * (i % 4u);
-            uint lo = ((i < 4u ? ql.x : ql.y) >> (bit + lshift)) & 0xfu;
-            uint hi = ((i < 4u ? qh.x : qh.y) >> (bit + 2u * quarter)) & 3u;
-            v[i] = sc * (float(lo | (hi << 4)) - 32.0);
-        }
+        uvec4 sh = uvec4(0u, 8u, 16u, 24u);
+        uvec4 l1 = (uvec4(r.x) >> (sh + lshift)) & 0xfu;
+        uvec4 l2 = (uvec4(r.y) >> (sh + lshift)) & 0xfu;
+        uvec4 h1 = (uvec4(r.z) >> (sh + 2u * quarter)) & 3u;
+        uvec4 h2 = (uvec4(r.w) >> (sh + 2u * quarter)) & 3u;
+        lo = vec4(l1 | (h1 << 4)) - 32.0;
+        hi = vec4(l2 | (h2 << 4)) - 32.0;
+        return;
     } else if (GGML_TYPE == 23u) { // IQ4_XS
         uint w0 = r.x;
         float d = unpackHalf2x16(w0).x;
         uint ib = e / 32u;
         uint sl = (r.y >> (8u * (ib / 2u))) & 0xffu;
         uint ls = ((sl >> (4u * (ib % 2u))) & 0xfu) | (((w0 >> (16u + 2u * ib)) & 3u) << 4);
-        float dl = d * (float(ls) - 32.0);
-        uint r0 = e % 32u;
+        sc = d * (float(ls) - 32.0);
         // Weights r0 .. r0 + 7 are nibbles of the 8 aligned bytes at 8 + 16 ib + (r0 % 16).
-        uvec2 q2 = r.zw;
-        uint shift = r0 >= 16u ? 4u : 0u;
-        for (uint i = 0u; i < 8u; i++) {
-            uint q = ((i < 4u ? q2.x : q2.y) >> (8u * (i % 4u) + shift)) & 0xfu;
-            v[i] = dl * iq4nl_value(q);
-        }
+        uint shift = (e % 32u) >= 16u ? 4u : 0u;
+        uvec4 sh = uvec4(0u, 8u, 16u, 24u) + shift;
+        uvec4 a = (uvec4(r.z) >> sh) & 0xfu;
+        uvec4 b = (uvec4(r.w) >> sh) & 0xfu;
+        lo = vec4(iq4nl_value(a.x), iq4nl_value(a.y), iq4nl_value(a.z), iq4nl_value(a.w));
+        hi = vec4(iq4nl_value(b.x), iq4nl_value(b.y), iq4nl_value(b.z), iq4nl_value(b.w));
+        return;
     } else if (GGML_TYPE == 18u) { // IQ3_XXS
-        float d = unpackHalf2x16(r.x).x;
         uint l = (e % 32u) / 8u;
         // The scale/sign word at byte 66 + 4 ib straddles words 16 + ib and 17 + ib; the two
         // grid indices at byte 2 + 8 ib + 2 l share one word.
         uint aux = (r.y >> 16) | (r.z << 16);
-        float db = d * (0.5 + float(aux >> 28)) * 0.5;
+        sc = unpackHalf2x16(r.x).x * (0.5 + float(aux >> 28)) * 0.5;
         uint s = ksign(aux >> (7u * l));
         uint pair = r.w >> ((l & 1u) == 0u ? 16u : 0u);
+        // Scaled per weight, as written: the sign-bit and per-dot-product scale forms of the
+        // sub-block path made this (3 rows and more) about 10% slower.
+        float db = sc;
+        sc = 1.0;
         uint g1 = iq3xxs_grid(pair & 0xffu);
         uint g2 = iq3xxs_grid((pair >> 8) & 0xffu);
         for (uint i = 0u; i < 4u; i++) {
@@ -235,21 +254,18 @@ void gguf_decode(uint base, uint e, uvec4 r, out float v[8]) {
         }
     } else { // IQ2_XXS (16)
         uint l = (e % 32u) / 8u;
-        uint w0 = r.y;
-        uint w1 = r.z;
-        uint w2 = r.w;
-        float d = unpackHalf2x16(r.x).x;
         // a0 and a1 sit at bytes 2 + 8 ib and 6 + 8 ib: halves of three words.
-        uint a0 = (w0 >> 16) | (w1 << 16);
-        uint a1 = (w1 >> 16) | (w2 << 16);
-        float db = d * (0.5 + float(a1 >> 28)) * 0.25;
+        uint a0 = (r.y >> 16) | (r.z << 16);
+        uint a1 = (r.z >> 16) | (r.w << 16);
+        sc = unpackHalf2x16(r.x).x * (0.5 + float(a1 >> 28)) * 0.25;
         uvec2 g = iq2xxs_grid((a0 >> (8u * l)) & 0xffu);
         uint s = ksign(a1 >> (7u * l));
-        for (uint i = 0u; i < 8u; i++) {
-            uint word = i < 4u ? g.x : g.y;
-            v[i] = db * float((word >> (8u * (i % 4u))) & 0xffu) * (((s >> i) & 1u) != 0u ? -1.0 : 1.0);
-        }
+        lo = signs4(bytes4(g.x), s, 0u);
+        hi = signs4(bytes4(g.y), s, 4u);
+        return;
     }
+    lo = vec4(v[0], v[1], v[2], v[3]);
+    hi = vec4(v[4], v[5], v[6], v[7]);
 }
 
 #define W_RAW uvec4
@@ -257,14 +273,18 @@ W_RAW wload(uint n, uint j) {
     uint e = 8u * j;
     return gguf_load((n * (p.k / QK) + e / QK) * SLOT, e % QK);
 }
-void wdecode(W_RAW q, uint n, uint j, out vec4 lo, out vec4 hi) {
+// The 8 weights as s * (lo, hi).
+void wdecode_s(W_RAW q, uint n, uint j, out vec4 lo, out vec4 hi, out float s) {
     uint e = 8u * j;
-    uint base = (n * (p.k / QK) + e / QK) * SLOT;
-    float v[8];
-    gguf_decode(base, e % QK, q, v);
-    lo = vec4(v[0], v[1], v[2], v[3]);
-    hi = vec4(v[4], v[5], v[6], v[7]);
+    gguf_decode((n * (p.k / QK) + e / QK) * SLOT, e % QK, q, lo, hi, s);
 }
+void wdecode(W_RAW q, uint n, uint j, out vec4 lo, out vec4 hi) {
+    float s;
+    wdecode_s(q, n, j, lo, hi, s);
+    lo *= s;
+    hi *= s;
+}
+#define W_SCALED
 #define W_ZERO uvec4(0u)
 #else
 #define W_RAW uvec2

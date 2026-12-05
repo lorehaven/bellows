@@ -374,8 +374,37 @@ pub fn tensor_map(g: &Gguf) -> Result<HashMap<String, Mapped>> {
     put("model.norm.weight".into(), "output_norm.weight", norm());
     put("lm_head.weight".into(), "output.weight", Transform::None);
     let layers = decoder_layers(g)? as usize;
-    for l in 0..layers {
-        let hf = |s: &str| format!("model.layers.{l}.{s}");
+    // The decoder layers, then the multi-token-prediction block (HF's `mtp.layers.0`): a full
+    // decoder layer stored as the next block, with its own norms and projection under `nextn.`.
+    let nextn = meta_u(g, "nextn_predict_layers").unwrap_or(0) as usize;
+    if nextn > 0 {
+        let gg = |s: &str| format!("blk.{layers}.nextn.{s}");
+        put(
+            "mtp.fc.weight".into(),
+            &gg("eh_proj.weight"),
+            Transform::None,
+        );
+        put(
+            "mtp.pre_fc_norm_embedding.weight".into(),
+            &gg("enorm.weight"),
+            norm(),
+        );
+        put(
+            "mtp.pre_fc_norm_hidden.weight".into(),
+            &gg("hnorm.weight"),
+            norm(),
+        );
+        put(
+            "mtp.norm.weight".into(),
+            &gg("shared_head_norm.weight"),
+            norm(),
+        );
+    }
+    let blocks = (0..layers)
+        .map(|l| (format!("model.layers.{l}."), l))
+        .chain((nextn > 0).then(|| ("mtp.layers.0.".to_string(), layers)));
+    for (hf_prefix, l) in blocks {
+        let hf = |s: &str| format!("{hf_prefix}{s}");
         let gg = |s: &str| format!("blk.{l}.{s}");
         put(
             hf("input_layernorm.weight"),

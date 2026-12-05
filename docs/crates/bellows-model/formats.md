@@ -169,7 +169,7 @@ On the GPU a quantized tensor stays in its blocks: each block is copied into a s
 
 Any other architecture is `Unsupported("GGUF architecture {arch}")` (for example `qwen3next`, `qwen35moe`, `gemma3`, `mistral3`). The metadata keys behind each `config.json` key are tabled under [`config_json`](api-gguf-model.md#config_json). Notable points:
 
-* `num_hidden_layers` is `block_count - nextn_predict_layers`: the trailing multi-token-prediction (MTP) blocks, used only for speculative decoding, are skipped and never read.
+* `num_hidden_layers` is `block_count - nextn_predict_layers`: the trailing multi-token-prediction (MTP) block is not a decoder layer. Its tensors map to HF's `mtp.*` names (`blk.<n>.nextn.eh_proj` to `mtp.fc`, `enorm`, `hnorm` and `shared_head_norm` to `mtp.pre_fc_norm_embedding`, `mtp.pre_fc_norm_hidden` and `mtp.norm`, with the `1 + w` convention undone as for the other norms; the block's attention and MLP tensors to `mtp.layers.0.*`), and are read only with [`ModelOptions::mtp`](configuration.md#modeloptions).
 * `tie_word_embeddings` is true exactly when the file has no `output.weight`.
 * `vocab_size` is the number of `tokenizer.ggml.tokens`.
 * Qwen3.5 layer kinds follow `full_attention_interval` (default 4): layer `l` is full attention when `(l + 1) % interval == 0`.

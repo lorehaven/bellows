@@ -127,7 +127,7 @@ Response:
 {"id":"chatcmpl-6b12bd4e000000","object":"chat.completion","created":1796390223,"model":"qwen-small","choices":[{"index":0,"message":{"role":"assistant","content":"Hello! How can I help you today?","tool_calls":[]},"logprobs":null,"finish_reason":"stop","stop_reason":null}],"usage":{"prompt_tokens":35,"completion_tokens":10,"total_tokens":45}}
 ```
 
-* `message.reasoning_content` is present when the server runs `--reasoning-parser` (`null` when there was no reasoning).
+* `message.reasoning_content` is present when the server runs `--reasoning-parser` (`null` when there was no reasoning). With `--reasoning-budget N` reasoning ends after N tokens with the `--reasoning-budget-message` (if set), and the answer follows.
 * `message.content` is `null` when the answer is only tool calls.
 * `finish_reason`: `stop` (end token or stop string), `length` (`max_tokens`), `tool_calls` (parsed or `required` calls; a named `tool_choice` keeps `stop`, as vLLM).
 

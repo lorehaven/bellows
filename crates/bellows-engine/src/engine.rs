@@ -2,11 +2,12 @@
 
 use std::collections::{HashSet, VecDeque};
 
-use bellows_model::dense::{Batch, Output, Row};
+use bellows_model::dense::{Batch, MtpSeq, NO_DRAFT, Output, Rewind, Row};
 use bellows_model::vision::{ImagePrompt, VisionInput};
 
 use crate::Model;
 use crate::blocks::{BlockAllocator, block_hash};
+use crate::draft::Drafter;
 use crate::sampler::{Logprob, Sampler, SamplingParams, logprobs};
 
 /// What a request wants.
@@ -74,6 +75,11 @@ pub trait Constraint: Send + std::fmt::Debug {
     fn only(&self) -> Option<&[u32]> {
         None
     }
+    /// The next token is decided already (written for the model, as a closed reasoning block):
+    /// it is taken without sampling.
+    fn forced(&self) -> Option<u32> {
+        None
+    }
 }
 
 pub struct Request {
@@ -114,6 +120,10 @@ struct Seq {
     sampler: Option<Sampler>,
     constraint: Option<Box<dyn Constraint>>,
     sink: Sink,
+    /// Draft tokens of the pass being planned, after `tokens` (speculative decoding).
+    draft: Vec<u32>,
+    /// Drafts the model's MTP head proposed after the last pass, for the next.
+    proposed: Vec<u32>,
 }
 
 /// Counters, as exported on `/metrics`.
@@ -131,6 +141,9 @@ pub struct EngineStats {
     /// Prompt tokens looked up in the prefix cache, and those found.
     pub prefix_queries: u64,
     pub prefix_hits: u64,
+    /// Speculative decoding: draft tokens proposed, and those accepted.
+    pub draft_tokens: u64,
+    pub accepted_tokens: u64,
 }
 
 pub struct Engine<M: Model> {
@@ -145,6 +158,17 @@ pub struct Engine<M: Model> {
     stats: EngineStats,
     /// Why the engine stopped for good (the device was lost); requests are refused after it.
     fatal: Option<String>,
+    /// Speculative decoding: the drafter and the most drafts per sequence and pass.
+    drafter: Option<Box<dyn Drafter>>,
+    draft_tokens: usize,
+    draft_seqs: usize,
+    /// The drafts come from the model's MTP head ([`Engine::speculate_mtp`]), which stops a
+    /// sequence's drafts at a pick less likely than `mtp_min_prob`.
+    mtp: bool,
+    mtp_min_prob: f32,
+    /// MTP: the head's drafts per pass, and a lookup hit's (`draft_tokens` is the larger).
+    mtp_tokens: usize,
+    lookup_tokens: usize,
 }
 
 impl<M: Model> std::fmt::Debug for Engine<M> {
@@ -181,6 +205,88 @@ impl<M: Model> Engine<M> {
             next_id: 0,
             stats: EngineStats::default(),
             fatal: None,
+            drafter: None,
+            draft_tokens: 0,
+            draft_seqs: 0,
+            mtp: false,
+            mtp_min_prob: 0.0,
+            mtp_tokens: 0,
+            lookup_tokens: 0,
+        }
+    }
+
+    /// Turns on speculative decoding: decoding sequences get up to `tokens` drafts per pass from
+    /// `drafter`, within what the model takes ([`Model::draft_limits`]). Returns the drafts per
+    /// pass in effect (0: the model takes none, speculation stays off).
+    pub fn speculate(&mut self, drafter: Box<dyn Drafter>, tokens: usize) -> usize {
+        let (rows, seqs) = self.model.draft_limits();
+        self.draft_tokens = tokens.min(rows as usize);
+        self.draft_seqs = seqs as usize;
+        self.drafter = (self.draft_tokens > 0 && self.draft_seqs > 0).then_some(drafter);
+        if self.drafter.is_none() {
+            self.draft_tokens = 0;
+        }
+        self.draft_tokens
+    }
+
+    /// Turns on speculative decoding with the model's own multi-token-prediction head
+    /// ([`Model::has_mtp`]): after each pass the head drafts up to `tokens` for the next, for
+    /// as many decoding sequences as the model takes drafts for, stopping at a pick whose
+    /// probability is below `min_prob`. With `lookup` (a drafter and its most drafts), a
+    /// sequence whose lookup drafts something takes those drafts instead (output that repeats
+    /// its input drafts free and longer). Returns the head's drafts per pass in effect (0: the
+    /// model has no head or takes no drafts).
+    pub fn speculate_mtp(
+        &mut self,
+        tokens: usize,
+        min_prob: f32,
+        lookup: Option<(Box<dyn Drafter>, usize)>,
+    ) -> usize {
+        self.mtp_min_prob = min_prob;
+        let (rows, seqs) = self.model.draft_limits();
+        let rows = rows as usize;
+        self.mtp_tokens = tokens.min(rows);
+        self.lookup_tokens = lookup.as_ref().map_or(0, |l| l.1.min(rows));
+        self.drafter = lookup.map(|l| l.0);
+        self.draft_tokens = self.mtp_tokens.max(self.lookup_tokens);
+        self.draft_seqs = seqs as usize;
+        self.mtp = self.model.has_mtp() && self.mtp_tokens > 0 && self.draft_seqs > 0;
+        if !self.mtp {
+            self.draft_tokens = 0;
+            self.mtp_tokens = 0;
+            self.drafter = None;
+        }
+        self.mtp_tokens
+    }
+
+    /// Drafts for running sequence `i` if it is decoding: at most `room` tokens, none past its
+    /// `max_tokens` or the context.
+    fn draft_for(&mut self, i: usize, room: usize) {
+        let max_len = self.model.max_model_len() as usize;
+        let seq = &mut self.running[i];
+        seq.draft.clear();
+        let proposed = std::mem::take(&mut seq.proposed);
+        if self.drafter.is_none() && !self.mtp {
+            return;
+        }
+        let RequestKind::Generate { max_tokens, .. } = &seq.kind else {
+            return;
+        };
+        if seq.generated == 0 || seq.computed + 1 != seq.tokens.len() {
+            return;
+        }
+        // The pass samples drafts + 1 tokens; the last draft sits at position tokens.len() - 1 + k.
+        let most = self
+            .draft_tokens
+            .min(room)
+            .min(max_tokens.saturating_sub(seq.generated + 1))
+            .min(max_len.saturating_sub(seq.tokens.len()));
+        if most > 0 {
+            seq.draft = match &self.drafter {
+                Some(drafter) if !self.mtp => drafter.draft(&seq.tokens, most),
+                _ => proposed,
+            };
+            seq.draft.truncate(most);
         }
     }
 
@@ -280,6 +386,8 @@ impl<M: Model> Engine<M> {
             sampler,
             constraint: request.constraint,
             sink: request.sink,
+            draft: Vec::new(),
+            proposed: Vec::new(),
         });
     }
 
@@ -296,6 +404,8 @@ impl<M: Model> Engine<M> {
         self.states.push(seq.state);
         seq.hashes.clear();
         seq.computed = 0;
+        seq.draft.clear();
+        seq.proposed.clear();
         self.stats.preemptions += 1;
         self.waiting.push_front(seq);
         Some(victim)
@@ -305,13 +415,27 @@ impl<M: Model> Engine<M> {
     fn schedule(&mut self) -> Vec<(usize, usize)> {
         let mut budget = self.model.max_batch_tokens() as usize;
         let mut plan: Vec<(usize, usize)> = Vec::new();
+        let mut drafting = 0;
         let mut i = 0;
         while i < self.running.len() && budget > 0 {
+            let mut n = (self.running[i].tokens.len() - self.running[i].computed).min(budget);
+            if drafting < self.draft_seqs {
+                self.draft_for(i, budget - n);
+            } else {
+                self.running[i].draft.clear();
+            }
             let seq = &self.running[i];
-            let n = (seq.tokens.len() - seq.computed).min(budget);
-            let need = self
-                .blocks_for(seq.computed + n)
+            let mut need = self
+                .blocks_for(seq.computed + n + seq.draft.len())
                 .saturating_sub(seq.blocks.len());
+            if need as u32 > self.blocks.free() && !seq.draft.is_empty() {
+                // Drafts never cost a preemption.
+                self.running[i].draft.clear();
+                let seq = &self.running[i];
+                need = self
+                    .blocks_for(seq.computed + n)
+                    .saturating_sub(seq.blocks.len());
+            }
             if need as u32 > self.blocks.free() {
                 // Out of blocks: free the newest other sequence, or wait if this is the only one.
                 let Some(victim) = self.preempt_newest(i) else {
@@ -332,6 +456,10 @@ impl<M: Model> Engine<M> {
             }
             let new = self.blocks.take(need).unwrap_or_default();
             self.running[i].blocks.extend(new);
+            if !self.running[i].draft.is_empty() {
+                drafting += 1;
+                n += self.running[i].draft.len();
+            }
             plan.push((i, n));
             budget -= n;
             i += 1;
@@ -412,14 +540,21 @@ impl<M: Model> Engine<M> {
         let mut batch = Batch::default();
         let mut output_of: Vec<Option<usize>> = Vec::with_capacity(plan.len());
         let multimodal = plan.iter().any(|&(i, _)| self.running[i].mm.is_some());
+        let drafting = plan.iter().any(|&(i, _)| !self.running[i].draft.is_empty());
+        let mut areas = 0;
         let hidden = self.model.hidden_size();
+        batch.keep_hidden = self.mtp;
         for (slot, &(i, n)) in plan.iter().enumerate() {
             let seq = &self.running[i];
             let first_row = batch.rows.len();
             let (from, to) = (seq.computed, seq.computed + n);
             for p in from..to {
+                let token = match seq.tokens.get(p) {
+                    Some(&t) => t,
+                    None => seq.draft[p - seq.tokens.len()],
+                };
                 batch.rows.push(Row {
-                    token: seq.tokens[p],
+                    token,
                     position: p as u32,
                     seq: slot as u32,
                 });
@@ -442,14 +577,26 @@ impl<M: Model> Engine<M> {
             }
             batch.tables.push(seq.blocks.clone());
             batch.states.push(seq.state);
-            if seq.computed + n == seq.tokens.len() {
+            if drafting {
+                batch.drafts.push(if seq.draft.is_empty() {
+                    NO_DRAFT
+                } else {
+                    areas += 1;
+                    areas - 1
+                });
+            }
+            if seq.computed + n == seq.tokens.len() + seq.draft.len() {
                 let kind = if seq.sampler.is_some() {
                     Output::Logits
                 } else {
                     Output::Hidden
                 };
                 output_of.push(Some(batch.outputs.len()));
-                batch.outputs.push((batch.rows.len() as u32 - 1, kind));
+                // The last real token and every draft row give logits.
+                let last = batch.rows.len() as u32 - 1;
+                for row in last - seq.draft.len() as u32..=last {
+                    batch.outputs.push((row, kind));
+                }
             } else {
                 output_of.push(None);
             }
@@ -502,22 +649,31 @@ impl<M: Model> Engine<M> {
         let hidden = self.model.hidden_size();
 
         // Sample every sequence that produced logits, in parallel.
-        let mut to_sample: Vec<(usize, usize)> = Vec::new(); // (running index, logits row)
+        // (running index, first logits row, rows: 1 + drafts)
+        let mut to_sample: Vec<(usize, usize, usize)> = Vec::new();
         let (mut logit_row, mut hidden_row) = (0, 0);
         let mut embeddings: Vec<(usize, Vec<f32>)> = Vec::new();
+        // (running index, first position, first row) of each sequence, for the MTP head.
+        let mut starts: Vec<(usize, usize, usize)> = Vec::with_capacity(plan.len());
+        let mut first_row = 0;
         for (slot, &(i, n)) in plan.iter().enumerate() {
             let seq = &mut self.running[i];
+            starts.push((i, seq.computed, first_row));
+            first_row += n;
             if seq.tokens.len() - seq.computed == n && seq.generated == 0 {
                 self.stats.prompt_tokens += seq.tokens.len() as u64;
             }
-            seq.computed += n;
+            // Draft rows count as computed once accepted, below.
+            seq.computed += n - seq.draft.len();
             Self::register_full_blocks(&mut self.blocks, seq, self.model.block_size() as usize);
             if output_of[slot].is_none() {
                 continue;
             }
             if seq.sampler.is_some() {
-                to_sample.push((i, logit_row));
-                logit_row += 1;
+                let rows = 1 + seq.draft.len();
+                to_sample.push((i, logit_row, rows));
+                logit_row += rows;
+                self.stats.draft_tokens += seq.draft.len() as u64;
             } else {
                 embeddings.push((i, out.hidden[hidden_row * hidden..][..hidden].to_vec()));
                 hidden_row += 1;
@@ -528,8 +684,10 @@ impl<M: Model> Engine<M> {
         // sequences: fail them rather than schedule them again without a new token.
         let lost: Vec<usize> = to_sample
             .iter()
-            .map(|&(i, _)| i)
-            .filter(|&i| self.running[i].sampler.is_some() && !sampled.iter().any(|s| s.0 == i))
+            .filter(|&&(i, ..)| {
+                self.running[i].sampler.is_some() && !sampled.iter().any(|s| s.0 == i)
+            })
+            .map(|&(i, ..)| i)
             .collect();
 
         let mut done: Vec<usize> = Vec::new();
@@ -547,43 +705,177 @@ impl<M: Model> Engine<M> {
             done.push(i);
         }
         let max_len = self.model.max_model_len() as usize;
-        for (i, token, logprob) in sampled {
+        let mut rewinds: Vec<(usize, Rewind)> = Vec::new();
+        for (i, tokens) in sampled {
             let seq = &mut self.running[i];
-            if let Some(lp) = logprob {
-                let _ = (seq.sink)(Event::Logprob(lp));
+            let mut ended = false;
+            let count = tokens.len();
+            for (token, logprob) in tokens {
+                if let Some(lp) = logprob {
+                    let _ = (seq.sink)(Event::Logprob(lp));
+                }
+                seq.tokens.push(token);
+                seq.generated += 1;
+                self.stats.generation_tokens += 1;
+                let RequestKind::Generate {
+                    max_tokens,
+                    min_tokens,
+                    stop_tokens,
+                    ignore_eos,
+                    ..
+                } = &seq.kind
+                else {
+                    continue;
+                };
+                let stop = seq.generated >= *min_tokens
+                    && ((!ignore_eos && self.eos.contains(&token)) || stop_tokens.contains(&token));
+                let finish = if stop {
+                    Some(FinishReason::Stop)
+                } else if seq.generated >= *max_tokens || seq.tokens.len() >= max_len {
+                    Some(FinishReason::Length)
+                } else {
+                    None
+                };
+                let keep = (seq.sink)(Event::Token(token));
+                if let Some(reason) = finish {
+                    let _ = (seq.sink)(Event::Finished(reason));
+                }
+                if finish.is_some() || !keep {
+                    done.push(i);
+                    ended = true;
+                    break;
+                }
             }
-            seq.tokens.push(token);
-            seq.generated += 1;
-            self.stats.generation_tokens += 1;
-            let RequestKind::Generate {
-                max_tokens,
-                min_tokens,
-                stop_tokens,
-                ignore_eos,
-                ..
-            } = &seq.kind
-            else {
+            // Every token but the last was a draft that matched: those rows are computed.
+            let accepted = count - 1;
+            self.stats.accepted_tokens += accepted as u64;
+            if seq.draft.is_empty() || ended {
                 continue;
-            };
-            let stop = seq.generated >= *min_tokens
-                && ((!ignore_eos && self.eos.contains(&token)) || stop_tokens.contains(&token));
-            let finish = if stop {
-                Some(FinishReason::Stop)
-            } else if seq.generated >= *max_tokens || seq.tokens.len() >= max_len {
-                Some(FinishReason::Length)
-            } else {
-                None
-            };
-            let keep = (seq.sink)(Event::Token(token));
-            if let Some(reason) = finish {
-                let _ = (seq.sink)(Event::Finished(reason));
-                done.push(i);
-            } else if !keep {
-                done.push(i);
             }
+            seq.computed += accepted;
+            if accepted < seq.draft.len()
+                && let Some(slot) = plan.iter().position(|p| p.0 == i)
+            {
+                rewinds.push((
+                    i,
+                    Rewind {
+                        state: seq.state,
+                        draft: batch.drafts[slot],
+                        row: accepted as u32,
+                    },
+                ));
+            }
+        }
+        if !rewinds.is_empty() {
+            let list: Vec<Rewind> = rewinds.iter().map(|r| r.1).collect();
+            if let Err(e) = self.model.rewind(&list) {
+                for &(i, _) in &rewinds {
+                    let _ = (self.running[i].sink)(Event::Error(
+                        ErrorKind::Internal,
+                        format!("rolling back a draft failed: {e}"),
+                    ));
+                    done.push(i);
+                }
+            }
+        }
+        for seq in &mut self.running {
+            seq.draft.clear();
+        }
+        if self.mtp {
+            self.mtp_pass(&starts, &mut done);
         }
         self.finish_where(|idx| done.contains(&idx));
         computed
+    }
+
+    /// After a pass: the MTP head takes every row the pass computed and kept (its K/V must
+    /// cover every position, as the model's) and drafts for decoding sequences, up to
+    /// `draft_seqs` of them. A failure fails the sequences, as a failed forward pass does.
+    fn mtp_pass(&mut self, starts: &[(usize, usize, usize)], done: &mut Vec<usize>) {
+        let max_len = self.model.max_model_len() as usize;
+        let bs = self.model.block_size() as usize;
+        let mut work: Vec<MtpSeq> = Vec::new();
+        let mut whose: Vec<usize> = Vec::new();
+        let mut lookup_hits: Vec<(usize, Vec<u32>)> = Vec::new();
+        let mut drafting = 0;
+        for &(i, from, first_row) in starts {
+            if done.contains(&i) {
+                continue;
+            }
+            let seq = &mut self.running[i];
+            let end = seq.computed;
+            if seq.sampler.is_none() || end <= from || end >= seq.tokens.len() {
+                continue;
+            }
+            let mut drafts = 0;
+            if let RequestKind::Generate { max_tokens, .. } = &seq.kind
+                && drafting < self.draft_seqs
+                && seq.generated > 0
+                && end + 1 == seq.tokens.len()
+            {
+                let room = max_tokens
+                    .saturating_sub(seq.generated + 1)
+                    .min(max_len.saturating_sub(seq.tokens.len()));
+                drafts = self.mtp_tokens.min(room);
+                // A lookup hit drafts for the next pass instead; the head only takes the rows.
+                let most = self.lookup_tokens.min(room);
+                if most > 0
+                    && let Some(lookup) = &self.drafter
+                {
+                    let mut hit = lookup.draft(&seq.tokens, most);
+                    hit.truncate(most);
+                    if !hit.is_empty() {
+                        lookup_hits.push((i, hit));
+                        drafts = 0;
+                        drafting += 1;
+                    }
+                }
+                // The rows that feed drafts back reach position end + drafts - 2; their blocks
+                // are taken now (the next pass needs them), or fewer drafts.
+                if drafts > 1 {
+                    let need = (end + drafts - 1)
+                        .div_ceil(bs)
+                        .saturating_sub(seq.blocks.len());
+                    match self.blocks.take(need) {
+                        Some(new) => seq.blocks.extend(new),
+                        None => drafts = drafts.min(seq.blocks.len() * bs + 1 - end),
+                    }
+                }
+                if drafts > 0 {
+                    drafting += 1;
+                }
+            }
+            work.push(MtpSeq {
+                first_row: first_row as u32,
+                next: seq.tokens[from + 1..=end].to_vec(),
+                position: from as u32,
+                table: seq.blocks.clone(),
+                drafts: drafts as u32,
+            });
+            whose.push(i);
+        }
+        if work.is_empty() {
+            return;
+        }
+        match self.model.mtp_draft(&work, self.mtp_min_prob) {
+            Ok(drafts) => {
+                for (&i, d) in whose.iter().zip(drafts) {
+                    self.running[i].proposed = d;
+                }
+                for (i, hit) in lookup_hits {
+                    self.running[i].proposed = hit;
+                }
+            }
+            Err(e) => {
+                for &i in &whose {
+                    let _ = (self.running[i].sink)(Event::Error(
+                        ErrorKind::Internal,
+                        format!("drafting with the MTP head failed: {e}"),
+                    ));
+                    done.push(i);
+                }
+            }
+        }
     }
 
     /// Removes running sequences whose index matches, returning their blocks.
@@ -625,33 +917,44 @@ impl<M: Model> Engine<M> {
     }
 }
 
-/// Samples `(running index, logits row)` pairs on a few threads: `(running index, token,
-/// logprobs if asked for)`.
+/// Samples `(running index, first logits row, rows)` on a few threads: per sequence `(running
+/// index, [(token, logprobs if asked for)])`. A sequence with drafts gets one row per draft after
+/// its first: rows are sampled in order while each sampled token is the draft at its place, so
+/// the tokens are the accepted drafts and then one the model chose.
+#[allow(clippy::too_many_lines)]
 fn sample_all(
     running: &mut [Seq],
-    work: &[(usize, usize)],
+    work: &[(usize, usize, usize)],
     logits: &[f32],
     vocab: usize,
     eos: &HashSet<u32>,
-) -> Vec<(usize, u32, Option<Logprob>)> {
+) -> Vec<(usize, Sampled)> {
     struct Job<'a> {
         i: usize,
         row: usize,
+        rows: usize,
         sampler: &'a mut Sampler,
         seen: &'a [u32],
+        draft: &'a [u32],
         logprobs: Option<usize>,
         constraint: Option<&'a mut Box<dyn Constraint>>,
-        /// End tokens held back until `min_tokens` are out (vLLM's min-tokens processor).
-        ban: Vec<u32>,
+        /// Tokens that end the request; held back until `min_tokens` are out (vLLM's
+        /// min-tokens processor), and no draft is checked past one.
+        ends: Vec<u32>,
+        /// Tokens to go before `min_tokens` is reached.
+        below_min: usize,
     }
     if work.is_empty() {
         return Vec::new();
     }
     // Collect disjoint &mut to the samplers involved.
     let mut jobs: Vec<Job<'_>> = Vec::with_capacity(work.len());
-    let wanted: std::collections::HashMap<usize, usize> = work.iter().copied().collect();
+    let wanted: std::collections::HashMap<usize, (usize, usize)> = work
+        .iter()
+        .map(|&(i, row, rows)| (i, (row, rows)))
+        .collect();
     for (i, seq) in running.iter_mut().enumerate() {
-        let (logprobs, ban) = match &seq.kind {
+        let (logprobs, ends, below_min) = match &seq.kind {
             RequestKind::Generate {
                 logprobs,
                 min_tokens,
@@ -659,30 +962,30 @@ fn sample_all(
                 ignore_eos,
                 ..
             } => {
-                let ban: Vec<u32> = if seq.generated < *min_tokens {
-                    let eos = eos.iter().filter(|_| !ignore_eos);
-                    eos.chain(stop_tokens.iter())
-                        .copied()
-                        .filter(|&t| (t as usize) < vocab)
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                (*logprobs, ban)
+                let eos = eos.iter().filter(|_| !ignore_eos);
+                let ends: Vec<u32> = eos
+                    .chain(stop_tokens.iter())
+                    .copied()
+                    .filter(|&t| (t as usize) < vocab)
+                    .collect();
+                (*logprobs, ends, min_tokens.saturating_sub(seq.generated))
             }
-            RequestKind::Embed => (None, Vec::new()),
+            RequestKind::Embed => (None, Vec::new(), 0),
         };
-        if let Some(&row) = wanted.get(&i)
+        if let Some(&(row, rows)) = wanted.get(&i)
             && let Some(sampler) = seq.sampler.as_mut()
         {
             jobs.push(Job {
                 i,
                 row,
+                rows,
                 sampler,
                 seen: &seq.tokens,
+                draft: &seq.draft,
                 logprobs,
                 constraint: seq.constraint.as_mut(),
-                ban,
+                ends,
+                below_min,
             });
         }
     }
@@ -698,32 +1001,22 @@ fn sample_all(
                 scope.spawn(move || {
                     part.iter_mut()
                         .map(|j| {
-                            let l = &logits[j.row * vocab..][..vocab];
-                            // Logprobs stay those of the model; only sampling sees the ban.
-                            let banned;
-                            let sl = if j.ban.is_empty() {
-                                l
-                            } else {
-                                banned = {
-                                    let mut v = l.to_vec();
-                                    for &t in &j.ban {
-                                        v[t as usize] = f32::NEG_INFINITY;
-                                    }
-                                    v
-                                };
-                                &banned[..]
-                            };
-                            let token = match j.constraint.as_deref_mut() {
-                                Some(c) => {
-                                    // The grammar decides where structured output ends: holding
-                                    // back its end token could leave nothing it allows.
-                                    let token = sample_constrained(j.sampler, l, j.seen, &**c);
-                                    c.advance(token);
-                                    token
-                                }
-                                None => j.sampler.sample(sl, j.seen),
-                            };
-                            (j.i, token, j.logprobs.map(|k| logprobs(l, token, k)))
+                            (
+                                j.i,
+                                sample_rows(
+                                    j.sampler,
+                                    j.constraint.as_deref_mut(),
+                                    &Rows {
+                                        logits: &logits[j.row * vocab..][..j.rows * vocab],
+                                        vocab,
+                                        seen: j.seen,
+                                        draft: j.draft,
+                                        logprobs: j.logprobs,
+                                        ends: &j.ends,
+                                        below_min: j.below_min,
+                                    },
+                                ),
+                            )
                         })
                         .collect::<Vec<_>>()
                 })
@@ -741,6 +1034,70 @@ fn sample_all(
     out
 }
 
+/// The tokens one sequence took in a pass, each with its logprobs if asked for.
+type Sampled = Vec<(u32, Option<Logprob>)>;
+
+/// One sequence's logits rows, for [`sample_rows`].
+struct Rows<'a> {
+    /// `vocab` values per row: the last real token's, then one per draft.
+    logits: &'a [f32],
+    vocab: usize,
+    seen: &'a [u32],
+    draft: &'a [u32],
+    logprobs: Option<usize>,
+    ends: &'a [u32],
+    below_min: usize,
+}
+
+/// Samples rows in order, going on while the sampled token is the draft at its place.
+fn sample_rows(
+    sampler: &mut Sampler,
+    mut constraint: Option<&mut Box<dyn Constraint>>,
+    r: &Rows<'_>,
+) -> Sampled {
+    let mut out: Sampled = Vec::with_capacity(r.draft.len() + 1);
+    // The tokens seen once drafts are accepted, for penalties (copied only when they count).
+    let mut history: Option<Vec<u32>> = None;
+    for (k, l) in r.logits.chunks_exact(r.vocab).enumerate() {
+        let seen: &[u32] = match &history {
+            Some(h) => h,
+            None => r.seen,
+        };
+        // Logprobs stay those of the model; only sampling sees the ban.
+        let banned;
+        let sl = if out.len() >= r.below_min || r.ends.is_empty() {
+            l
+        } else {
+            banned = {
+                let mut v = l.to_vec();
+                for &t in r.ends {
+                    v[t as usize] = f32::NEG_INFINITY;
+                }
+                v
+            };
+            &banned[..]
+        };
+        let token = match constraint.as_deref_mut() {
+            Some(c) => {
+                // The grammar decides where structured output ends: holding back its end token
+                // could leave nothing it allows.
+                let token = sample_constrained(sampler, l, seen, &**c);
+                c.advance(token);
+                token
+            }
+            None => sampler.sample(sl, seen),
+        };
+        out.push((token, r.logprobs.map(|n| logprobs(l, token, n))));
+        if r.draft.get(k) != Some(&token) || r.ends.contains(&token) {
+            break;
+        }
+        if sampler.params().has_penalties() {
+            history.get_or_insert_with(|| r.seen.to_vec()).push(token);
+        }
+    }
+    out
+}
+
 /// Rejections before [`sample_constrained`] masks the whole vocabulary at once.
 const MAX_REJECTIONS: usize = 16;
 
@@ -753,6 +1110,9 @@ fn sample_constrained(
     seen: &[u32],
     c: &dyn Constraint,
 ) -> u32 {
+    if let Some(token) = c.forced() {
+        return token;
+    }
     if let Some(only) = c.only() {
         let mut masked = vec![f32::NEG_INFINITY; logits.len()];
         for &t in only {

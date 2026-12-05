@@ -35,6 +35,12 @@ pub trait Model: Send {
         Err("this model takes no images".into())
     }
     fn device_lost(&self) -> bool { false }
+    fn draft_limits(&self) -> (u32, u32) { (0, 0) }
+    fn rewind(&self, _rewinds: &[Rewind]) -> Result<(), String> { Ok(()) }
+    fn has_mtp(&self) -> bool { false }
+    fn mtp_draft(&self, _seqs: &[MtpSeq], _min_prob: f32) -> Result<Vec<Vec<u32>>, String> {
+        Err("the model has no MTP head".into())
+    }
 }
 ```
 
@@ -54,6 +60,10 @@ What the engine needs from a model. `Send` because [`EngineHandle`](#enginehandl
 | `recurrent` | `true` when the model keeps per-sequence recurrent state (gated DeltaNet layers): each running sequence holds one of `max_seqs` state slots and prefix caching is off. Default `false`. |
 | `prepare_images` | runs the vision encoder over a prompt's images and places them; called once in `Engine::add` when the request has images. Default: error `this model takes no images`. |
 | `device_lost` | whether the device is gone (hung or lost); asked after a failed `forward`. When true the engine fails every request and stops for good. Default `false`. |
+| `draft_limits` | speculative decoding: draft rows one sequence may add to a pass, and sequences per pass that may have them (`Batch::drafts` areas). Default `(0, 0)`: no drafts. |
+| `rewind` | rolls recurrent state back after rejected drafts (`bellows_model::dense::Rewind`: state slot, draft area, row to keep); called after sampling, before the next `forward`. An `Err` fails those sequences. Default: nothing to do. |
+| `has_mtp` | whether the model drafts for itself with a multi-token-prediction head. The engine then sets `Batch::keep_hidden` on every pass and calls `mtp_draft` after it. Default `false`. |
+| `mtp_draft` | feeds the head the rows of the last pass and returns its drafts per sequence (`bellows_model::dense::MtpSeq`; see `DenseModel::mtp_draft`); called after sampling and `rewind`. An `Err` fails those sequences. Default: error. |
 
 Implementations in this crate:
 
@@ -73,6 +83,8 @@ impl Model for EncoderModel { /* .. */ }   // bellows_model::encoder::EncoderMod
 | `recurrent` | `DenseModel::recurrent` | default (`false`) |
 | `prepare_images` | `DenseModel::prepare_images`, error mapped with `to_string()` | default (error) |
 | `device_lost` | `DenseModel::device_lost` | `EncoderModel::device_lost` |
+| `draft_limits` | `(options.draft_rows, min(options.draft_seqs, options.max_seqs))` | default |
+| `rewind` | `DenseModel::rewind`, error mapped with `to_string()` | default |
 
 ## Module `engine`
 
@@ -166,10 +178,13 @@ pub trait Constraint: Send + std::fmt::Debug {
     fn advance(&mut self, token: u32);
     /// The output is complete: only these (end-of-sequence) tokens may come next.
     fn only(&self) -> Option<&[u32]> { None }
+    /// The next token is decided already (written for the model, as a closed reasoning block):
+    /// it is taken without sampling.
+    fn forced(&self) -> Option<u32> { None }
 }
 ```
 
-Restricts which tokens may come next (structured output). Per sampled token the engine calls `only()` once, then `allows` for each candidate it considers (see [Internals: constrained sampling](internals.md#constrained-sampling)), then `advance` with the chosen token. Calls happen on sampling worker threads (one sequence's constraint is used by one thread at a time), hence `Send`. bellows-server implements it with a bellows-guide `Matcher` (see [bellows-guide internals](../bellows-guide/internals.md#how-the-matcher-masks-logits)).
+Restricts which tokens may come next (structured output, reasoning budgets). Per sampled token the engine calls `forced()` once (a token there is taken as it is), else `only()`, then `allows` for each candidate it considers (see [Internals: constrained sampling](internals.md#constrained-sampling)), then `advance` with the chosen token. Calls happen on sampling worker threads (one sequence's constraint is used by one thread at a time), hence `Send`. bellows-server implements it with a bellows-guide `Matcher` (see [bellows-guide internals](../bellows-guide/internals.md#how-the-matcher-masks-logits)).
 
 ### `Request`
 
@@ -207,6 +222,9 @@ pub struct EngineStats {
     /// Prompt tokens looked up in the prefix cache, and those found.
     pub prefix_queries: u64,
     pub prefix_hits: u64,
+    /// Speculative decoding: draft tokens proposed, and those accepted.
+    pub draft_tokens: u64,
+    pub accepted_tokens: u64,
 }
 ```
 
@@ -223,6 +241,8 @@ Counters, as exported on bellows-server's `/metrics`.
 | `steps` | forward passes that succeeded |
 | `prefix_queries` | tokens of every sequence admitted to the running queue, counted at each admission (again after a preemption, generated tokens included), whether or not prefix caching is on |
 | `prefix_hits` | of those, tokens whose K/V came from the prefix cache (always 0 with caching off) |
+| `draft_tokens` | draft tokens put into passes whose rows were sampled |
+| `accepted_tokens` | of those, drafts that matched the sampled token (each saves a pass) |
 
 ### `Engine`
 
@@ -249,6 +269,27 @@ pub fn with_prefix_caching(model: M, eos: impl IntoIterator<Item = u32>, caching
 ```
 
 As `new`; the prefix cache is on only when `caching && model.causal() && !model.recurrent()`. Reads `model.num_blocks()` and `model.max_seqs()` once here.
+
+#### `Engine::speculate`
+
+```rust
+pub fn speculate(&mut self, drafter: Box<dyn Drafter>, tokens: usize) -> usize
+```
+
+Turns on speculative decoding: every decoding sequence may get up to `tokens` drafts per pass from `drafter`, capped by `model.draft_limits()`, for at most that many sequences per pass. Returns the drafts per pass in effect; 0 when the model takes none (speculation stays off). See [Internals: speculative decoding](internals.md#speculative-decoding).
+
+#### `Engine::speculate_mtp`
+
+```rust
+pub fn speculate_mtp(
+    &mut self,
+    tokens: usize,
+    min_prob: f32,
+    lookup: Option<(Box<dyn Drafter>, usize)>,
+) -> usize
+```
+
+Turns on speculative decoding with the model's own MTP head (`model.has_mtp()`): after each pass the head drafts up to `tokens` for the next, for at most `draft_limits().1` decoding sequences, stopping at a pick less likely than `min_prob`. With `lookup` (a drafter and its most drafts, both capped by `draft_limits().0`), a sequence whose lookup drafts something takes those drafts instead, and the head only takes its rows. Returns the head's drafts per pass in effect; 0 when the model has no head or takes no drafts (speculation stays off). Replaces any earlier [`speculate`](#enginespeculate). See [Internals: drafting with the MTP head](internals.md#drafting-with-the-mtp-head).
 
 #### `Engine::model`
 
@@ -312,6 +353,28 @@ pub fn ids(&self) -> (Vec<u64>, Vec<u64>)
 ```
 
 Ids of running and waiting sequences, in queue order (for tests and debugging). Ids start at 1 and increase per accepted request.
+
+## Module `draft`
+
+### `Drafter`
+
+```rust
+pub trait Drafter: Send + std::fmt::Debug {
+    fn draft(&self, tokens: &[u32], max: usize) -> Vec<u32>;
+}
+```
+
+Proposes up to `max` tokens to follow `tokens` (the sequence so far: prompt and output); fewer or none without a good guess. Called once per pass for each decoding sequence that may draft.
+
+### `Ngram`
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ngram { pub min: usize, pub max: usize }
+impl Drafter for Ngram;
+```
+
+Prompt lookup, vLLM's `ngram` method: for suffix lengths `max` down to `min` (at least 1), the latest earlier occurrence of the sequence's last tokens that is followed by something; the draft is what followed it, up to `max` tokens. O(length * suffix) per call. Output that repeats its input (code edits, quotations, structured data) drafts well; new text rarely.
 
 ## Module `handle`
 

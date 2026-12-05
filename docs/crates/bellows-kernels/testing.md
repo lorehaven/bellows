@@ -15,7 +15,7 @@ cargo test --release -p bellows-kernels
 
 * Every GPU test opens `Context::new(None)` and `Kernels::new`. With `BELLOWS_SKIP_GPU` set (any value) they return immediately and pass; without a usable device they panic in `Context::new(None).unwrap()`.
 * Inputs are deterministic pseudo-random values in [-1, 1) (xorshift); weights are rounded through bf16 (or fp8/int4) first, so the reference sees exactly the weights the GPU sees.
-* On the dev box (Radeon 7900 XTX) all 15 tests pass in about 65 s in release mode (the float8 test skips there); `paged_attention_and_kv_store_match_reference` takes most of it. On ossiriand's R9700 (RDNA4) all 15 run, in about 35 s.
+* On the dev box (Radeon 7900 XTX) all 16 tests pass in about 65 s in release mode (the float8 test skips there); `paged_attention_and_kv_store_match_reference` takes most of it. On ossiriand's R9700 (RDNA4) all 15 then present ran in about 35 s; `argmax_matches_reference` has not run there yet.
 
 | Test | What it checks |
 |---|---|
@@ -27,6 +27,7 @@ cargo test --release -p bellows-kernels
 | `int4_matmul_matches_reference` | int4 weights with groups, scale and zero, same kinds |
 | `matmul_bias_matches_reference` | a bias is added once per output, with and without accumulation, by every build |
 | `embed_rmsnorm_silu_match_reference` | `embed`, `rmsnorm` and `silu_mul` |
+| `argmax_matches_reference` | `argmax` on six rows of 248,321 values (random, a tie, a NaN before the maximum, a peaked row, all NaN): the index equals `ops::argmax`, the probability is the f64 softmax maximum within `1e-4` relative |
 | `layernorm_gelu_embed_add_match_reference` | `layernorm` in place, `gelu`, `tanh`, `embed_add` |
 | `rope_matches_reference` | `rope` against `bellows-core`'s rotary embedding |
 | `qkv_rope_store_matches_reference` | `qkv_rope_store` with and without norms, head sizes 64/128/256, f16 and fp8 caches |
@@ -40,8 +41,9 @@ Kernels not tested in this crate, and the [bellows-model](../bellows-model/testi
 
 | Kernels | Covered by |
 |---|---|
-| GGUF weights (`prepare_gguf`, GGUF matvec and coop) | `tests/gguf.rs` `gpu_kernels_decode_every_type`: all 12 types including IQ4_NL, 6 row counts, `Matvec`, and `Coop` where the device has cooperative matrices (no model needed) |
+| GGUF weights (`prepare_gguf`, GGUF matvec and coop, `quant_q8` + `matvec_gguf_q8`) | `tests/gguf.rs` `gpu_kernels_decode_every_type`: all 12 types including IQ4_NL, 10 row counts (1-6, 8, 40, 300, 2048), `Matvec`, and `Coop` where the device has cooperative matrices (no model needed). Where `gguf_int8_activations` holds, the `Matvec` results are compared with a reference computed from x rounded as `quant_q8` rounds it (`q8_round`), to the same `2e-3`; run it again with `BELLOWS_Q8=0` to check the f32 path |
 | `conv1d`, `conv_state`, `gated_delta`, `gate_mul`, `rmsnorm_offset`, `qkv_rope_store_with` with `rot < dim` | `tests/qwen35.rs` `gpu_hybrid_matches_reference` (Qwen/Qwen3.5-0.8B) |
+| `conv_state` and `gated_delta` snapshots (speculative passes) | `tests/qwen35.rs` `draft_rows_roll_back_to_the_accepted_state` (bellows-model) |
 | `moe_route`, `moe_matmul`, `moe_combine` (bf16) | `tests/moe.rs` `gpu_moe_matches_reference` (yujiepan/qwen3-moe-tiny-random) |
 | `gelu_tanh` | `tests/vision.rs` `vision_matches_transformers` (Qwen/Qwen3.5-0.8B's vision tower) |
 
@@ -56,6 +58,7 @@ Not covered by any automated test: grids above the device's y/z workgroup limit.
 | Example | Command | What it does |
 |---|---|---|
 | `matmul_bench` | `cargo run --release -p bellows-kernels --example matmul_bench [kind]` | Times `Matvec` and `Coop` (or only the `kind` given, case-insensitive) on Qwen3-1.7B/8B weight shapes for 1 to 1024 rows; prints µs, GB/s and TFLOP/s. Uses enough weight copies to defeat a 96 MiB last-level cache. Matvec is skipped above 64 rows. |
+| `gguf_matvec_bench` | `cargo run --release -p bellows-kernels --example gguf_matvec_bench [type ...]` | Times the GGUF matvec (`MatmulKind::Matvec`) for 1-6 and 8 rows on the 27B's shapes (34816 x 5120, 5120 x 17408, 16448 x 5120), for the ggml type ids given (default 18, 16, 23, 14); IQ3_XXS takes the int8-activation path where the device has it (`BELLOWS_Q8=0` for the f32 one). Random weight bytes (f16 scales kept finite), enough copies to defeat the cache, one warm-up pass; prints µs, GB/s of weights and the time relative to 1 row. |
 | `attention_bench` | `cargo run --release -p bellows-kernels --example attention_bench [rows] [keys]` | Times `paged_attention` with scratch (key splits) for 16 q heads, 8 KV heads, dim 128, block size 16, for f16 and fp8 caches; defaults 8 rows, 2048 keys; prints µs and GB/s per pipeline. |
 | `elementwise_bench` | `cargo run --release -p bellows-kernels --example elementwise_bench` | Times `silu_mul` at 1 to 2048 rows of 12288. |
 | `mlp_bench` | `cargo run --release -p bellows-kernels --example mlp_bench` | One Qwen3.5-9B-shaped MLP block (FP8 per channel: gate_up, `silu_mul`, down) at 1 to 2048 rows, with the time per command. `NO_SILU=1`, `TWICE=1`, `NORM_FIRST=1`, `MATVEC=1` vary the sequence (used to find the profiler caveat below). |

@@ -77,6 +77,29 @@ Prefix caching is off when `Engine::with_prefix_caching(.., false)`, when the mo
 
 `prefix_queries` / `prefix_hits` count tokens at each admission (see [API: EngineStats](api.md#enginestats)).
 
+## Speculative decoding
+
+With a drafter ([`Engine::speculate`](api.md#enginespeculate)) a decoding sequence (prompt computed, one token pending, `generated > 0`, a sampler) gets draft tokens appended to its pass:
+
+1. **Schedule.** For at most `draft_seqs` sequences per pass, `draft_for` asks the drafter for up to `min(tokens, budget left, max_tokens - generated - 1, max_model_len - len)` tokens, so neither the sampled tokens nor the last draft's position can pass the request's limits. The blocks for the draft positions are taken with the pending token's. When they are not free the drafts are dropped instead of preempting anything.
+2. **Batch.** The draft rows follow the pending token at the next positions; every one of these rows gives `Logits`. Each drafting sequence gets a draft area (`Batch::drafts`, in plan order), where a recurrent model keeps its state after each row.
+3. **Verify.** `sample_rows` samples the rows in order: row `k` is sampled given the tokens before it, and the next row is looked at only while the sampled token equals draft `k` (and is not an end token). So a pass yields the accepted drafts plus one token the model chose; the result is exactly what plain decoding samples (each token still comes from the model's distribution given the true prefix; with a deterministic drafter no rejection sampling is needed). Penalties see the accepted tokens; the `min_tokens` ban counts them; a constraint advances once per kept token.
+4. **Commit.** The tokens go out one by one with the usual stop checks; `computed` advances past the accepted drafts. When some drafts were rejected and the sequence goes on, `model.rewind` puts its recurrent state back to the last kept row (one call for the whole step). The K/V written for rejected rows are simply overwritten later.
+
+Drafts never cost a preemption and are cleared after every step. `draft_tokens` / `accepted_tokens` count proposals and acceptances.
+
+Numerics: a pass with draft rows runs the multi-row matvec builds, whose sums are ordered differently from the one-row build, so greedy output can differ from plain decoding at near ties (as vLLM's output depends on the batch). Tests: `drafts_change_nothing_in_the_output`, `good_drafts_save_passes`, `a_model_without_draft_rows_turns_speculation_off`; on the GPU `draft_rows_roll_back_to_the_accepted_state` (bellows-model).
+
+### Drafting with the MTP head
+
+With [`Engine::speculate_mtp`](api.md#enginespeculate_mtp) the drafts come from the model, after each pass, for the next (`Seq::proposed`):
+
+1. **Keep.** Every pass runs with `Batch::keep_hidden`, so the model keeps each row's final-normed hidden state.
+2. **Feed and draft** (`mtp_pass`, after sampling and `rewind`). For every sequence of the pass that is not done: its rows from the pass's first position up to the new `computed` (rejected draft rows excluded), each with the token that followed it (`tokens[from + 1..=computed]`, the last being the token just sampled). The head attends over every earlier position, so prefill chunks are fed too. Decoding sequences, up to `draft_seqs` of them, also ask for drafts: `min(tokens, max_tokens - generated - 1, max_model_len - len)`. Blocks for the rows that feed drafts back (up to position `computed + drafts - 2`) are taken now (the next pass needs them anyway); when none are free the drafts are cut to what the table covers. All sequences go to one `mtp_draft` call. With a lookup drafter, a sequence whose lookup drafts something asks the head for none and keeps the lookup drafts.
+3. **Use.** `draft_for` at the next schedule takes the proposal (capped as for a drafter) and clears it. A preempted sequence drops its proposal; a sequence not scheduled keeps it (its tokens did not change).
+
+The head's own KV cache uses the sequences' block tables, so prefix-cached blocks carry the head's K/V from the sequence that computed them. Its rows past the accepted ones are overwritten later, like the model's. A wrong or missing head K/V only lowers acceptance: drafts are checked as any others. Tests: `mtp_drafts_change_nothing_and_feed_every_position` (the fake's head checks it is fed every position in order with the tokens that follow, and that the draft rows have blocks; right, wrong and wrong-every-3rd heads, with and without a lookup that drafts every other step) and `mtp_needs_a_head`.
+
 ## Recurrent state slots
 
 A recurrent model (`recurrent() == true`) keeps per-sequence state outside the KV cache. The engine hands out slot ids `0..max_seqs()` (lowest first): one per running sequence on admission, returned on finish, abort, failure or preemption, and passes them in `Batch::states`. A readmitted sequence starts again at position 0, and the model is expected to reset the slot at position 0 (the test fake does exactly that). Non-recurrent models receive slots too and ignore them.
@@ -106,10 +129,11 @@ Cost: O(vocab) per token, plus O(k log k) for the kept set; no full vocabulary s
 
 For a request with a `Constraint` (`sample_constrained`):
 
-1. If `only()` returns ids, all other logits become `-inf` and the sampler runs once.
-2. Otherwise sample normally; if `allows(token)`, done. If not, set that logit to `-inf` and sample again, up to 16 times (`MAX_REJECTIONS`).
-3. Still nothing: call `allows` once for every token not yet masked, mask the refused ones, and sample from the rest. If no token is allowed at all, sample unconstrained.
-4. `advance(token)` with the chosen token.
+1. If `forced()` returns a token, it is taken without sampling (bellows-server's reasoning budget writes `</think>` this way).
+2. If `only()` returns ids, all other logits become `-inf` and the sampler runs once.
+3. Otherwise sample normally; if `allows(token)`, done. If not, set that logit to `-inf` and sample again, up to 16 times (`MAX_REJECTIONS`).
+4. Still nothing: call `allows` once for every token not yet masked, mask the refused ones, and sample from the rest. If no token is allowed at all, sample unconstrained.
+5. `advance(token)` with the chosen token.
 
 Greedy decoding stays exact (the best allowed token wins). Each rejection consumes random draws, so a seeded constrained run differs from the unconstrained one with the same seed.
 

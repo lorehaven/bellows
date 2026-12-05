@@ -331,7 +331,9 @@ impl std::fmt::Debug for Charsmap {
 impl Charsmap {
     fn from_base64(text: &str) -> Result<Self> {
         let bytes = base64_decode(text).ok_or_else(|| Error("bad precompiled_charsmap".into()))?;
-        let size = bytes.get(..4).map_or(usize::MAX, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize);
+        let size = bytes.get(..4).map_or(usize::MAX, |b| {
+            u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize
+        });
         if size % 4 != 0 || 4 + size > bytes.len() {
             return err("bad precompiled_charsmap header");
         }

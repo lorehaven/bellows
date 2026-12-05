@@ -107,11 +107,14 @@ fn gpu_kernels_decode_every_type() {
             format: WeightFormat::Gguf { ty: t.id() },
             bias: None,
         };
-        for m in [1usize, 5, 8, 40, 300, 2048] {
+        // Every matvec build (1-6 and 8 rows), and the GEMM sizes.
+        for m in [1usize, 2, 3, 4, 5, 6, 8, 40, 300, 2048] {
             let x: Vec<f32> = (0..m * k)
                 .map(|i| ((i * 37 % 101) as f32 / 50.0) - 1.0)
                 .collect();
             let want = ops::matmul_t(&x, &wf, m, n, k);
+            // The int8-activation matvec, against x rounded the way `quant_q8` rounds it.
+            let want_q8 = ops::matmul_t(&q8_round(&x), &wf, m, n, k);
             let bx = ctx.buffer_from(&f32b(&x)).unwrap();
             for &kind in &kinds {
                 let by = ctx.buffer((m * n * 4) as u64, MemoryKind::Device).unwrap();
@@ -138,8 +141,11 @@ fn gpu_kernels_decode_every_type() {
                     .iter()
                     .map(|c| f32::from_le_bytes(*c))
                     .collect();
+                // (Every size here fits its scratch.)
+                let q8 = kind == MatmulKind::Matvec && kernels.gguf_int8_activations(t.id());
+                let want = if q8 { &want_q8 } else { &want };
                 let scale = want.iter().fold(0f32, |a, v| a.max(v.abs())).max(1e-6);
-                let diff = ops::max_abs_diff(&got, &want) / scale;
+                let diff = ops::max_abs_diff(&got, want) / scale;
                 // f16 staging in the GEMM; f32 in matvec.
                 assert!(diff < 2e-3, "{name} {kind:?} m={m}: relative {diff}");
                 checked += 1;
@@ -148,7 +154,21 @@ fn gpu_kernels_decode_every_type() {
     }
     assert_eq!(
         checked,
-        cases.as_object().unwrap().len() * 6 * kinds.len(),
+        cases.as_object().unwrap().len() * 10 * kinds.len(),
         "every type, row count and kernel"
     );
+}
+
+/// x as `quant_q8.comp` leaves it: blocks of 32 with scale `max |x| / 127`, each value rounded
+/// half to even.
+fn q8_round(x: &[f32]) -> Vec<f32> {
+    x.chunks(32)
+        .flat_map(|b| {
+            let amax = b.iter().fold(0f32, |a, v| a.max(v.abs()));
+            let inv = if amax > 0.0 { 127.0 / amax } else { 0.0 };
+            let d = amax / 127.0;
+            b.iter()
+                .map(move |v| (v * inv).round_ties_even().clamp(-127.0, 127.0) * d)
+        })
+        .collect()
 }

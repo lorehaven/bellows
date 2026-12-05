@@ -8,10 +8,10 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use bellows_engine::{
-    Engine, EngineHandle, ErrorKind, Event, FinishReason, HandleOptions, Model, Request,
+    Drafter, Engine, EngineHandle, ErrorKind, Event, FinishReason, HandleOptions, Model, Request,
     RequestKind, SamplingParams,
 };
-use bellows_model::dense::{Batch, BatchOutput, Output, Row};
+use bellows_model::dense::{Batch, BatchOutput, MtpSeq, NO_DRAFT, Output, Rewind, Row};
 
 const VOCAB: usize = 97;
 const EOS: u32 = 96;
@@ -28,6 +28,13 @@ struct Fake {
     /// Recurrent: the tokens each state slot has seen.
     recurrent: bool,
     states: Mutex<HashMap<u32, Vec<u32>>>,
+    /// Draft rows per sequence and drafting sequences per pass; the state after each row of a
+    /// drafting sequence, by (draft area, row), for `rewind`.
+    drafts: (u32, u32),
+    snapshots: Mutex<HashMap<(u32, u32), Vec<u32>>>,
+    /// An MTP head drafting as [`Oracle`] with this `wrong`; the KV slots it has been fed.
+    mtp: Option<usize>,
+    mtp_slots: Mutex<std::collections::HashSet<u32>>,
 }
 
 impl Fake {
@@ -43,15 +50,21 @@ impl Fake {
             causal: true,
             recurrent: false,
             states: Mutex::default(),
+            drafts: (0, 0),
+            snapshots: Mutex::default(),
+            mtp: None,
+            mtp_slots: Mutex::default(),
         }
     }
 }
 
 impl Model for Fake {
+    #[allow(clippy::too_many_lines)]
     fn forward(&self, batch: &Batch) -> Result<BatchOutput, String> {
         let mut cache = self.cache.lock().unwrap();
         let mut seen = self.max_rows_seen.lock().unwrap();
         *seen = (*seen).max(batch.rows.len());
+        assert_eq!(batch.keep_hidden, self.mtp.is_some());
         assert!(
             batch.rows.len() <= self.batch_tokens as usize
                 && batch.tables.len() <= self.seqs as usize
@@ -78,6 +91,8 @@ impl Model for Fake {
             assert_eq!(slots.len(), batch.states.len(), "state slots repeated");
             assert!(batch.states.iter().all(|&s| s < self.seqs));
             let mut states = self.states.lock().unwrap();
+            let mut snapshots = self.snapshots.lock().unwrap();
+            let mut run_row: HashMap<u32, u32> = HashMap::new();
             for r in &batch.rows {
                 let st = states.entry(batch.states[r.seq as usize]).or_default();
                 if r.position == 0 {
@@ -89,6 +104,31 @@ impl Model for Fake {
                     "state slot does not continue the sequence"
                 );
                 st.push(r.token);
+                let k = run_row.entry(r.seq).or_default();
+                if let Some(&area) = batch.drafts.get(r.seq as usize)
+                    && area != NO_DRAFT
+                {
+                    snapshots.insert((area, *k), st.clone());
+                }
+                *k += 1;
+            }
+        }
+        if !batch.drafts.is_empty() {
+            assert_eq!(batch.drafts.len(), batch.tables.len());
+            let areas: Vec<u32> = batch
+                .drafts
+                .iter()
+                .copied()
+                .filter(|&d| d != NO_DRAFT)
+                .collect();
+            assert!(!areas.is_empty() && areas.len() <= self.drafts.1 as usize);
+            assert!(areas.iter().all(|&a| a < self.drafts.1));
+            for (seq, &d) in batch.drafts.iter().enumerate() {
+                let rows = batch.rows.iter().filter(|r| r.seq as usize == seq).count();
+                assert!(
+                    d == NO_DRAFT || rows <= self.drafts.0 as usize + 1,
+                    "{rows} rows"
+                );
             }
         }
         // Blocks may be shared (prefix cache), but no row may write into a block that another
@@ -158,6 +198,70 @@ impl Model for Fake {
     }
     fn hidden_size(&self) -> usize {
         2
+    }
+    fn draft_limits(&self) -> (u32, u32) {
+        self.drafts
+    }
+    fn has_mtp(&self) -> bool {
+        self.mtp.is_some()
+    }
+    /// Checks that the head is fed every position in order with the tokens that follow them,
+    /// and drafts from the tokens it can read.
+    fn mtp_draft(&self, seqs: &[MtpSeq], _min_prob: f32) -> Result<Vec<Vec<u32>>, String> {
+        let cache = self.cache.lock().unwrap();
+        let mut fed = self.mtp_slots.lock().unwrap();
+        let bs = self.block_size;
+        let slot = |table: &[u32], p: u32| table[(p / bs) as usize] * bs + p % bs;
+        let mut out = Vec::new();
+        for s in seqs {
+            assert_ne!(s.next.len(), 0);
+            for p in 0..s.position {
+                assert!(
+                    fed.contains(&slot(&s.table, p)),
+                    "position {p} was never fed: {s:?}"
+                );
+            }
+            let mut tokens: Vec<u32> = (0..=s.position)
+                .map(|p| cache[&slot(&s.table, p)])
+                .collect();
+            for (i, &t) in s.next.iter().enumerate() {
+                let p = s.position + 1 + i as u32;
+                if i + 1 < s.next.len() {
+                    assert_eq!(cache.get(&slot(&s.table, p)), Some(&t), "{s:?}");
+                }
+                fed.insert(slot(&s.table, p - 1));
+                tokens.push(t);
+            }
+            // The rows that feed drafts back must have blocks.
+            let last = s.position + s.next.len() as u32 + s.drafts;
+            assert!(
+                last < 2 || ((last - 2) / bs) < s.table.len() as u32,
+                "{s:?}"
+            );
+            out.push(
+                Oracle {
+                    wrong: self.mtp.unwrap(),
+                }
+                .draft(&tokens, s.drafts as usize),
+            );
+        }
+        Ok(out)
+    }
+    fn rewind(&self, rewinds: &[Rewind]) -> Result<(), String> {
+        if !self.recurrent {
+            // Attention only: rejected K/V are overwritten when the positions come again.
+            return Ok(());
+        }
+        let snapshots = self.snapshots.lock().unwrap();
+        let mut states = self.states.lock().unwrap();
+        for r in rewinds {
+            assert!(r.row < self.drafts.0, "{r:?}");
+            let snap = snapshots
+                .get(&(r.draft, r.row))
+                .expect("no snapshot to rewind to");
+            states.insert(r.state, snap.clone());
+        }
+        Ok(())
     }
 }
 
@@ -1042,4 +1146,191 @@ fn a_forward_error_fails_its_batch_and_the_engine_goes_on() {
     run(&mut engine);
     assert_eq!(tokens(&log_b), expected(&p, 3));
     assert_eq!(finish(&log_b), Some(FinishReason::Length));
+}
+
+/// Drafts what the fake model will produce, wrong at every position divisible by `wrong` (never
+/// with 0; always with 1).
+#[derive(Debug)]
+struct Oracle {
+    wrong: usize,
+}
+
+impl Drafter for Oracle {
+    fn draft(&self, tokens: &[u32], max: usize) -> Vec<u32> {
+        let mut t = tokens.to_vec();
+        let mut out = Vec::new();
+        while out.len() < max {
+            let next = (t.iter().map(|&x| u64::from(x)).sum::<u64>() % VOCAB as u64) as u32;
+            let guess = if self.wrong > 0 && t.len().is_multiple_of(self.wrong) {
+                (next + 1) % VOCAB as u32
+            } else {
+                next
+            };
+            out.push(guess);
+            t.push(guess);
+        }
+        out
+    }
+}
+
+/// Prompts whose output ends with EOS before `max_tokens`, and some that do not.
+fn mixed_prompts(max_tokens: usize) -> Vec<Vec<u32>> {
+    let mut stopping: Vec<Vec<u32>> = (0..400)
+        .map(|s| prompt(s, 3 + s as usize % 9))
+        .filter(|p| expected(p, max_tokens).len() < max_tokens)
+        .take(3)
+        .collect();
+    assert_eq!(stopping.len(), 3, "no prompt reaches EOS");
+    stopping.extend((0..4).map(|s| prompt(s + 50, 4 + s as usize)));
+    stopping
+}
+
+#[test]
+fn drafts_change_nothing_in_the_output() {
+    for recurrent in [false, true] {
+        for wrong in [0, 1, 3] {
+            let model = Fake {
+                recurrent,
+                drafts: (4, 2),
+                ..Fake::new(40, 4, 24, 4)
+            };
+            let mut engine = Engine::new(model, [EOS]);
+            assert_eq!(engine.speculate(Box::new(Oracle { wrong }), 6), 4);
+            let mut logs = Vec::new();
+            for p in mixed_prompts(24) {
+                let (r, log) = request(p.clone(), 24);
+                engine.add(r);
+                logs.push((p, log));
+            }
+            run(&mut engine);
+            let case = format!("recurrent {recurrent}, wrong {wrong}");
+            for (p, log) in &logs {
+                assert_eq!(tokens(log), expected(p, 24), "{case}: prompt {p:?}");
+            }
+            let st = engine.stats();
+            assert!(st.draft_tokens > 0, "{case}");
+            match wrong {
+                // All but the drafts past an EOS (3 prompts stop, at most 4 drafts each).
+                0 => assert!(st.accepted_tokens + 12 >= st.draft_tokens, "{case}: {st:?}"),
+                1 => assert_eq!(st.accepted_tokens, 0, "{case}"),
+                _ => assert!(
+                    st.accepted_tokens > 0 && st.accepted_tokens < st.draft_tokens,
+                    "{case}"
+                ),
+            }
+            assert_eq!(st.blocks_used, 0, "{case}");
+        }
+    }
+}
+
+#[test]
+fn good_drafts_save_passes() {
+    let steps = |drafts: bool| {
+        let model = Fake {
+            recurrent: true,
+            drafts: (4, 1),
+            ..Fake::new(40, 4, 24, 1)
+        };
+        let mut engine = Engine::new(model, [EOS]);
+        if drafts {
+            engine.speculate(Box::new(Oracle { wrong: 0 }), 4);
+        }
+        let p = (0..1000)
+            .map(|s| prompt(s, 6))
+            .find(|p| expected(p, 24).len() == 24)
+            .unwrap();
+        let (r, log) = request(p.clone(), 24);
+        engine.add(r);
+        run(&mut engine);
+        assert_eq!(tokens(&log), expected(&p, 24));
+        engine.stats().steps
+    };
+    let (plain, drafted) = (steps(false), steps(true));
+    // One prompt pass, then 5 tokens a pass instead of 1.
+    assert!(
+        drafted * 3 < plain,
+        "{drafted} passes with drafts, {plain} without"
+    );
+}
+
+#[test]
+fn a_model_without_draft_rows_turns_speculation_off() {
+    let mut engine = Engine::new(Fake::new(32, 4, 64, 8), [EOS]);
+    assert_eq!(engine.speculate(Box::new(Oracle { wrong: 0 }), 4), 0);
+    let p = prompt(2, 5);
+    let (r, log) = request(p.clone(), 10);
+    engine.add(r);
+    run(&mut engine);
+    assert_eq!(tokens(&log), expected(&p, 10));
+    assert_eq!(engine.stats().draft_tokens, 0);
+}
+
+/// Right drafts after an even number of tokens, none after an odd one.
+#[derive(Debug)]
+struct EvenOnly;
+
+impl Drafter for EvenOnly {
+    fn draft(&self, tokens: &[u32], max: usize) -> Vec<u32> {
+        if tokens.len().is_multiple_of(2) {
+            Oracle { wrong: 0 }.draft(tokens, max)
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+#[test]
+fn mtp_drafts_change_nothing_and_feed_every_position() {
+    for (recurrent, lookup) in [(false, false), (true, false), (true, true)] {
+        for wrong in [0, 1, 3] {
+            let model = Fake {
+                recurrent,
+                drafts: (3, 2),
+                mtp: Some(wrong),
+                ..Fake::new(40, 4, 24, 4)
+            };
+            let mut engine = Engine::new(model, [EOS]);
+            let first = lookup.then(|| (Box::new(EvenOnly) as Box<dyn Drafter>, 3));
+            assert_eq!(engine.speculate_mtp(5, 0.0, first), 3);
+            let mut logs = Vec::new();
+            for p in mixed_prompts(24) {
+                let (r, log) = request(p.clone(), 24);
+                engine.add(r);
+                logs.push((p, log));
+            }
+            run(&mut engine);
+            let case = format!("recurrent {recurrent}, lookup {lookup}, wrong {wrong}");
+            for (p, log) in &logs {
+                assert_eq!(tokens(log), expected(p, 24), "{case}: prompt {p:?}");
+            }
+            let st = engine.stats();
+            assert!(st.draft_tokens > 0, "{case}");
+            match wrong {
+                // Lookup drafts are right: a wrong head still gets some accepted.
+                1 if lookup => assert!(
+                    st.accepted_tokens > 0 && st.accepted_tokens < st.draft_tokens,
+                    "{case}"
+                ),
+                0 => assert!(st.accepted_tokens + 9 >= st.draft_tokens, "{case}: {st:?}"),
+                1 => assert_eq!(st.accepted_tokens, 0, "{case}"),
+                _ => assert!(
+                    st.accepted_tokens > 0 && st.accepted_tokens < st.draft_tokens,
+                    "{case}"
+                ),
+            }
+            assert_eq!(st.blocks_used, 0, "{case}");
+        }
+    }
+}
+
+#[test]
+fn mtp_needs_a_head() {
+    let mut engine = Engine::new(
+        Fake {
+            drafts: (3, 1),
+            ..Fake::new(32, 4, 64, 8)
+        },
+        [EOS],
+    );
+    assert_eq!(engine.speculate_mtp(3, 0.0, None), 0);
 }

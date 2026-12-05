@@ -1517,7 +1517,12 @@ fn bidirectional_flash_attention_matches_reference() {
 #[test]
 fn matmul_strided_writes_column_ranges() {
     fn part(b: &Buffer) -> WeightRef<'_> {
-        WeightRef { data: b.all(), scales: None, format: WeightFormat::Bf16, bias: None }
+        WeightRef {
+            data: b.all(),
+            scales: None,
+            format: WeightFormat::Bf16,
+            bias: None,
+        }
     }
     let Some(g) = gpu() else { return };
     let k = 256;
@@ -1580,5 +1585,57 @@ fn matmul_strided_writes_column_ranges() {
                 "m {m} row {r}: {diff}"
             );
         }
+    }
+}
+
+#[test]
+fn argmax_matches_reference() {
+    let Some(g) = gpu() else { return };
+    // Rows: random (n not a multiple of 256), a tie (the first index wins), a NaN before the
+    // largest value, a peaked row (probability near 1), all NaN (index 0).
+    let n = 248_321;
+    let mut rows: Vec<Vec<f32>> = (0..2)
+        .map(|s| values(n, 40 + s).iter().map(|v| v * 8.0).collect())
+        .collect();
+    let mut tie = values(n, 42);
+    tie[1000] = 9.0;
+    tie[200_000] = 9.0;
+    rows.push(tie);
+    let mut nan = values(n, 43);
+    nan[5] = f32::NAN;
+    nan[777] = 3.0;
+    rows.push(nan);
+    let mut peak = vec![0.0f32; n];
+    peak[n - 1] = 40.0;
+    rows.push(peak);
+    rows.push(vec![f32::NAN; n]);
+    let flat: Vec<f32> = rows.concat();
+    let x = g.ctx.buffer_from(&f32_bytes(&flat)).unwrap();
+    let out = g
+        .ctx
+        .buffer((rows.len() * 8) as u64, MemoryKind::Device)
+        .unwrap();
+    let mut rec = g.ctx.record().unwrap();
+    g.k.argmax(&mut rec, x.all(), out.all(), rows.len() as u32, n as u32)
+        .unwrap();
+    rec.submit().unwrap();
+    let got = read(&g, &out, rows.len() * 2);
+    for (r, row) in rows.iter().enumerate() {
+        let (id, p) = (got[2 * r].to_bits() as usize, got[2 * r + 1]);
+        assert_eq!(id, ops::argmax(row), "row {r}");
+        if row.iter().all(|v| v.is_nan()) {
+            continue;
+        }
+        let m = row[id];
+        let sum: f64 = row
+            .iter()
+            .filter(|v| !v.is_nan())
+            .map(|&v| f64::from(v - m).exp())
+            .sum();
+        let want = (1.0 / sum) as f32;
+        assert!(
+            (p - want).abs() <= 1e-4 * want.max(1e-3),
+            "row {r}: probability {p}, want {want}"
+        );
     }
 }

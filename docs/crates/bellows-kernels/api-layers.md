@@ -164,6 +164,21 @@ pub fn gather_rows<'a>(
 
 `out[i, :] = x[idx[i], :]` for `rows` rows of `width` (picking the last row of each sequence before the LM head, for example). Errors: `idx` under `rows`, `out` under `rows * width`. `x` and the index range are not checked.
 
+## `Kernels::argmax`
+
+```rust
+pub fn argmax<'a>(
+    &'a self,
+    rec: &mut Recorder<'a>,
+    x: BufferSlice<'a>,
+    out: BufferSlice<'a>,
+    rows: u32,
+    n: u32,
+) -> Result<()>
+```
+
+Greedy pick per row of `x` (`rows` x `n` floats): `out[2r]` is the first index of the largest value and `out[2r + 1]` the f32 bits of its softmax probability (`1 / sum(exp(v - max))`). NaN values are skipped; a row with no number gives index 0 (as `bellows_core::ops::argmax`) and probability 0. The MTP head uses it to read back 8 bytes per draft instead of the logits. Errors: `n = 0`, `x` under `rows * n`, `out` under `2 * rows`. Test: `argmax_matches_reference`.
+
 ## `CONV_KERNEL`, `DELTA_HEAD_DIM`, `DELTA_SPLIT`
 
 ```rust
@@ -197,6 +212,15 @@ Causal depthwise convolution of width `CONV_KERNEL` (K = 4) followed by SiLU, ov
 
 Errors: `conv1d: stride below channels`; `x` under `(rows - 1) * stride + channels`, `w` under `channels * 4`, `info` under `rows * 3`, `out` under `rows * channels`. `state` and `positions` are not checked. Push (12 bytes): `rows, channels, stride`. Grid `[ceil(channels / 256), rows, 1]`.
 
+## `SEQ_RUN`, `NO_SNAPSHOT`
+
+```rust
+pub const SEQ_RUN: u32 = 5;
+pub const NO_SNAPSHOT: u32 = u32::MAX;
+```
+
+Words per sequence run of `conv_state` and `gated_delta` (first row, rows, state slot, first position, snapshot slot), and the snapshot slot of a run that keeps no per-row states. Snapshots let a speculative pass be rolled back to its last accepted row (`DenseModel::rewind` in bellows-model copies a snapshot slot over the sequence's slot).
+
 ## `Kernels::conv_state`
 
 ```rust
@@ -212,7 +236,7 @@ pub fn conv_state<'a>(
 ) -> Result<()>
 ```
 
-After `conv1d`: each sequence's state becomes its last `K - 1` inputs. `seqs` u32 `[n, 4]` = (first row, rows, state slot, first position). Updated in place; entries before position 0 become zero. Must be recorded after the `conv1d` that reads the old state. Error: `seqs` under `n * 4`; `x`, `state` and `stride >= channels` are not checked. Grid `[ceil(channels / 256), n, 1]`.
+After `conv1d`: each sequence's state becomes its last `K - 1` inputs. `seqs` u32 `[n, SEQ_RUN]` = (first row, rows, state slot, first position, snapshot slot). Updated in place; entries before position 0 become zero. A snapshot slot other than `NO_SNAPSHOT` (a pass with draft rows) also gets, in slot `snapshot + t`, the state as it is after row `t`, for every row but the last (written before the slot itself is updated). Must be recorded after the `conv1d` that reads the old state. Error: `seqs` under `n * SEQ_RUN`; `x`, `state` and `stride >= channels` are not checked. Grid `[ceil(channels / 256), n, 1]`.
 
 ## `DeltaShape`
 
@@ -258,12 +282,12 @@ The gated delta rule (Qwen3.5's linear attention) over each of `n` sequences' ro
 | `a_log`, `dt_bias` | f32 `[v_heads]` |
 | `norm_w` | f32 `[D]` (shared by all heads) |
 | `state` | f32 `[slots, v_heads, D, D]` (in/out) |
-| `seqs` | u32 `[n, 4]` = (first row, rows, state slot, first position); a sequence starting at position 0 starts from a zero state |
+| `seqs` | u32 `[n, SEQ_RUN]` = (first row, rows, state slot, first position, snapshot slot); a sequence starting at position 0 starts from a zero state; a snapshot slot other than `NO_SNAPSHOT` also gets the state after each row but the last, in slots `snapshot + row` of `state` |
 | `out` | f32 `[rows, v_heads, D]` |
 
 Per token and value head `h` (key head `kh = h / (v_heads / k_heads)`, or `h % k_heads` with `tiled`): q and k L2-normalised (epsilon 1e-6; q also divided by `sqrt(D)`), `beta = sigmoid(b)`, `g = -exp(a_log) * softplus(a + dt_bias)`; `S *= exp(g)`; `delta = (v - S^T k) * beta`; `S += k delta^T`; `o = S^T q`; `out = o / rms(o) * norm_w * silu(z)` (RMS with `eps`).
 
-Errors: `gated_delta: bad shape {shape:?}` unless `k_heads > 0`, `v_heads % k_heads == 0` and `channels == (2 k_heads + v_heads) * 128`; `gated_delta: offsets outside the row {shape:?}` unless `z_off + v_heads * 128`, `b_off + v_heads` and `a_off + v_heads` are all `<= pstride`; `seqs` under `n * 4`. The other seven buffers are not size-checked. Push (36 bytes): `k_heads, v_heads, channels, pstride, z_off, b_off, a_off, eps, tiled`. Grid `[v_heads, n, 1]`, 128 threads; each thread keeps one column of the 128x128 state in registers.
+Errors: `gated_delta: bad shape {shape:?}` unless `k_heads > 0`, `v_heads % k_heads == 0` and `channels == (2 k_heads + v_heads) * 128`; `gated_delta: offsets outside the row {shape:?}` unless `z_off + v_heads * 128`, `b_off + v_heads` and `a_off + v_heads` are all `<= pstride`; `seqs` under `n * SEQ_RUN`. The other seven buffers are not size-checked. Push (36 bytes): `k_heads, v_heads, channels, pstride, z_off, b_off, a_off, eps, tiled`. Grid `[v_heads, n, 1]`, 128 threads; each thread keeps one column of the 128x128 state in registers.
 
 ## `MOE_MAX_EXPERTS`, `MOE_MAX_TOP_K`
 

@@ -5,7 +5,7 @@ grand_parent: Crates
 nav_order: 4
 ---
 
-How a request goes from HTTP to the engine and back, for users who embed the server or need to reason about its behaviour. The private modules are `api` (request fields, errors), `guided` (structured output), `handlers` (the endpoints) and `output` (the per-choice text pipeline). None of their items is reachable from outside the crate. The wire formats are in the [HTTP API reference](../../server/index.md); this page does not repeat them.
+How a request goes from HTTP to the engine and back, for users who embed the server or need to reason about its behaviour. The public module `budget` holds the reasoning budget (`Budget`, `Start`, the `Limited` constraint); the private modules are `api` (request fields, errors), `guided` (structured output), `handlers` (the endpoints) and `output` (the per-choice text pipeline). None of their items is reachable from outside the crate. The wire formats are in the [HTTP API reference](../../server/index.md); this page does not repeat them.
 
 ## Request flow
 
@@ -92,6 +92,10 @@ A forcing `tool_choice` (chat) **replaces** that grammar:
 
 The grammar is enforced by `guided::Guided`, a `bellows_engine::Constraint` over a `guided::Vocab` (the bytes of every token id up to `vocab_size + 4096`, special tokens empty), built once per server. Mechanism and limits: [bellows-guide internals](../bellows-guide/internals.md#how-the-matcher-masks-logits). With a reasoning parser, the constraint waits for the `</think>` special token (when the tokenizer has one) unless the rendered prompt already ends with `</think>` (Qwen3 with thinking off).
 
+## Reasoning budget
+
+With `--reasoning-budget N`, every chat choice gets a `budget::Limited` constraint, wrapping the `Guided` one when there is one. Where the block stands at the start comes from the rendered prompt (`Start::of`: inside when its last `<think>` follows its last `</think>`); outside, the first output token decides (a `<think>` token opens it). Inside the block each token counts; at N the constraint's `forced()` returns the budget message's tokens and then `</think>`, one per step, and from there the model writes its answer. A `</think>` the model writes itself ends the count. The wrapped constraint sees every token (it waits for `</think>` as before) and rules outside the forced stretch. The same `Start::of` makes the `qwen3` parser start inside the block when the prompt opened it.
+
 ## Pooling endpoints
 
 * `/v1/embeddings` (`Task::Embed`): each input (string, list of strings, token ids, or list of token-id lists) becomes one `RequestKind::Embed` request; strings are encoded with special tokens; every input must have 1 to `max_model_len` tokens. The returned hidden state is truncated to `dimensions` (if given) and L2-normalised; `encoding_format: base64` gives little-endian f32 bytes in standard base64.
@@ -99,7 +103,7 @@ The grammar is enforced by `guided::Guided`, a `bellows_engine::Constraint` over
 
 ## Metrics and ids
 
-`/metrics` renders Prometheus text (`text/plain; version=0.0.4`) from `EngineHandle::stats()` (the snapshot after the engine's last step) with vLLM's metric names and a `model_name="<served_model_name>"` label: `vllm:num_requests_running`, `vllm:num_requests_waiting`, `vllm:gpu_cache_usage_perc` and `vllm:kv_cache_usage_perc` (both `blocks_used / blocks_total`), `vllm:prompt_tokens_total`, `vllm:generation_tokens_total`, `vllm:num_preemptions_total`, `vllm:prefix_cache_queries_total`, `vllm:prefix_cache_hits_total`, `vllm:request_success_total` (the server's own counter of finished choices / inputs / pairs, one series per `finished_reason` label, `stop` and `length`; an `n: 4` request adds 4, as vLLM v1 counts each child request), `bellows:engine_steps_total`, `bellows:kv_blocks_total`.
+`/metrics` renders Prometheus text (`text/plain; version=0.0.4`) from `EngineHandle::stats()` (the snapshot after the engine's last step) with vLLM's metric names and a `model_name="<served_model_name>"` label: `vllm:num_requests_running`, `vllm:num_requests_waiting`, `vllm:gpu_cache_usage_perc` and `vllm:kv_cache_usage_perc` (both `blocks_used / blocks_total`), `vllm:prompt_tokens_total`, `vllm:generation_tokens_total`, `vllm:num_preemptions_total`, `vllm:prefix_cache_queries_total`, `vllm:prefix_cache_hits_total`, `vllm:spec_decode_num_draft_tokens_total` and `vllm:spec_decode_num_accepted_tokens_total` (`draft_tokens`, `accepted_tokens`), `vllm:request_success_total` (the server's own counter of finished choices / inputs / pairs, one series per `finished_reason` label, `stop` and `length`; an `n: 4` request adds 4, as vLLM v1 counts each child request), `bellows:engine_steps_total`, `bellows:kv_blocks_total`.
 
 Response ids are `{prefix}-{created:x}{counter:06x}` with prefixes `chatcmpl`, `cmpl`, `embd`, `rerank`, `score`: unique per server process (creation time in hex plus a per-server counter). Tool-call ids come from the same counter (`chatcmpl-tool-{created:x}{counter:06x}`), so they are unique per server process too.
 

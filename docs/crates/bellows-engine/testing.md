@@ -32,6 +32,11 @@ No GPU, model files or network are needed: the tests drive the engine with fake 
 | `prefix_cache_can_be_off` | `with_prefix_caching(.., false)`: no hits |
 | `non_causal_models_get_whole_prompts` | an encoder gets whole prompts, never split, never cached; a prompt over the pass size is refused |
 | `recurrent_models_hold_a_state_slot_and_skip_the_prefix_cache` | distinct slots, continuing state across chunks and preemptions, no prefix hits |
+| `drafts_change_nothing_in_the_output` | speculative decoding with an oracle drafter (right, always wrong, wrong every 3rd position) on attention and recurrent fakes, 7 requests (3 ending in EOS) through 2 draft areas: outputs equal plain decoding; acceptance counts as expected; the recurrent fake checks every rewind continues its slot and fails without one |
+| `good_drafts_save_passes` | one request with always-right drafts takes under a third of the passes |
+| `a_model_without_draft_rows_turns_speculation_off` | `speculate` returns 0 when `draft_limits` is `(0, 0)` and nothing is drafted |
+| `mtp_drafts_change_nothing_and_feed_every_position` | `speculate_mtp` with a fake MTP head (right, always wrong, wrong every 3rd) on attention and recurrent fakes, and on the recurrent fake with a lookup drafter first (right drafts after an even token count): outputs equal plain decoding; the head is fed every position in order with the tokens that follow, and the rows that feed drafts back have blocks; `keep_hidden` is set on every pass |
+| `mtp_needs_a_head` | `speculate_mtp` returns 0 for a model without a head |
 | `a_lost_device_fails_everything_and_stops_the_engine` | every request fails, `fatal()` set, later `add` refused; on a handle the hook runs, the thread stops, `pending()` is 0, and a later `submit` fails without counting |
 | `the_handle_caps_pending_requests` | `max_pending: 2`: `has_room(1)` false while two are pending, true after they finish |
 | `requests_longer_than_the_pool_are_refused` | a pool of 32 tokens under `max_model_len` 64: a request that can grow to 50 tokens gets the `KV blocks` error at `add`; one of 20 runs to `Length` |

@@ -250,6 +250,8 @@ fn image_prompt_matches_transformers() {
             states: vec![0],
             rope3: (from..to).map(|p| mm.position(p)).collect(),
             embeds,
+            drafts: vec![],
+            keep_hidden: false,
         };
         model.forward(&batch).unwrap()
     };

@@ -14,8 +14,10 @@
 // `tiled` (llama.cpp's GGUF order of the value heads) h % nk.
 // conv f32 [rows, channels] = (q [nk, DK], k [nk, DK], v [nv, DV]) after conv1d; proj f32 rows
 // of `pstride` floats holding z [nv, DV], b [nv] and a [nv] at z_off, b_off, a_off;
-// state f32 [slots, nv, DK, DV]; seqs uint [n, 4] = (first row, rows, state slot, first
-// position), rows consecutive; a sequence starting at position 0 starts from S = 0.
+// state f32 [slots, nv, DK, DV]; seqs uint [n, 5] = (first row, rows, state slot, first
+// position, snapshot slot), rows consecutive; a sequence starting at position 0 starts from
+// S = 0. A snapshot slot other than ~0 (a pass with draft rows) also gets S after each row but
+// the last: after row t in slot `snapshot + t`, so a rejected draft can be rolled back.
 // out f32 [rows, nv, DV]. DK == DV == D. Grid: x = nv, y = sequences.
 #extension GL_KHR_shader_subgroup_arithmetic : require
 layout(constant_id = 0) const uint D = 128;
@@ -61,10 +63,11 @@ void main() {
     uint part = gl_LocalInvocationID.y;
     uint i0 = part * R;
     bool lead = part == 0u;
-    uint first = seqs[4 * s];
-    uint n = seqs[4 * s + 1];
-    uint slot = seqs[4 * s + 2];
-    uint p0 = seqs[4 * s + 3];
+    uint first = seqs[5 * s];
+    uint n = seqs[5 * s + 1];
+    uint slot = seqs[5 * s + 2];
+    uint p0 = seqs[5 * s + 3];
+    uint snap = seqs[5 * s + 4];
     uint kh = p.tiled != 0u ? h % p.nk : h / (p.nv / p.nk);
     uint base = (slot * p.nv + h) * D * D;
     float S[R];
@@ -112,6 +115,10 @@ void main() {
         if (lead) {
             float z = proj[pb + p.z_off + h * D + j];
             y[(r * p.nv + h) * D + j] = o * inversesqrt(ss / float(D) + p.eps) * w * (z / (1.0 + exp(-z)));
+        }
+        if (snap != ~0u && t + 1 < n) {
+            uint sb = ((snap + t) * p.nv + h) * D * D;
+            for (uint i = 0; i < R; i++) state[sb + (i0 + i) * D + j] = S[i];
         }
     }
     for (uint i = 0; i < R; i++) state[base + (i0 + i) * D + j] = S[i];

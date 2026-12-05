@@ -46,6 +46,8 @@ A model that cannot be loaded or does not fit the memory budget stops the proces
 | `vllm:prefix_cache_queries_total` | counter | Prompt tokens looked up in the prefix cache. |
 | `vllm:prefix_cache_hits_total` | counter | Prompt tokens found in the prefix cache. |
 | `vllm:request_success_total` | counter | Requests finished, counted per choice, with a `finished_reason` label (`stop` or `length`) as vLLM. |
+| `vllm:spec_decode_num_draft_tokens_total` | counter | Draft tokens proposed (speculative decoding). |
+| `vllm:spec_decode_num_accepted_tokens_total` | counter | Draft tokens accepted. |
 | `bellows:engine_steps_total` | counter | Engine steps (forward passes). |
 | `bellows:kv_blocks_total` | gauge | KV-cache blocks. |
 

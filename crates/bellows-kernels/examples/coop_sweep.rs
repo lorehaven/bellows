@@ -84,7 +84,12 @@ fn main() {
                         .replace("matvec_fp8", "mv")
                 })
                 .unwrap_or_default();
-            let _ = write!(line, "  m{m}:{:>6.0}us {:>4.0}GB/s {name:<5}", t * 1e6, f64::from(n) * f64::from(kk) / t / 1e9);
+            let _ = write!(
+                line,
+                "  m{m}:{:>6.0}us {:>4.0}GB/s {name:<5}",
+                t * 1e6,
+                f64::from(n) * f64::from(kk) / t / 1e9
+            );
         }
         println!("{line}");
     }

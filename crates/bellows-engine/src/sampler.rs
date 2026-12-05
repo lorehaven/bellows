@@ -44,7 +44,7 @@ impl SamplingParams {
         }
     }
 
-    fn has_penalties(&self) -> bool {
+    pub(crate) fn has_penalties(&self) -> bool {
         (self.repetition_penalty - 1.0).abs() > f32::EPSILON
             || self.presence_penalty != 0.0
             || self.frequency_penalty != 0.0

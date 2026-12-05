@@ -21,6 +21,9 @@ pub struct ModelOptions {
     pub vision: bool,
     pub reserve_bytes: u64,
     pub fp8_activations: bool,
+    pub draft_rows: u32,
+    pub draft_seqs: u32,
+    pub mtp: bool,
 }
 ```
 
@@ -36,6 +39,9 @@ pub struct ModelOptions {
 | `vision` | `true` | Load the vision tower when the checkpoint has one (images in prompts). | | `--limit-mm-per-prompt` (`image=0` turns it off) |
 | `reserve_bytes` | `1 << 30` (1 GiB) | Device memory left free for other processes (the desktop, other models), where the driver reports what they hold (`VK_EXT_memory_budget`). Ignored when the driver has no live budget. | | `--gpu-memory-reserve` (GiB, default 1) |
 | `fp8_activations` | `true` | FP8 weights scaled per output channel or per tensor: quantize the activations to e4m3 row by row and multiply on the float8 matrix units, on devices that have them (RDNA4), as vLLM does for FP8-dynamic checkpoints. Off (or no float8 matrices, or no such weights): those weights go through the f16 GEMM with unquantized activations. `BELLOWS_FP8_ACT=0` in the environment turns it off whatever this says. See [Memory](memory.md#workspace) for the scratch it takes. | | none (`serve` sets `true`; `BELLOWS_FP8_ACT=0`) |
+| `draft_rows` | 0 | Speculative decoding: draft rows one sequence may add to a pass. Raises the logits rows of a pass by `draft_rows * min(draft_seqs, max_seqs)`; recurrent models keep a state snapshot per draft row of each drafting sequence (see [Memory](memory.md#recurrent-state)). | | `num_speculative_tokens` of `--speculative-config` |
+| `draft_seqs` | 0 | Sequences per pass that may have draft rows (draft areas). | | `max_draft_seqs` of `--speculative-config` (default 1 for recurrent models, else 4) |
+| `mtp` | `false` | Load the checkpoint's multi-token-prediction head (`mtp.*`, GGUF `blk.<n>.nextn.*` and the block's layer) when it has one, for [`mtp_draft`](api-dense.md#densemodelmtp_draft): its projection, norms and one full attention layer (with a KV cache like the other attention layers', so the KV blocks shrink a little). Without a head in the checkpoint nothing is loaded ([`has_mtp`](api-dense.md#densemodelhas_mtp) says which). | mixture-of-experts models: `Unsupported` | `"method": "mtp"` of `--speculative-config` |
 
 `DenseModel::load` refuses zero `block_size`, `max_batch_tokens`, `max_seqs` or `max_model_len` with `Error::Format("bad options {options:?}")`. `EncoderModel::load` does not check them. The flag column is the mapping in `crates/bellows/src/main.rs` (`serve`); `bench`, `embed` and `generate` set fewer fields (for example `generate` uses `max_seqs: 1`). How the fields turn into allocations is in [Memory](memory.md).
 

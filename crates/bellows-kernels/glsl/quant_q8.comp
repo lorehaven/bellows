@@ -1,0 +1,33 @@
+#version 450
+// x f32 [rows, k] to int8 blocks of 32 (llama.cpp's Q8_1 without the sum): q [rows, k / 4]
+// packed 4 per word (k = 4i + b at bits 8b), d [rows, k / 32] with x ~= d * q, d = max|x| / 127.
+// One thread per block. k % 32 == 0.
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer X { vec4 x[]; };
+layout(std430, binding = 1) writeonly buffer Q { uvec4 q[]; };
+layout(std430, binding = 2) writeonly buffer D { float d[]; };
+layout(push_constant) uniform P { uint rows; uint k; } p;
+
+void main() {
+    uint b = gl_GlobalInvocationID.x;
+    uint blocks = p.rows * (p.k / 32u);
+    if (b >= blocks) return;
+    vec4 v[8];
+    float amax = 0.0;
+    for (uint i = 0u; i < 8u; i++) {
+        v[i] = x[8u * b + i];
+        vec4 a = abs(v[i]);
+        amax = max(amax, max(max(a.x, a.y), max(a.z, a.w)));
+    }
+    float scale = amax / 127.0;
+    float inv = amax > 0.0 ? 127.0 / amax : 0.0;
+    uint w[8];
+    for (uint i = 0u; i < 8u; i++) {
+        ivec4 r = clamp(ivec4(roundEven(v[i] * inv)), -127, 127);
+        uvec4 u = uvec4(r) & 0xffu;
+        w[i] = u.x | (u.y << 8) | (u.z << 16) | (u.w << 24);
+    }
+    q[2u * b] = uvec4(w[0], w[1], w[2], w[3]);
+    q[2u * b + 1u] = uvec4(w[4], w[5], w[6], w[7]);
+    d[b] = scale;
+}

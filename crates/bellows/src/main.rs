@@ -25,6 +25,7 @@ use bellows_engine::{
 use bellows_model::config::ModelConfig;
 use bellows_model::cpu::{CpuEncoder, CpuModel, CpuOptions};
 use bellows_model::dense::{DenseModel, KvFormat, ModelOptions};
+use bellows_server::budget::Budget;
 use bellows_server::{GenerationDefaults, Server, ServerOptions, Task};
 use bellows_tokenizer::Tokenizer;
 use bellows_vk::{Context, ContextOptions, Priority};
@@ -187,6 +188,12 @@ struct ServeArgs {
     /// qwen3, `deepseek_r1`: `<think>` goes to `reasoning_content`
     #[arg(long)]
     reasoning_parser: Option<String>,
+    /// Tokens of reasoning before `</think>` is written for the model (llama-server's flag): -1 no limit, 0 none
+    #[arg(long)]
+    reasoning_budget: Option<i64>,
+    /// Written before `</think>` when the reasoning budget runs out (default: nothing)
+    #[arg(long)]
+    reasoning_budget_message: Option<String>,
     /// Vulkan device index, vLLM's `auto`/`cuda`/`rocm`/`gpu` for the default GPU, or `cpu`
     #[arg(long)]
     device: Option<String>,
@@ -203,6 +210,12 @@ struct ServeArgs {
     /// Images per prompt: `{"image": N}` or `image=N`; 0 skips loading the vision encoder
     #[arg(long)]
     limit_mm_per_prompt: Option<String>,
+    /// Speculative decoding, vLLM's JSON: `{"method": "ngram", "num_speculative_tokens": 4,
+    /// "prompt_lookup_max": 4, "prompt_lookup_min": 2}` (prompt lookup) or `{"method": "mtp"}`
+    /// (the model's MTP head, 3 drafts, after prompt lookup; also `draft_p_min`,
+    /// `num_lookup_tokens`), and `max_draft_seqs` (sequences per pass that draft)
+    #[arg(long)]
+    speculative_config: Option<String>,
     /// Reuse the KV blocks of shared prompt prefixes (on by default, as in vLLM)
     #[arg(long)]
     enable_prefix_caching: bool,
@@ -958,6 +971,11 @@ fn serve(a: &ServeArgs) -> Result<(), BoxError> {
         // The vision tower runs on the GPU only: prompts with images are refused.
         max_images = Some(0);
     }
+    let recurrent = config
+        .layer_kinds
+        .contains(&bellows_model::config::LayerKind::Linear);
+    let speculation = speculation(a.speculative_config.as_deref(), recurrent, a.max_num_seqs)?
+        .filter(|_| task == Task::Generate);
     let options = ModelOptions {
         max_model_len,
         max_batch_tokens: if task == Task::Embed {
@@ -973,6 +991,15 @@ fn serve(a: &ServeArgs) -> Result<(), BoxError> {
         vision: max_images != Some(0),
         reserve_bytes: reserve_bytes(a)?,
         fp8_activations: true,
+        draft_rows: speculation.map_or(0, |s| {
+            if s.ngram.is_some() {
+                s.tokens.max(s.lookup_tokens)
+            } else {
+                s.tokens
+            }
+        }),
+        draft_seqs: speculation.map_or(0, |s| s.seqs),
+        mtp: speculation.is_some_and(|s| s.mtp),
     };
     let loaded = load(
         serve_device(a)?,
@@ -1008,7 +1035,53 @@ fn serve(a: &ServeArgs) -> Result<(), BoxError> {
         );
     }
     let caching = !a.no_enable_prefix_caching;
-    let engine = with_model!(loaded.model, m => EngineHandle::spawn_with(Engine::with_prefix_caching(m, loaded.eos.clone(), caching), serve_handle(a)));
+    let engine = with_model!(loaded.model, m => {
+        let mut engine = Engine::with_prefix_caching(m, loaded.eos.clone(), caching);
+        match speculation {
+            Some(Speculation { mtp: false, ngram: Some(ngram), tokens, seqs, .. }) => {
+                match engine.speculate(Box::new(ngram), tokens as usize) {
+                    0 => eprintln!("bellows: --speculative-config ignored: this model takes no draft rows (CPU)"),
+                    n => eprintln!(
+                        "bellows: speculative decoding: ngram, {n} draft tokens, lookup {}..={} tokens, {seqs} sequences per pass",
+                        ngram.min, ngram.max
+                    ),
+                }
+            }
+            Some(Speculation { mtp: true, ngram, tokens, seqs, p_min, lookup_tokens }) => {
+                let lookup = ngram.map(|n| (Box::new(n) as Box<dyn bellows_engine::Drafter>, lookup_tokens as usize));
+                match engine.speculate_mtp(tokens as usize, p_min, lookup) {
+                    0 => return Err("--speculative-config mtp: the model has no multi-token-prediction head (or runs on the CPU)".into()),
+                    n => eprintln!(
+                        "bellows: speculative decoding: the model's MTP head{}, up to {n} draft tokens (each at least {p_min} likely), {seqs} sequences per pass",
+                        ngram.map_or(String::new(), |g| format!(" after prompt lookup ({}..={} tokens, up to {lookup_tokens} drafts)", g.min, g.max))
+                    ),
+                }
+            }
+            Some(Speculation { mtp: false, ngram: None, .. }) | None => {}
+        }
+        EngineHandle::spawn_with(engine, serve_handle(a))
+    });
+    let reasoning_budget = match a.reasoning_budget {
+        None | Some(-1) => None,
+        Some(n) if n < -1 => {
+            return Err(
+                format!("--reasoning-budget {n}: -1 (no limit), 0 or a token count").into(),
+            );
+        }
+        Some(n) => {
+            let message = a
+                .reasoning_budget_message
+                .as_deref()
+                .unwrap_or(Budget::NO_MESSAGE);
+            let b = Budget::new(n as usize, message, &loaded.tokenizer);
+            if b.is_none() {
+                eprintln!(
+                    "bellows: --reasoning-budget ignored: the tokenizer has no </think> token"
+                );
+            }
+            b
+        }
+    };
     let options = ServerOptions {
         served_model_name: a.served_model_name.clone().unwrap_or_else(|| model.clone()),
         root: display_root(&model, &loaded.dir),
@@ -1019,6 +1092,7 @@ fn serve(a: &ServeArgs) -> Result<(), BoxError> {
         eos: loaded.eos.clone(),
         vision: vision_config,
         max_images,
+        reasoning_budget,
     };
     let server = Arc::new(Server::new(
         engine,
@@ -1063,6 +1137,9 @@ fn serve_encoder(a: &ServeArgs, model: &str, dir: &std::path::Path) -> Result<()
         vision: false,
         reserve_bytes: reserve_bytes(a)?,
         fp8_activations: true,
+        draft_rows: 0,
+        draft_seqs: 0,
+        mtp: false,
     };
     let started = Instant::now();
     let tokenizer = load_tokenizer(dir)?;
@@ -1115,6 +1192,7 @@ fn serve_encoder(a: &ServeArgs, model: &str, dir: &std::path::Path) -> Result<()
         eos: Vec::new(),
         vision: None,
         max_images: None,
+        reasoning_budget: None,
     };
     let server = Arc::new(Server::new(
         engine,
@@ -1173,6 +1251,118 @@ fn display_root(model: &str, dir: &Path) -> String {
     }
 }
 
+/// `--speculative-config`, resolved.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Speculation {
+    /// Draft tokens per sequence and pass.
+    tokens: u32,
+    /// Sequences per pass that draft.
+    seqs: u32,
+    /// Drafts from the model's MTP head (else prompt lookup).
+    mtp: bool,
+    /// Prompt lookup: the drafter for `ngram`; with `mtp`, tried first when the config gives
+    /// `prompt_lookup_min` or `prompt_lookup_max`.
+    ngram: Option<bellows_engine::Ngram>,
+    /// MTP: drafts stop at a pick less likely than this (`draft_p_min`).
+    p_min: f32,
+    /// MTP: most drafts of a lookup hit (`num_lookup_tokens`).
+    lookup_tokens: u32,
+}
+
+/// MTP drafts stop at a pick less likely than this, unless `draft_p_min` says otherwise.
+const DRAFT_P_MIN: f32 = 0.5;
+/// MTP: a prompt-lookup hit drafts up to this many instead (`num_lookup_tokens`; 0: no lookup).
+const LOOKUP_TOKENS: u32 = 6;
+
+/// vLLM's `--speculative-config` JSON: methods `ngram` (prompt lookup) and `mtp` (the model's
+/// multi-token-prediction head; `qwen3_next_mtp` and `qwen3_5_mtp` are taken as names of it).
+///
+/// `ngram` defaults: 4 draft tokens (a 5-row pass costs about 1.5 times a 1-row pass on the
+/// 27B), lookup of 2 to 4 tokens (a missing bound follows the other).
+///
+/// `mtp` defaults (measured on the 27B on lorien): 3 head drafts, each at least
+/// `draft_p_min` 0.5 likely (each costs a head pass); prompt lookup first, matching 5 to 10
+/// tokens (shorter matches misfire on new text) and drafting up to `num_lookup_tokens` 6.
+///
+/// Both: drafts for 1 sequence per pass on models with recurrent state (each drafting
+/// sequence keeps a state snapshot per draft row), else for 4.
+fn speculation(
+    arg: Option<&str>,
+    recurrent: bool,
+    max_seqs: u32,
+) -> Result<Option<Speculation>, BoxError> {
+    let Some(arg) = arg.map(str::trim).filter(|a| !a.is_empty()) else {
+        return Ok(None);
+    };
+    let bad = |why: &str| -> BoxError { format!("--speculative-config {arg}: {why}").into() };
+    let v = quench_serde::json::parse(arg).map_err(|_| bad("not JSON"))?;
+    let obj = v.as_object().ok_or_else(|| bad("expected a JSON object"))?;
+    let num = |k: &str| -> Result<Option<u32>, BoxError> {
+        match obj.get(k) {
+            None => Ok(None),
+            Some(n) if n.is_null() => Ok(None),
+            Some(n) => n
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .map(Some)
+                .ok_or_else(|| bad(&format!("{k} must be a whole number"))),
+        }
+    };
+    let mtp = match obj.get("method").and_then(|m| m.as_str()) {
+        Some("ngram") => false,
+        Some("mtp" | "qwen3_next_mtp" | "qwen3_5_mtp") => true,
+        Some(m) => return Err(bad(&format!("method {m} is not supported (ngram or mtp)"))),
+        None => return Err(bad("no method (ngram or mtp)")),
+    };
+    let tokens = num("num_speculative_tokens")?.unwrap_or(if mtp { 3 } else { 4 });
+    if tokens == 0 || tokens > 16 {
+        return Err(bad("num_speculative_tokens must be 1 to 16"));
+    }
+    let lookup_tokens = if mtp {
+        num("num_lookup_tokens")?.unwrap_or(LOOKUP_TOKENS)
+    } else {
+        tokens
+    };
+    if lookup_tokens > 16 {
+        return Err(bad("num_lookup_tokens must be 0 to 16"));
+    }
+    let (low, high) = if mtp { (5, 10) } else { (2, 4) };
+    let (min, max) = match (num("prompt_lookup_min")?, num("prompt_lookup_max")?) {
+        (None, None) => (low, high),
+        (Some(min), None) => (min, min.max(high)),
+        (None, Some(max)) => (max.min(low), max),
+        (Some(min), Some(max)) => (min, max),
+    };
+    if min == 0 || min > max {
+        return Err(bad("prompt_lookup_min must be 1 to prompt_lookup_max"));
+    }
+    let p_min = match obj.get("draft_p_min") {
+        None => DRAFT_P_MIN,
+        Some(v) if v.is_null() => DRAFT_P_MIN,
+        Some(v) => match v.as_f64() {
+            Some(p) if (0.0..=1.0).contains(&p) => p as f32,
+            _ => return Err(bad("draft_p_min must be a number from 0 to 1")),
+        },
+    };
+    let seqs = num("max_draft_seqs")?
+        .unwrap_or(if recurrent { 1 } else { 4 })
+        .min(max_seqs);
+    if seqs == 0 {
+        return Err(bad("max_draft_seqs must be at least 1"));
+    }
+    Ok(Some(Speculation {
+        tokens,
+        seqs,
+        p_min,
+        lookup_tokens,
+        mtp,
+        ngram: (lookup_tokens > 0).then_some(bellows_engine::Ngram {
+            min: min as usize,
+            max: max as usize,
+        }),
+    }))
+}
+
 /// Images allowed per prompt from `--limit-mm-per-prompt`: vLLM's JSON (`{"image": 4}`) or the
 /// older `image=4`. None when not given (no limit); 0 turns the vision encoder off.
 fn image_limit(arg: Option<&str>) -> Result<Option<usize>, BoxError> {
@@ -1201,7 +1391,70 @@ fn image_limit(arg: Option<&str>) -> Result<Option<usize>, BoxError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{bind_count, image_limit};
+    use super::{bind_count, image_limit, speculation};
+
+    #[test]
+    fn speculative_config_forms() {
+        let s = |a: &str, rec: bool| speculation(Some(a), rec, 8);
+        let full = s(r#"{"method": "ngram", "num_speculative_tokens": 3, "prompt_lookup_max": 5, "prompt_lookup_min": 1}"#, false)
+            .unwrap()
+            .unwrap();
+        let lookup = |s: &super::Speculation| s.ngram.map(|n| (n.min, n.max)).unwrap();
+        assert_eq!((full.tokens, lookup(&full), full.seqs), (3, (1, 5), 4));
+        let plain = s(r#"{"method": "ngram"}"#, true).unwrap().unwrap();
+        assert_eq!((plain.tokens, lookup(&plain), plain.seqs), (4, (2, 4), 1));
+        let one = s(
+            r#"{"method": "ngram", "prompt_lookup_max": 1, "max_draft_seqs": 20}"#,
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!((lookup(&one), one.seqs), ((1, 1), 8));
+        let mtp = s(r#"{"method": "mtp"}"#, true).unwrap().unwrap();
+        assert_eq!(
+            (
+                mtp.tokens,
+                mtp.mtp,
+                lookup(&mtp),
+                mtp.lookup_tokens,
+                mtp.p_min,
+                mtp.seqs
+            ),
+            (3, true, (5, 10), 6, 0.5, 1)
+        );
+        let tuned = s(r#"{"method": "mtp", "num_speculative_tokens": 4, "prompt_lookup_max": 4, "draft_p_min": 0, "num_lookup_tokens": 8}"#, true).unwrap().unwrap();
+        assert_eq!(
+            (
+                tuned.tokens,
+                lookup(&tuned),
+                tuned.p_min,
+                tuned.lookup_tokens
+            ),
+            (4, (4, 4), 0.0, 8)
+        );
+        let named = s(
+            r#"{"method": "qwen3_5_mtp", "num_speculative_tokens": 2, "num_lookup_tokens": 0}"#,
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            (named.tokens, named.mtp, named.ngram.is_none()),
+            (2, true, true)
+        );
+        assert!(s(r#"{"method": "mtp", "draft_p_min": 1.5}"#, true).is_err());
+        assert!(speculation(None, false, 8).unwrap().is_none());
+        for bad in [
+            r#"{"method": "eagle"}"#,
+            r#"{"num_speculative_tokens": 3}"#,
+            r#"{"method": "ngram", "num_speculative_tokens": 0}"#,
+            r#"{"method": "ngram", "prompt_lookup_min": 5, "prompt_lookup_max": 2}"#,
+            r#"{"method": "ngram", "num_speculative_tokens": -1}"#,
+            "ngram",
+        ] {
+            assert!(s(bad, false).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn omp_bind_lists_give_a_thread_count() {

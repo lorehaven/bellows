@@ -180,6 +180,9 @@ pub struct Generation {
     pub guide: Option<std::sync::Arc<bellows_guide::Grammar>>,
     /// Guided output starts after this token (the end of a reasoning block).
     pub guide_after: Option<u32>,
+    /// Where the reasoning block stands at the end of the prompt, when the server caps
+    /// reasoning (`--reasoning-budget`, chat only).
+    pub thinking: Option<crate::budget::Start>,
 }
 
 /// vLLM's default `--max-logprobs`.
@@ -315,6 +318,7 @@ impl Generation {
             logprobs,
             guide,
             guide_after: None,
+            thinking: None,
         })
     }
 }

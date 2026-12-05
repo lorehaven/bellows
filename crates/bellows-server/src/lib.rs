@@ -16,6 +16,7 @@
 //! turn engine events into responses on tokio.
 
 mod api;
+pub mod budget;
 mod guided;
 mod handlers;
 mod output;
@@ -60,6 +61,8 @@ pub struct ServerOptions {
     pub vision: Option<bellows_model::vision::VisionConfig>,
     /// Most images in one request (`--limit-mm-per-prompt`); None for no limit.
     pub max_images: Option<usize>,
+    /// `--reasoning-budget`: reasoning closed for the model after this many tokens (chat).
+    pub reasoning_budget: Option<budget::Budget>,
 }
 
 /// Sampling defaults from `generation_config.json` (vLLM's `--generation-config auto`).
