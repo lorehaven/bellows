@@ -8,7 +8,7 @@ permalink: /crates/bellows-tokenizer/
 
 `bellows-tokenizer` (crate `bellows_tokenizer`) turns text into token ids and back for the models Bellows runs. It reads Hugging Face `tokenizer.json` files and the `tokenizer.ggml.*` vocabulary of GGUF files, and replaces the Rust `tokenizers` crate (and its regex and Unicode dependencies) with a small hand-written implementation of the parts these models use.
 
-* Version: `0.3.0`. Edition 2024. `rust-version = "1.90"`. License MIT. No features. `unsafe_code = "forbid"` (workspace lint).
+* Version: `0.4.0`. Edition 2024. `rust-version = "1.90"`. License MIT. No features. `unsafe_code = "forbid"` (workspace lint).
 * Models: byte-level BPE (Qwen2/2.5/3/3.5, Llama 3), SentencePiece-style BPE with byte fallback (Llama 2, Mistral, Bielik), Unigram (XLM-RoBERTa: bge-reranker, multilingual-e5).
 * Pre-tokenizer split patterns are matched by hand, not by a regex engine: exactly three patterns are recognised (Qwen2/3, Qwen3.5, Llama 3). See [Formats](formats.md).
 * Added/special tokens are matched whole before BPE; `TemplateProcessing` post-processors (single and pair templates) are applied on request.

@@ -782,6 +782,15 @@ impl GgufTwin {
         self.twin.expected.insert(hf.to_string(), held_hf);
     }
 
+    /// A 1-D GGUF tensor `[k]` that HF stores as one row `[1, k]` (the shared expert's gate).
+    fn row(&mut self, hf: &str, gg: &str, k: usize) {
+        let values = self.values(k, k, false);
+        self.tensors
+            .push((gg.to_string(), 0, vec![k as u64], f32_bytes(&values)));
+        self.twin.put(hf, "F32", &[1, k], f32_bytes(&values));
+        self.twin.expected.insert(hf.to_string(), values);
+    }
+
     /// A stacked expert tensor `[experts, n, k]` (`gg`), one HF tensor per expert: `hf(e)`.
     fn experts(
         &mut self,
@@ -848,8 +857,10 @@ fn check_gguf_twin(
         )
     );
     assert_eq!(
-        g.moe.map(|m| (m.experts, m.top_k, m.intermediate)),
-        t.moe.map(|m| (m.experts, m.top_k, m.intermediate))
+        g.moe
+            .map(|m| (m.experts, m.top_k, m.intermediate, m.shared_intermediate)),
+        t.moe
+            .map(|m| (m.experts, m.top_k, m.intermediate, m.shared_intermediate))
     );
     assert_eq!(g.eos_tokens, [0]);
 
@@ -987,6 +998,8 @@ fn gguf_file_matches_its_safetensors_twin() {
 const EXPERTS: usize = 8;
 const TOP_K: usize = 2;
 const MOE_INTER: usize = 128;
+/// The shared expert's width: different from `MOE_INTER` and `INTER`, so mixing them up fails.
+const SHARED_INTER: usize = 96;
 
 /// A `qwen3_moe` checkpoint: every layer sparse, its experts in `formats[layer]` (gate/up,
 /// down); attention and the router in bf16.
@@ -1136,8 +1149,9 @@ fn moe_experts_in_every_format_match_the_reference() {
 }
 
 /// A `qwen3moe` GGUF with stacked experts (`ffn_*_exps`, `Q8_0` gate/up, F16 down, BF16 in the
-/// second layer) and its safetensors twin: each expert read from the stack equals the twin's,
-/// and the GPU's GGUF expert kernels match the reference.
+/// second layer) and a shared expert (`ffn_*_shexp`, `Q8_0`/F16, its gate a 1-D F32
+/// `ffn_gate_inp_shexp`), and its safetensors twin: each expert read from the stack equals the
+/// twin's, and the GPU's GGUF expert kernels match the reference.
 #[test]
 #[allow(clippy::too_many_lines)]
 fn moe_gguf_experts_match_their_twin() {
@@ -1245,6 +1259,25 @@ fn moe_gguf_experts_match_their_twin() {
                 ty,
             );
         }
+        for (proj, file, n, k, ty) in [
+            ("gate_proj", "ffn_gate_shexp", SHARED_INTER, HIDDEN, 8),
+            ("up_proj", "ffn_up_shexp", SHARED_INTER, HIDDEN, 8),
+            ("down_proj", "ffn_down_shexp", HIDDEN, SHARED_INTER, 1),
+        ] {
+            g.plain(
+                &h(&format!("mlp.shared_expert.{proj}.weight")),
+                &b(&format!("{file}.weight")),
+                n,
+                k,
+                ty,
+                0,
+            );
+        }
+        g.row(
+            &h("mlp.shared_expert_gate.weight"),
+            &b("ffn_gate_inp_shexp.weight"),
+            HIDDEN,
+        );
     }
     let config = format!(
         r#"{{"architectures": ["Qwen3MoeForCausalLM"], "model_type": "qwen3_moe", "hidden_size": {HIDDEN}, "intermediate_size": {INTER},
@@ -1252,12 +1285,13 @@ fn moe_gguf_experts_match_their_twin() {
             "head_dim": {HEAD_DIM}, "vocab_size": {VOCAB}, "rope_theta": 10000, "rms_norm_eps": 1e-6,
             "max_position_embeddings": 4096, "tie_word_embeddings": false, "eos_token_id": 0,
             "num_experts": {EXPERTS}, "num_experts_per_tok": {TOP_K}, "moe_intermediate_size": {MOE_INTER},
-            "norm_topk_prob": true}}"#
+            "norm_topk_prob": true, "shared_expert_intermediate_size": {SHARED_INTER}}}"#
     );
     let extra = [
         ("expert_count", EXPERTS as u32),
         ("expert_used_count", TOP_K as u32),
         ("expert_feed_forward_length", MOE_INTER as u32),
+        ("expert_shared_feed_forward_length", SHARED_INTER as u32),
     ];
     let (path, twin, expected) = g.write("tiny_moe_gguf", "qwen3moe", layers, &extra, &config);
     // F32/F16 weights become bf16 on the GPU, as in the llama GGUF test.
@@ -1515,4 +1549,225 @@ fn tiled_value_heads_are_a_permutation() {
             }
         }
     }
+}
+
+/// A safetensors file's tensors: (name, dtype, shape, bytes), in file order.
+type StTensor = (String, String, Vec<usize>, Vec<u8>);
+
+fn read_st(dir: &std::path::Path) -> Vec<StTensor> {
+    let file = std::fs::read(dir.join("model.safetensors")).unwrap();
+    let n = u64::from_le_bytes(file[..8].try_into().unwrap()) as usize;
+    let header = quench_serde::json::parse(std::str::from_utf8(&file[8..8 + n]).unwrap()).unwrap();
+    let data = &file[8 + n..];
+    let mut out: Vec<(usize, StTensor)> = header
+        .as_object()
+        .unwrap()
+        .iter()
+        .filter(|(k, _)| *k != "__metadata__")
+        .map(|(k, v)| {
+            let off: Vec<usize> = v["data_offsets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|x| x.as_u64().unwrap() as usize)
+                .collect();
+            let shape = v["shape"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|x| x.as_u64().unwrap() as usize)
+                .collect();
+            (
+                off[0],
+                (
+                    k.clone(),
+                    v["dtype"].as_str().unwrap().to_string(),
+                    shape,
+                    data[off[0]..off[1]].to_vec(),
+                ),
+            )
+        })
+        .collect();
+    out.sort_by_key(|(o, _)| *o);
+    out.into_iter().map(|(_, t)| t).collect()
+}
+
+fn write_st(dir: &std::path::Path, tensors: &[StTensor]) {
+    let mut header = quench_serde::Map::new();
+    let mut data = Vec::new();
+    for (name, dtype, shape, bytes) in tensors {
+        let start = data.len();
+        data.extend_from_slice(bytes);
+        header.insert(
+            name.clone(),
+            quench_serde::json!({"dtype": dtype.as_str(), "shape": shape.clone(), "data_offsets": [start, data.len()]}),
+        );
+    }
+    let mut text = quench_serde::json::to_string(&quench_serde::Value::Object(header));
+    while !text.len().is_multiple_of(8) {
+        text.push(' ');
+    }
+    let mut file = (text.len() as u64).to_le_bytes().to_vec();
+    file.extend_from_slice(text.as_bytes());
+    file.extend_from_slice(&data);
+    std::fs::write(dir.join("model.safetensors"), file).unwrap();
+}
+
+/// A config key bellows does not implement is refused by name, not ignored.
+#[test]
+fn unknown_config_keys_are_refused() {
+    let spec = Spec {
+        model_type: "qwen3",
+        layers: 1,
+        formats: vec![[Format::Bf16; 4]],
+        extra: r#", "first_k_dense_replace": 1, "hidden_act": "gelu""#,
+    };
+    let (dir, _) = build("tiny_unknown_key", &spec);
+    let c = bellows_model::config::ModelConfig::from_dir(&dir).unwrap();
+    let e = c.check_dense().unwrap_err().to_string();
+    assert!(
+        e.contains("config key first_k_dense_replace (not implemented)")
+            && e.contains("config hidden_act = \"gelu\""),
+        "{e}"
+    );
+    // A family bellows does not know names the known ones.
+    let spec = Spec {
+        model_type: "qwen3_next",
+        extra: "",
+        ..spec
+    };
+    let (dir, _) = build("tiny_unknown_family", &spec);
+    let e = bellows_model::config::ModelConfig::from_dir(&dir)
+        .unwrap()
+        .check_dense()
+        .unwrap_err()
+        .to_string();
+    assert!(
+        e.contains("qwen3_next") && e.contains("known families: llama"),
+        "{e}"
+    );
+}
+
+/// GGUF: a metadata key bellows does not know (`expert_group_count`), and a tensor nothing
+/// maps (gpt-oss attention sinks), are refused by name.
+#[test]
+fn unknown_gguf_keys_and_tensors_are_refused() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    let path = dir.join("tiny_unknown_meta.gguf");
+    std::fs::write(
+        &path,
+        gguf_bytes("qwen3", 1, &[("expert_group_count", 8)], &[]),
+    )
+    .unwrap();
+    let e = bellows_model::config::ModelConfig::from_dir(&path)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        e.contains("qwen3.expert_group_count (not implemented)"),
+        "{e}"
+    );
+    let path = dir.join("tiny_unknown_tensor.gguf");
+    let (bytes, _) = gguf_encode(0, &vec![0.5; HIDDEN * 4]);
+    let tensors: Vec<GgufTensor> = (0..2)
+        .map(|l| {
+            (
+                format!("blk.{l}.attn_sinks.weight"),
+                0,
+                vec![HIDDEN as u64, 4],
+                bytes.clone(),
+            )
+        })
+        .collect();
+    std::fs::write(&path, gguf_bytes("qwen3", 2, &[], &tensors)).unwrap();
+    let e = Checkpoint::open(&path).unwrap_err().to_string();
+    assert!(
+        e.contains("tensors bellows does not use: blk.N.attn_sinks.weight"),
+        "{e}"
+    );
+}
+
+/// A checkpoint tensor the loader did not read (here a shared expert next to a dense MLP) makes
+/// the load fail, naming it once for all layers.
+#[test]
+fn unread_tensors_are_refused() {
+    let Some(ctx) = gpu() else { return };
+    let spec = Spec {
+        model_type: "qwen3",
+        layers: 2,
+        formats: vec![[Format::Bf16; 4]; 2],
+        extra: "",
+    };
+    let (dir, _) = build("tiny_unread", &spec);
+    assert!(DenseModel::load(&ctx, &dir, options(64, 64)).is_ok());
+    let mut tensors = read_st(&dir);
+    for l in 0..2 {
+        tensors.push((
+            format!("model.layers.{l}.mlp.shared_expert.up_proj.weight"),
+            "BF16".into(),
+            vec![4, HIDDEN],
+            vec![0; 8 * HIDDEN],
+        ));
+    }
+    write_st(&dir, &tensors);
+    let e = DenseModel::load(&ctx, &dir, options(64, 64))
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(
+        e.contains("tensors bellows does not use: model.layers.N.mlp.shared_expert.up_proj.weight"),
+        "{e}"
+    );
+}
+
+/// Experts stored fused (transformers 5: `experts.gate_up_proj [E, 2I, H]`, gate rows first;
+/// `experts.down_proj [E, H, I]`) read as the same per-expert tensors as the unfused file.
+#[test]
+fn fused_experts_read_as_per_expert_tensors() {
+    let (dir, _) = build_moe("tiny_moe_unfused", &[[Format::Bf16, Format::Bf16]; 2]);
+    let fused_dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("tiny_moe_fused");
+    let _ = std::fs::remove_dir_all(&fused_dir);
+    std::fs::create_dir_all(&fused_dir).unwrap();
+    std::fs::copy(dir.join("config.json"), fused_dir.join("config.json")).unwrap();
+    let tensors = read_st(&dir);
+    let get = |n: &str| tensors.iter().find(|t| t.0 == n).unwrap().3.clone();
+    let mut fused: Vec<StTensor> = tensors
+        .iter()
+        .filter(|t| !t.0.contains(".experts."))
+        .cloned()
+        .collect();
+    for l in 0..2 {
+        let p = format!("model.layers.{l}.mlp.experts.");
+        let (mut gate_up, mut down) = (Vec::new(), Vec::new());
+        for e in 0..EXPERTS {
+            gate_up.extend(get(&format!("{p}{e}.gate_proj.weight")));
+            gate_up.extend(get(&format!("{p}{e}.up_proj.weight")));
+            down.extend(get(&format!("{p}{e}.down_proj.weight")));
+        }
+        fused.push((
+            format!("{p}gate_up_proj"),
+            "BF16".into(),
+            vec![EXPERTS, 2 * MOE_INTER, HIDDEN],
+            gate_up,
+        ));
+        fused.push((
+            format!("{p}down_proj"),
+            "BF16".into(),
+            vec![EXPERTS, HIDDEN, MOE_INTER],
+            down,
+        ));
+    }
+    write_st(&fused_dir, &fused);
+    let (a, b) = (
+        Checkpoint::open(&dir).unwrap(),
+        Checkpoint::open(&fused_dir).unwrap(),
+    );
+    let mut names: Vec<&str> = a.names().collect();
+    names.sort_unstable();
+    let mut fnames: Vec<&str> = b.names().collect();
+    fnames.sort_unstable();
+    assert_eq!(names, fnames);
+    for n in &names {
+        assert_eq!(a.f32(n).unwrap(), b.f32(n).unwrap(), "{n}");
+    }
+    assert_eq!(b.unread(|_| false), Vec::<String>::new());
 }

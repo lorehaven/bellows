@@ -16,11 +16,12 @@ What `bellows-model` runs, which `config.json` keys each architecture reads, the
 | `mistral` | `MistralForCausalLM` | `DenseModel` | accepted, same code path as `llama`; a `sliding_window` caps `max_model_len` (see below). Untested (project notes) |
 | `qwen3_moe` | `Qwen3MoeForCausalLM` | `DenseModel` | CPU reference vs HF and GPU vs reference tested (`tests/moe.rs`, a tiny random model) |
 | `qwen3_5`, `qwen3_5_text` | `Qwen3_5ForConditionalGeneration`, `Qwen3_5ForCausalLM` | `DenseModel` (+ `VisionTower`) | CPU reference vs HF and GPU vs reference tested (`tests/qwen35.rs`, `tests/vision.rs`, Qwen3.5-0.8B) |
+| `qwen3_5_moe`, `qwen3_5_moe_text` | `Qwen3_5MoeForConditionalGeneration`, `Qwen3_5MoeForCausalLM` | `DenseModel` | CPU reference and GPU vs HF on a tiny model of Qwen3.5-35B-A3B's config (`tests/families.rs`); the GGUF shared expert against its twin (`tests/tiny.rs`) |
 | `xlm-roberta`, `roberta` | `*ForSequenceClassification` | `EncoderModel` | GPU vs CPU reference tested (`tests/encoder.rs`, bge-reranker-v2-m3) |
 
-Everything else is refused by `ModelConfig::check_dense` with `Unsupported("model type {model_type} ({architecture})")`, for example `qwen2_moe`, `qwen3_next`, `qwen3_5_moe`, `gemma*`, `phi*`, `deepseek*`, `qwen2_vl`, `qwen2_5_vl`. Encoders other than RoBERTa sequence classifiers are refused by `EncoderConfig::from_json` (`bert`, `XLMRobertaModel`, ...).
+The families and what each does beyond its config are [`FAMILIES`](api-config.md#families). Every family was also checked on a tiny random model of a real config against transformers (`tests/families.rs`, see [Testing](testing.md)). Everything else is refused by `ModelConfig::check_dense` with `Unsupported("model type {model_type} ({architecture}); known families: ...")`, for example `qwen2_moe`, `qwen3_next`, `gemma*`, `phi*`, `deepseek*`, `qwen2_vl`, `qwen2_5_vl`. A known family is refused too when its config has a key bellows does not implement ([Config keys](api-config.md#config-keys)) or its checkpoint a tensor the load did not read ([`Checkpoint::unread`](api-safetensors.md#checkpointunread)). Encoders other than RoBERTa sequence classifiers are refused by `EncoderConfig::from_json` (`bert`, `XLMRobertaModel`, ...).
 
-`check_dense` decides by `model_type` only; `architectures[0]` is kept for messages. `lm_head.weight` is always loaded unless `tie_word_embeddings` is true, even for a model used only for `Hidden` outputs: an untied checkpoint without `lm_head.weight` fails with `checkpoint has no tensor lm_head.weight`. Qwen3-Embedding-0.6B (`Qwen3ForCausalLM`, tensors without a prefix, no `lm_head.weight`) sets `tie_word_embeddings: true`, which is why it loads.
+`check_dense` decides by `model_type` and the config keys; `architectures[0]` is kept for messages. `lm_head.weight` is always loaded unless `tie_word_embeddings` is true, even for a model used only for `Hidden` outputs: an untied checkpoint without `lm_head.weight` fails with `checkpoint has no tensor lm_head.weight`. Qwen3-Embedding-0.6B (`Qwen3ForCausalLM`, tensors without a prefix, no `lm_head.weight`) sets `tie_word_embeddings: true`, which is why it loads.
 
 ## Decoder configuration keys
 
@@ -29,7 +30,7 @@ Everything else is refused by `ModelConfig::check_dense` with `Unsupported("mode
 | Key | Required | Default | Used for |
 |---|---|---|---|
 | `hidden_size` | yes | | |
-| `intermediate_size` | yes | | dense MLP width (also read for MoE models) |
+| `intermediate_size` | yes, unless every layer is sparse | 0 | dense MLP width |
 | `num_hidden_layers` | yes | | |
 | `num_attention_heads` | yes | | |
 | `num_key_value_heads` | | `num_attention_heads` | grouped-query attention |
@@ -108,7 +109,7 @@ Any `<name>.bias` next to a linear weight is read and added in the matmul (q/k/v
 
 ## Qwen3-MoE
 
-`model_type` `qwen3_moe`. Qwen3 attention (q/k norm) with a sparse MLP on the layers `moe_layers` selects: the router `mlp.gate.weight` gives `num_experts` logits per token; softmax; the `num_experts_per_tok` largest (ties to the lower index, as `torch.topk`); optionally renormalised (`norm_topk_prob`); each chosen expert's SwiGLU output weighted and summed into the residual. Layers in `mlp_only_layers`, or not on the `decoder_sparse_step` grid, use the dense `intermediate_size` MLP. No shared experts. On the GPU every expert's gate and up weights are stacked into one matrix `[experts * 2 * moe_intermediate, hidden]` (expert `e`'s gate then its up) and the downs into `[experts * hidden, moe_intermediate]`.
+`model_type` `qwen3_moe`. Qwen3 attention (q/k norm) with a sparse MLP on the layers `moe_layers` selects: the router `mlp.gate.weight` gives `num_experts` logits per token; softmax; the `num_experts_per_tok` largest (ties to the lower index, as `torch.topk`); optionally renormalised (`norm_topk_prob`); each chosen expert's SwiGLU output weighted and summed into the residual. Layers in `mlp_only_layers`, or not on the `decoder_sparse_step` grid, use the dense `intermediate_size` MLP. A shared expert when the config has `shared_expert_intermediate_size` (see [Qwen3.5-MoE](#qwen35-moe)). On the GPU every expert's gate and up weights are stacked into one matrix `[experts * 2 * moe_intermediate, hidden]` (expert `e`'s gate then its up) and the downs into `[experts * hidden, moe_intermediate]`.
 
 ## Qwen3.5 hybrid
 
@@ -123,7 +124,14 @@ Any `<name>.bias` next to a linear weight is read and added in the matmul (q/k/v
 * **Recurrent state**: each running sequence holds one of `max_seqs` state slots (`Batch::states`); see [Memory](memory.md#recurrent-state).
 * **Vision**: the ViT under `model.visual.` (below).
 
-`qwen3_5_moe` (sparse Qwen3.5) is refused.
+## Qwen3.5-MoE
+
+`model_type` `qwen3_5_moe` (multimodal checkpoint) or `qwen3_5_moe_text`: the Qwen3.5 hybrid above with the Qwen3-MoE layer in every layer, two differences:
+
+* The top-k weights are always renormalised (the family's `norm_topk_default`; the config has no `norm_topk_prob`), and there is no `intermediate_size`: every layer is sparse.
+* **Shared expert** (`shared_expert_intermediate_size`): a SwiGLU MLP (`mlp.shared_expert.{gate,up,down}_proj.weight`) every token goes through, scaled by `sigmoid(mlp.shared_expert_gate.weight · x)` (one value per token) and added to the routed experts' output. On the GPU it runs after the routed experts: gate|up stacked into one matmul, `silu_mul`, the gate logit (a one-column matmul), `row_gate_mul` scaling the activation by the sigmoid, and the down projection accumulating into the residual.
+
+The Hub checkpoints store each layer's experts fused (`experts.gate_up_proj`, `experts.down_proj`); [`Checkpoint`](api-safetensors.md#checkpointopen) reads them as per-expert tensors. The multi-token-prediction head of a MoE model is refused (`ModelOptions::mtp`).
 
 ## XLM-RoBERTa / RoBERTa cross-encoders
 

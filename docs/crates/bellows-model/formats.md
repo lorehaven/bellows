@@ -163,11 +163,12 @@ On the GPU a quantized tensor stays in its blocks: each block is copied into a s
 |---|---|---|
 | `qwen35` | `qwen3_5_text` | `Qwen3_5ForCausalLM` |
 | `qwen3` | `qwen3` | `Qwen3ForCausalLM` |
+| `qwen35moe` | `qwen3_5_moe_text` | `Qwen3_5MoeForCausalLM` |
 | `qwen3moe` | `qwen3_moe` | `Qwen3MoeForCausalLM` |
 | `qwen2` | `qwen2` | `Qwen2ForCausalLM` |
 | `llama` | `llama` | `LlamaForCausalLM` |
 
-Any other architecture is `Unsupported("GGUF architecture {arch}")` (for example `qwen3next`, `qwen35moe`, `gemma3`, `mistral3`). The metadata keys behind each `config.json` key are tabled under [`config_json`](api-gguf-model.md#config_json). Notable points:
+Any other architecture is `Unsupported("GGUF architecture {arch}; known: ...")` (for example `qwen3next`, `gemma3`, `mistral3`). The metadata keys behind each `config.json` key are tabled under [`config_json`](api-gguf-model.md#config_json). Notable points:
 
 * `num_hidden_layers` is `block_count - nextn_predict_layers`: the trailing multi-token-prediction (MTP) block is not a decoder layer. Its tensors map to HF's `mtp.*` names (`blk.<n>.nextn.eh_proj` to `mtp.fc`, `enorm`, `hnorm` and `shared_head_norm` to `mtp.pre_fc_norm_embedding`, `mtp.pre_fc_norm_hidden` and `mtp.norm`, with the `1 + w` convention undone as for the other norms; the block's attention and MLP tensors to `mtp.layers.0.*`), and are read only with [`ModelOptions::mtp`](configuration.md#modeloptions).
 * `tie_word_embeddings` is true exactly when the file has no `output.weight`.
@@ -204,6 +205,8 @@ HF name (as the loaders ask for it) on the left, GGUF name on the right; `{l}` r
 | `model.layers.{l}.linear_attn.norm.weight` | `blk.{l}.ssm_norm.weight` | |
 | `model.layers.{l}.mlp.gate.weight` | `blk.{l}.ffn_gate_inp.weight` | |
 | `model.layers.{l}.mlp.experts.{e}.{gate,up,down}_proj.weight` | `blk.{l}.ffn_{gate,up,down}_exps.weight` | `Expert(e)`, `e < expert_count` |
+| `model.layers.{l}.mlp.shared_expert.{gate,up,down}_proj.weight` | `blk.{l}.ffn_{gate,up,down}_shexp.weight` | |
+| `model.layers.{l}.mlp.shared_expert_gate.weight` | `blk.{l}.ffn_gate_inp_shexp.weight` | `AsRow`: the 1-D `[hidden]` tensor read as `[1, hidden]` |
 
 ### Conversions undone at load
 

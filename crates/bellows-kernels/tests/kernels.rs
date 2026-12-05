@@ -81,7 +81,14 @@ fn spv_matches_sources() {
 #[test]
 fn matmul_matches_reference() {
     let Some(g) = gpu() else { return };
-    for (m, n, k) in [(1, 37, 64), (5, 130, 96), (17, 9, 1024), (3, 151, 2)] {
+    for (m, n, k) in [
+        (1, 37, 64),
+        (5, 130, 96),
+        (17, 9, 1024),
+        (3, 151, 2),
+        (24, 1, 128),
+        (600, 1, 2048),
+    ] {
         let x = values(m * k, 1);
         let (wb, wf) = bf16(&values(n * k, 2));
         let bx = g.ctx.buffer_from(&f32_bytes(&x)).unwrap();
@@ -541,6 +548,45 @@ fn embed_rmsnorm_silu_match_reference() {
         .unwrap();
     rec.submit().unwrap();
     assert!(ops::max_abs_diff(&read(&g, &y, rows * inter), &ops::silu_mul(&gu, inter)) < 1e-6);
+}
+
+/// `gate_mul` per element (attention output gate, a column range of a wider row) and
+/// `row_gate_mul` per row (the shared expert's gate).
+#[test]
+fn gate_mul_matches_reference() {
+    let Some(g) = gpu() else { return };
+    let sig = |v: f32| 1.0 / (1.0 + (-v).exp());
+    let (rows, width, gstride, goff) = (5usize, 300usize, 700usize, 123usize);
+    let x = values(rows * width, 11);
+    let gv = values(rows * gstride, 12);
+    let bx = g.ctx.buffer_from(&f32_bytes(&x)).unwrap();
+    let bg = g.ctx.buffer_from(&f32_bytes(&gv)).unwrap();
+    let mut rec = g.ctx.record().unwrap();
+    g.k.gate_mul(
+        &mut rec,
+        bx.all(),
+        bg.all(),
+        rows as u32,
+        width as u32,
+        gstride as u32,
+        goff as u32,
+    )
+    .unwrap();
+    rec.submit().unwrap();
+    let want: Vec<f32> = (0..rows * width)
+        .map(|j| x[j] * sig(gv[j / width * gstride + goff + j % width]))
+        .collect();
+    assert!(ops::max_abs_diff(&read(&g, &bx, rows * width), &want) < 1e-6);
+
+    let bx = g.ctx.buffer_from(&f32_bytes(&x)).unwrap();
+    let mut rec = g.ctx.record().unwrap();
+    g.k.row_gate_mul(&mut rec, bx.all(), bg.all(), rows as u32, width as u32)
+        .unwrap();
+    rec.submit().unwrap();
+    let want: Vec<f32> = (0..rows * width)
+        .map(|j| x[j] * sig(gv[j / width]))
+        .collect();
+    assert!(ops::max_abs_diff(&read(&g, &bx, rows * width), &want) < 1e-6);
 }
 
 #[test]

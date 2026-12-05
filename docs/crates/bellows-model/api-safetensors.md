@@ -122,7 +122,17 @@ The tensors of a checkpoint, by name. Every read opens the file again; `Checkpoi
 pub fn open(dir: &Path) -> Result<Self>
 ```
 
-Opens `dir/model.safetensors`, or every shard named in the `weight_map` of `dir/model.safetensors.index.json` (sorted, duplicates removed); or, when `dir` is a `.gguf` file, that file and its shards under HF tensor names ([`tensor_map`](api-gguf-model.md#tensor_map)). Only headers are read. Errors: `Io("{index path}: {e}")`, `Format("{index}: {e}")`, `Format("index without weight_map")`; header errors per file ([Formats: safetensors](formats.md#safetensors)); GGUF errors ([`Gguf::open`](api-gguf.md#ggufopen)).
+Opens `dir/model.safetensors`, or every shard named in the `weight_map` of `dir/model.safetensors.index.json` (sorted, duplicates removed); or, when `dir` is a `.gguf` file, that file and its shards under HF tensor names ([`tensor_map`](api-gguf-model.md#tensor_map)). Only headers are read.
+
+Experts stored fused (transformers 5's layout, e.g. Qwen3.5-35B-A3B on the Hub: `<p>.experts.gate_up_proj [E, 2I, H]` with the gate rows first, and `<p>.experts.down_proj [E, H, I]`, bf16, f16 or f32) are listed as the per-expert tensors the loaders read: `<p>.experts.<e>.gate_proj.weight [I, H]`, `up_proj.weight`, `down_proj.weight`, byte ranges of the fused tensors (nothing is copied). Fused experts in another dtype or shape keep their names, so a load refuses them as unread. Errors: `Io("{index path}: {e}")`, `Format("{index}: {e}")`, `Format("index without weight_map")`; header errors per file ([Formats: safetensors](formats.md#safetensors)); GGUF errors ([`Gguf::open`](api-gguf.md#ggufopen)).
+
+### `Checkpoint::unread`
+
+```rust
+pub fn unread(&self, skip: impl Fn(&str) -> bool) -> Vec<String>
+```
+
+The tensors not read since `open` (every read goes through [`bytes`](#checkpointbytes)), except those `skip` returns `true` for, sorted, one entry per pattern: numbered parts (layers, experts) written `N`, as `model.layers.N.mlp.shared_expert.up_proj.weight`. `DenseModel::load` calls it last and refuses a non-empty result (see [`DenseModel::load`](api-dense.md#densemodelload)).
 
 ### `Checkpoint::file_bytes`
 

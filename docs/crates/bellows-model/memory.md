@@ -37,7 +37,7 @@ Each workspace buffer is checked against `device_room(..., "the weights and work
 
 ## Workspace
 
-Activations and per-batch inputs, sized for the largest batch (`rows = max_batch_tokens`, `seqs = max_seqs`) and reused by every pass. Sizes in 4-byte values; `h` hidden, `qd = heads * head_dim`, `qkv_w = (heads + 2 * kv_heads + gate) * head_dim` (`gate = heads` with an output gate), `inter` the dense intermediate size; buffers of features a model lacks get 1 value per row instead.
+Activations and per-batch inputs, sized for the largest batch (`rows = max_batch_tokens`, `seqs = max_seqs`) and reused by every pass. Sizes in 4-byte values; `h` hidden, `qd = heads * head_dim`, `qkv_w = (heads + 2 * kv_heads + gate) * head_dim` (`gate = heads` with an output gate), `inter` the larger of the dense and the shared expert's intermediate sizes; buffers of features a model lacks get 1 value per row instead.
 
 | Buffer | Memory | Size (values) |
 |---|---|---|
@@ -56,6 +56,7 @@ Activations and per-batch inputs, sized for the largest batch (`rows = max_batch
 | act | device | `rows * inter` |
 | `DeltaNet`: proj, conv, delta | device | `rows * (conv_dim + v_heads * v_dim + 2 * v_heads)`, `rows * conv_dim`, `rows * v_heads * v_dim` |
 | MoE: router, top-k weights, lists, counts | device | `rows * experts`, `rows * top_k`, `rows * experts`, `experts` |
+| shared expert gate logits | device | `rows` (the shared expert's activations use gate_up and act) |
 | MoE: pair activations | device | `rows * top_k * 2 * moe_inter`, `rows * top_k * moe_inter`, `rows * top_k * h` |
 | logits | device | `min(seqs, rows) * vocab` (one row per sequence, never more than the batch's rows) |
 | attention scratch | device | `attention_scratch_bytes(heads, head_dim)` bytes (split-attention partial softmax states) |

@@ -8,7 +8,7 @@ permalink: /crates/bellows-engine/
 
 `bellows-engine` (crate `bellows_engine`) is the serving engine: requests in, tokens out. It does continuous batching over a paged KV cache (a waiting and a running queue, chunked prefill under a token budget, preemption by recompute when blocks run out), keeps an automatic prefix cache, samples with the OpenAI/vLLM parameters, and runs on its own thread behind an [`EngineHandle`](api.md#enginehandle). It is the counterpart of vLLM's scheduler, block manager and sampler. It drives any [`Model`](api.md#model); [bellows-model](../bellows-model/index.md)'s `DenseModel` (decoder LLMs, vision, hybrid DeltaNet) and `EncoderModel` (cross-encoders) are the real ones, and tests use a fake. [bellows-server](../bellows-server/index.md) puts it behind the HTTP API.
 
-* Version: `0.3.0`. Edition 2024. MSRV (`rust-version`) 1.90. License MIT.
+* Version: `0.4.0`. Edition 2024. MSRV (`rust-version`) 1.90. License MIT.
 * No Cargo features. Workspace lints: `unsafe_code = "forbid"`, `missing_debug_implementations = "deny"` (`HandleOptions` opts out, it holds a closure); no `unsafe`.
 * Reads no environment variables and no files. The only output is one stderr line when the engine stops after a lost GPU.
 * Threads: the engine thread (`bellows-engine`) per handle, and short-lived scoped threads for sampling inside each step.

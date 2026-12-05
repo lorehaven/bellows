@@ -2,13 +2,18 @@
 //! names mapped onto GGUF ones (with the conversions llama.cpp's converter applied undone), the
 //! tokenizer and the chat template. The loaders then treat it like any other checkpoint.
 //!
-//! Architectures: `qwen35` (Qwen3.5 hybrid), `qwen3`, `qwen3moe`, `qwen2`, `llama`.
+//! Architectures: those of [`FAMILIES`](crate::config::FAMILIES) with a `gguf_arch` (`llama`,
+//! `qwen2`, `qwen3`, `qwen3moe`, `qwen35`, `qwen35moe`). What a file has is read from its
+//! metadata and tensors (linear-attention layers from the `ssm.*` keys, experts from
+//! `expert_count`), not from the architecture name; a metadata key or a tensor bellows does
+//! not know is refused rather than skipped.
 
 use std::collections::HashMap;
 use std::path::Path;
 
 use quench_serde::{Value, json};
 
+use crate::config::{FAMILIES, Family, gguf_family};
 use crate::gguf::{GgmlType, Gguf, MetaValue};
 use crate::{Error, Result};
 use bellows_core::ops;
@@ -25,6 +30,8 @@ pub enum Transform {
     Rows(Vec<usize>),
     /// One expert `e` of a stacked `[experts, n, k]` tensor.
     Expert(usize),
+    /// A 1-D `[k]` tensor read as the one-row matrix `[1, k]` (the shared expert's gate).
+    AsRow,
 }
 
 /// Where an HF tensor name lives in the GGUF file.
@@ -64,23 +71,87 @@ fn decoder_layers(g: &Gguf) -> Result<u64> {
         .ok_or_else(|| Error::Format(format!("{nextn} prediction layers out of {blocks} blocks")))
 }
 
-/// The HF `model_type` and architecture of a GGUF architecture.
-fn hf_type(arch: &str) -> Result<(&'static str, &'static str)> {
-    Ok(match arch {
-        "qwen35" => ("qwen3_5_text", "Qwen3_5ForCausalLM"),
-        "qwen3" => ("qwen3", "Qwen3ForCausalLM"),
-        "qwen3moe" => ("qwen3_moe", "Qwen3MoeForCausalLM"),
-        "qwen2" => ("qwen2", "Qwen2ForCausalLM"),
-        "llama" => ("llama", "LlamaForCausalLM"),
-        other => return Err(Error::Unsupported(format!("GGUF architecture {other}"))),
+/// The family of the file's architecture.
+fn family(g: &Gguf) -> Result<&'static Family> {
+    gguf_family(g.arch()).ok_or_else(|| {
+        let known: Vec<&str> = FAMILIES.iter().filter_map(|f| f.gguf_arch).collect();
+        Error::Unsupported(format!(
+            "GGUF architecture {}; known: {}",
+            g.arch(),
+            known.join(", ")
+        ))
     })
+}
+
+/// `<arch>.*` metadata keys bellows reads (the part after `<arch>.`).
+const ARCH_KEYS: &[&str] = &[
+    "context_length",
+    "embedding_length",
+    "block_count",
+    "feed_forward_length",
+    "vocab_size",
+    "attention.head_count",
+    "attention.head_count_kv",
+    "attention.key_length",
+    "attention.value_length",
+    "attention.layer_norm_rms_epsilon",
+    "rope.freq_base",
+    "rope.dimension_count",
+    "rope.dimension_sections",
+    "rope.scaling.type",
+    "rope.scaling.factor",
+    "rope.scaling.original_context_length",
+    // Whether the model was fine-tuned with the scaling: no effect on inference.
+    "rope.scaling.finetuned",
+    "nextn_predict_layers",
+    "full_attention_interval",
+    "ssm.conv_kernel",
+    "ssm.state_size",
+    "ssm.group_count",
+    "ssm.time_step_rank",
+    "ssm.inner_size",
+    "expert_count",
+    "expert_used_count",
+    "expert_feed_forward_length",
+    "expert_weights_norm",
+    "expert_shared_feed_forward_length",
+];
+
+/// The metadata keys the file has that bellows does not know, and known keys with values it
+/// does not implement.
+fn unsupported_keys(g: &Gguf) -> Vec<String> {
+    let arch = format!("{}.", g.arch());
+    let mut out: Vec<String> = g
+        .meta
+        .keys()
+        .filter_map(|k| k.strip_prefix(&arch))
+        .filter(|k| !ARCH_KEYS.contains(k))
+        .map(|k| format!("metadata {arch}{k} (not implemented)"))
+        .collect();
+    if let (Some(kl), Some(vl)) = (
+        meta_u(g, "attention.key_length"),
+        meta_u(g, "attention.value_length"),
+    ) && kl != vl
+    {
+        out.push(format!("value heads of {vl} with key heads of {kl}"));
+    }
+    out.sort();
+    out
 }
 
 /// The `config.json` the metadata stands for.
 #[allow(clippy::too_many_lines)]
 pub fn config_json(g: &Gguf) -> Result<Value> {
-    let arch = g.arch();
-    let (model_type, architecture) = hf_type(arch)?;
+    let fam = family(g)?;
+    let unsupported = unsupported_keys(g);
+    if !unsupported.is_empty() {
+        return Err(Error::Unsupported(format!(
+            "GGUF {}: {}",
+            g.arch(),
+            unsupported.join("; ")
+        )));
+    }
+    let (model_type, architecture) = (fam.model_types[0], fam.architecture);
     let hidden = req(g, "embedding_length")?;
     let heads = req(g, "attention.head_count")?;
     let layers = decoder_layers(g)?;
@@ -139,7 +210,8 @@ pub fn config_json(g: &Gguf) -> Result<Value> {
             llama3_from_factors(&rope_factors(g)?, rot, theta)?,
         );
     }
-    if arch == "qwen35" {
+    // Gated DeltaNet layers between the attention ones (Qwen3.5).
+    if g.arch_key("ssm.state_size").is_some() {
         let interval = meta_u(g, "full_attention_interval").unwrap_or(4).max(1);
         let kinds: Vec<Value> = (0..layers)
             .map(|l| {
@@ -206,7 +278,13 @@ pub fn config_json(g: &Gguf) -> Result<Value> {
             obj.insert(k.to_string(), v);
         }
     }
-    if arch == "qwen3moe" {
+    // Experts: llama.cpp renormalises the top-k weights of both Qwen MoE families unless the
+    // file says otherwise.
+    if g.arch_key("expert_count").is_some() {
+        let norm = g
+            .arch_key("expert_weights_norm")
+            .and_then(MetaValue::as_bool)
+            .unwrap_or(true);
         for (k, v) in [
             ("num_experts", Value::from(req(g, "expert_count")?)),
             (
@@ -217,9 +295,15 @@ pub fn config_json(g: &Gguf) -> Result<Value> {
                 "moe_intermediate_size",
                 Value::from(req(g, "expert_feed_forward_length")?),
             ),
-            ("norm_topk_prob", Value::Bool(true)),
+            ("norm_topk_prob", Value::Bool(norm)),
         ] {
             obj.insert(k.to_string(), v);
+        }
+        if let Some(si) = meta_u(g, "expert_shared_feed_forward_length") {
+            obj.insert(
+                "shared_expert_intermediate_size".to_string(),
+                Value::from(si),
+            );
         }
     }
     Ok(c)
@@ -342,8 +426,7 @@ fn eos_tokens(g: &Gguf) -> Vec<u64> {
 /// HF names of every tensor the loaders may ask for.
 #[allow(clippy::too_many_lines)]
 pub fn tensor_map(g: &Gguf) -> Result<HashMap<String, Mapped>> {
-    let arch = g.arch();
-    hf_type(arch)?;
+    let fam = family(g)?;
     let heads = req(g, "attention.head_count")? as usize;
     let kv_heads = meta_u(g, "attention.head_count_kv").map_or(heads, |v| v as usize);
     let mut out = HashMap::new();
@@ -358,7 +441,7 @@ pub fn tensor_map(g: &Gguf) -> Result<HashMap<String, Mapped>> {
             );
         }
     };
-    let plus_one = arch == "qwen35";
+    let plus_one = fam.norm_plus_one;
     let norm = || {
         if plus_one {
             Transform::MinusOne
@@ -428,9 +511,9 @@ pub fn tensor_map(g: &Gguf) -> Result<HashMap<String, Mapped>> {
             ("v_proj", "attn_v"),
             ("o_proj", "attn_output"),
         ] {
-            let rows = match (arch, h) {
-                ("llama", "q_proj") => Some(heads),
-                ("llama", "k_proj") => Some(kv_heads),
+            let rows = match h {
+                "q_proj" if fam.gguf_rope_permuted => Some(heads),
+                "k_proj" if fam.gguf_rope_permuted => Some(kv_heads),
                 _ => None,
             };
             let w = gg(&format!("{s}.weight"));
@@ -502,8 +585,51 @@ pub fn tensor_map(g: &Gguf) -> Result<HashMap<String, Mapped>> {
                 );
             }
         }
+        // The shared expert (Qwen3.5-MoE) and its gate.
+        for (h, s) in [
+            ("gate_proj", "ffn_gate_shexp"),
+            ("up_proj", "ffn_up_shexp"),
+            ("down_proj", "ffn_down_shexp"),
+        ] {
+            put(
+                hf(&format!("mlp.shared_expert.{h}.weight")),
+                &gg(&format!("{s}.weight")),
+                Transform::None,
+            );
+        }
+        put(
+            hf("mlp.shared_expert_gate.weight"),
+            &gg("ffn_gate_inp_shexp.weight"),
+            Transform::AsRow,
+        );
+    }
+    // Every tensor must have a place: one left over is a part of the model bellows does not
+    // run (shared experts, fused projections, ...), and skipping it would compute nonsense.
+    let used: std::collections::HashSet<&str> = out.values().map(|m| m.gguf.as_str()).collect();
+    let mut left: Vec<String> = g
+        .tensors
+        .keys()
+        .filter(|n| !used.contains(n.as_str()) && *n != "rope_freqs.weight")
+        .map(|n| block_pattern(n))
+        .collect();
+    left.sort();
+    left.dedup();
+    if !left.is_empty() {
+        return Err(Error::Unsupported(format!(
+            "GGUF {} tensors bellows does not use: {}",
+            g.arch(),
+            left.join(", ")
+        )));
     }
     Ok(out)
+}
+
+/// `blk.<n>.` written as `blk.N.`, so a tensor of every layer is named once.
+fn block_pattern(name: &str) -> String {
+    match name.strip_prefix("blk.").and_then(|r| r.split_once('.')) {
+        Some((n, rest)) if n.chars().all(|c| c.is_ascii_digit()) => format!("blk.N.{rest}"),
+        _ => name.to_string(),
+    }
 }
 
 /// llama.cpp permutes Llama q/k rows per head from HF's rotate-half order to interleaved pairs

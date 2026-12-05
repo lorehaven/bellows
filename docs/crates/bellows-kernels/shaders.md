@@ -203,7 +203,7 @@ In place: `op = 0` exact GELU (`x * 0.5 * (1 + erf(x / sqrt 2))`, erf by Abramow
 
 ### `gate_mul`
 
-`x[r, i] *= sigmoid(g[r * gstride + goff + i])` for `i < width` (attention output gate). Bindings: 0 `x`, 1 `g`. Push: `rows, width, gstride, goff`. Grid `[ceil(width / 256), rows, 1]`.
+`x[r, i] *= sigmoid(g[r * gstride + goff + i * istride])` for `i < width`: the attention output gate (`istride` 1) and the shared expert's per-row gate (`istride` 0, `row_gate_mul`). Bindings: 0 `x`, 1 `g`. Push: `rows, width, gstride, goff, istride`. Grid `[ceil(width / 256), rows, 1]`.
 
 ### `gather_rows`
 

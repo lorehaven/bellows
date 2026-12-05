@@ -379,6 +379,13 @@ struct Mtp {
     layer: Layer,
 }
 
+/// Width of the dense MLP workspaces: the dense MLP's or the shared expert's intermediate size.
+fn ffn_width(c: &ModelConfig) -> usize {
+    c.intermediate
+        .max(c.moe.map_or(0, |m| m.shared_intermediate))
+        .max(1)
+}
+
 /// The MLP: dense `SwiGLU`, or a mixture of experts.
 #[allow(clippy::large_enum_variant)] // one per layer
 enum Ffn {
@@ -386,10 +393,13 @@ enum Ffn {
     Dense { gate_up: Weight, down: Weight },
     /// Router `[experts, hidden]`; every expert's gate and up stacked `[experts * 2 * moe_inter,
     /// hidden]` (expert e's gate then up), every expert's down `[experts * hidden, moe_inter]`.
+    /// `shared`: the shared expert's gate and up stacked `[2 * shared_inter, hidden]`, its
+    /// down, and its gate `[1, hidden]` (Qwen3.5-MoE).
     Moe {
         router: Weight,
         gate_up: Weight,
         down: Weight,
+        shared: Option<[Weight; 3]>,
     },
 }
 
@@ -458,6 +468,8 @@ struct Workspace {
     q: Buffer,
     attn: Buffer,
     gate_up: Buffer,
+    /// The shared expert's gate logit of every row.
+    shared_gate: Buffer,
     /// Mixture of experts: router logits, top-k weights, per-expert pair lists and counts, and
     /// the pairs' activations.
     router: Buffer,
@@ -686,10 +698,24 @@ impl DenseModel {
                         }
                         Ok(w)
                     };
+                    let si = m.shared_intermediate;
+                    let shared = if si > 0 {
+                        Some([
+                            linear(&[
+                                (n("mlp.shared_expert.gate_proj.weight"), [si, h]),
+                                (n("mlp.shared_expert.up_proj.weight"), [si, h]),
+                            ])?,
+                            linear(&[(n("mlp.shared_expert.down_proj.weight"), [h, si])])?,
+                            linear(&[(n("mlp.shared_expert_gate.weight"), [1, h])])?,
+                        ])
+                    } else {
+                        None
+                    };
                     Ffn::Moe {
                         router: linear(&[(n("mlp.gate.weight"), [m.experts, h])])?,
                         gate_up: expert_weight(&gate_up, "gate/up")?,
                         down: expert_weight(&down, "down")?,
+                        shared,
                     }
                 }
                 _ => Ffn::Dense {
@@ -800,6 +826,23 @@ impl DenseModel {
             }
             _ => None,
         };
+        // A tensor no part of the load read is a part of the model bellows does not run:
+        // refuse rather than compute without it. Left out on purpose: the vision tower and MTP
+        // head when not loaded, compressed-tensors' shape records, a tied head's copy.
+        let unread = ckpt.unread(|n| {
+            (vision.is_none() && n.starts_with("model.visual."))
+                || (!has_mtp && n.starts_with("mtp."))
+                || n.ends_with(".weight_shape")
+                || (c.tie_embeddings && n == "lm_head.weight")
+        });
+        if !unread.is_empty() {
+            return Err(Error::Unsupported(format!(
+                "{} ({}): tensors bellows does not use: {}",
+                c.model_type,
+                c.architecture,
+                unread.join(", ")
+            )));
+        }
 
         let rows = u64::from(o.max_batch_tokens);
         let seqs = u64::from(o.max_seqs);
@@ -841,7 +884,8 @@ impl DenseModel {
             q: dev(rows * qd as u64)?,
             qkv: dev(rows * (qkv_width(c)) as u64)?,
             attn: dev(rows * qd as u64)?,
-            gate_up: dev(rows * 2 * c.intermediate as u64)?,
+            gate_up: dev(rows * 2 * ffn_width(c) as u64)?,
+            shared_gate: dev(rows)?,
             router: dev(rows * c.moe.map_or(1, |m| m.experts) as u64)?,
             moe_weights: dev(rows * c.moe.map_or(1, |m| m.top_k) as u64)?,
             moe_lists: dev(rows * c.moe.map_or(1, |m| m.experts) as u64)?,
@@ -849,7 +893,7 @@ impl DenseModel {
             moe_gate_up: dev(rows * c.moe.map_or(1, |m| m.top_k * 2 * m.intermediate) as u64)?,
             moe_act: dev(rows * c.moe.map_or(1, |m| m.top_k * m.intermediate) as u64)?,
             moe_y: dev(rows * c.moe.map_or(1, |m| m.top_k * c.hidden) as u64)?,
-            act: dev(rows * c.intermediate as u64)?,
+            act: dev(rows * ffn_width(c) as u64)?,
             gathered: dev(rows * h as u64)?,
             logits: dev(logit_rows(o) * c.vocab as u64)?,
             attn_scratch: alloc(
@@ -898,7 +942,10 @@ impl DenseModel {
                 };
                 match ffn {
                     Ffn::Dense { gate_up, down } => ws.extend([gate_up, down]),
-                    Ffn::Moe { router, .. } => ws.push(router),
+                    Ffn::Moe { router, shared, .. } => {
+                        ws.push(router);
+                        ws.extend(shared.iter().flatten());
+                    }
                 }
                 fp8_k = ws
                     .into_iter()
@@ -1603,8 +1650,8 @@ impl DenseModel {
         let q = w.q.slice(0, b(rows * hq * d))?;
         let qkv = w.qkv.slice(0, b(rows * qkv_w))?;
         let attn = w.attn.slice(0, b(rows * hq * d))?;
-        let gu = w.gate_up.slice(0, b(rows * 2 * inter))?;
-        let act = w.act.slice(0, b(rows * inter))?;
+        let gu = w.gate_up.slice(0, b(rows * 2 * ffn_width(c) as u32))?;
+        let act = w.act.slice(0, b(rows * ffn_width(c) as u32))?;
         let pos = w.positions.slice(0, b(rows))?;
         let slots_s = w.slots.slice(0, b(rows))?;
         let info_s = w.info.slice(0, b(rows * 2))?;
@@ -1882,6 +1929,7 @@ impl DenseModel {
                     router,
                     gate_up,
                     down,
+                    shared,
                 } => {
                     let m = c.moe.expect("moe sizes");
                     let (ne, tk, mi) = (m.experts as u32, m.top_k as u32, m.intermediate as u32);
@@ -1927,6 +1975,17 @@ impl DenseModel {
                         false,
                     )?;
                     k.moe_combine(&mut rec, hs, my, weights, rows, h, tk)?;
+                    if let Some([s_gate_up, s_down, s_gate]) = shared {
+                        // hs += sigmoid(gate · xn) * down(silu(gate) * up): the row's scalar gate
+                        // scales the activation before the (accumulating) down projection.
+                        let si = m.shared_intermediate as u32;
+                        let sg = w.shared_gate.slice(0, b(rows))?;
+                        s_gate_up.matmul(k, &mut rec, xn, gu, rows, 2 * si, h, false)?;
+                        k.silu_mul(&mut rec, gu, act, rows, si)?;
+                        s_gate.matmul(k, &mut rec, xn, sg, rows, 1, h, false)?;
+                        k.row_gate_mul(&mut rec, act, sg, rows, si)?;
+                        s_down.matmul(k, &mut rec, act, hs, rows, h, si, true)?;
+                    }
                 }
             }
         }

@@ -15,12 +15,13 @@ cargo test --release -p bellows-kernels
 
 * Every GPU test opens `Context::new(None)` and `Kernels::new`. With `BELLOWS_SKIP_GPU` set (any value) they return immediately and pass; without a usable device they panic in `Context::new(None).unwrap()`.
 * Inputs are deterministic pseudo-random values in [-1, 1) (xorshift); weights are rounded through bf16 (or fp8/int4) first, so the reference sees exactly the weights the GPU sees.
-* On the dev box (Radeon 7900 XTX) all 18 tests pass (2026-12-05) in about 65 s in release mode (the float8 test skips there); `paged_attention_and_kv_store_match_reference` takes most of it. On ossiriand's R9700 (RDNA4) all 15 then present ran in about 35 s; `argmax_matches_reference` has not run there yet.
+* On the dev box (Radeon 7900 XTX) all 19 tests pass (2026-12-06) in about 65 s in release mode (the float8 test skips there); `paged_attention_and_kv_store_match_reference` takes most of it. On ossiriand's R9700 (RDNA4) all 15 then present ran in about 35 s; `argmax_matches_reference` has not run there yet.
 
 | Test | What it checks |
 |---|---|
 | `spv_matches_sources` | every entry of `SPIRV` recompiles (`glslc --target-env=vulkan1.2 -O -I glsl`) to exactly the committed bytes; skipped when `glslc` cannot be started. Message on failure: `spv/<name>.spv is stale: run scripts/shaders.sh`. Byte equality assumes the shaderc that built `spv/` (2026.4 on lorien): another `glslc` may emit different, equally valid SPIR-V and fail the test; regenerate with `scripts/shaders.sh` then. The test does not run `spirv-val`; the script does |
-| `matmul_matches_reference` | `matmul` (Auto) with accumulation on 4 shapes, including `k = 2` (the Basic kernel) |
+| `matmul_matches_reference` | `matmul` (Auto) with accumulation on 6 shapes, including `k = 2` (the Basic kernel) and one output column (`n = 1`, 24 and 600 rows: the shared expert's gate) |
+| `gate_mul_matches_reference` | `gate_mul` reading a column range of wider gate rows, and `row_gate_mul` (one gate per row), against the CPU within `1e-6` |
 | `every_matmul_kernel_matches_reference` | `Basic`, `Matvec`, `Auto` and (with device support) `Coop` on 9 shapes covering 1-8 rows, row blocks past 8, GEMM tile edges in M and N; tolerance `1e-3` (f32 kernels) or `1e-3 + 2e-3 * sqrt(k) * magnitude` (f16 GEMM) |
 | `fp8_matmul_matches_reference` | fp8 weights with per-tensor, per-channel and 128 x 128 block scales through `Matvec`, `Auto`, `Coop` |
 | `fp8_act_matmul_matches_reference` | the float8 path (skipped without e4m3 cooperative matrices, so it runs only on RDNA4): `quant_fp8` gives each row the scale `max / 448`, every byte the nearest e4m3 to `x / scale` or its neighbour (the rounding goes through f16), zero padding rows with scale 0; then `matmul_fp8_act` matches, to `1e-4` per row, a reference built from the GPU's own bytes and scales. Rows spanning 10^-3 to 10^3 and an all-zero row; 1 to 300 rows, `n` 64 to 512 (272 for an edge tile); per-channel and per-tensor scales, with bias and with accumulation |
@@ -44,7 +45,7 @@ Kernels not tested in this crate, and the [bellows-model](../bellows-model/testi
 | Kernels | Covered by |
 |---|---|
 | GGUF weights (`prepare_gguf`, GGUF matvec and coop, `quant_q8` + `matvec_gguf_q8`) | `tests/gguf.rs` `gpu_kernels_decode_every_type`: all 12 types including IQ4_NL, 10 row counts (1-6, 8, 40, 300, 2048), `Matvec`, and `Coop` where the device has cooperative matrices (no model needed). Where `gguf_int8_activations` holds, the `Matvec` results are compared with a reference computed from x rounded as `quant_q8` rounds it (`q8_round`), to the same `2e-3`; run it again with `BELLOWS_Q8=0` to check the f32 path |
-| `conv1d`, `conv_state`, `gated_delta`, `gate_mul`, `rmsnorm_offset`, `qkv_rope_store_with` with `rot < dim` | `tests/qwen35.rs` `gpu_hybrid_matches_reference` (Qwen/Qwen3.5-0.8B) |
+| `conv1d`, `conv_state`, `gated_delta`, `rmsnorm_offset`, `qkv_rope_store_with` with `rot < dim` | `tests/qwen35.rs` `gpu_hybrid_matches_reference` (Qwen/Qwen3.5-0.8B) |
 | `conv_state` and `gated_delta` snapshots (speculative passes) | `tests/qwen35.rs` `draft_rows_roll_back_to_the_accepted_state` (bellows-model) |
 | `moe_route`, `moe_matmul`, `moe_combine` (bf16) | `tests/moe.rs` `gpu_moe_matches_reference` (yujiepan/qwen3-moe-tiny-random) |
 | `moe_coop_gguf` and `moe_matvec_gguf` for every GGUF type | `tests/gguf.rs` `gpu_moe_matmul_every_type`: 4 experts of 40 rows (8 blocks per row from the fixture), top 2, 1, 100 and 600 rows routed by `moe_route`, each pair's output against the CPU dequantization (relative `< 2e-3`, every output written); asserts the GEMM ran for 100 and 600 rows where the device has cooperative matrices (no model needed) |

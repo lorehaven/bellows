@@ -149,6 +149,7 @@ Loads the weights, allocates the workspace, then gives the KV cache what is left
 6. The token embedding, `lm_head` (unless `tie_embeddings`), the final norm, and the rotary table for `max_model_len` positions.
 7. `Kernels::new` and `prepare_gguf` for the GGUF types present.
 8. The vision tower, when `options.vision`, `dir` is not a GGUF file, `config.json` has a `vision_config` and the checkpoint has `model.visual.patch_embed.proj.weight`.
+8a. [`Checkpoint::unread`](api-safetensors.md#checkpointunread): a tensor none of the steps above read is refused, `Unsupported("{model_type} ({architecture}): tensors bellows does not use: ...")`. Skipped: `model.visual.*` when the vision tower was not loaded, `mtp.*` when the MTP head was not, `*.weight_shape` (compressed-tensors' shape records) and `lm_head.weight` of a tied model.
 9. The workspace, the recurrent-state check and buffers, then the KV pool (see [Memory](memory.md)).
 
 Errors: everything from the config, checkpoint and format readers ([Errors](errors.md)); `Format` and `Unsupported` texts for shapes; the three memory refusals in [Memory](memory.md); `Gpu` for allocation failures. A model that fits leaves `num_blocks() >= ceil(max_model_len / block_size)`.

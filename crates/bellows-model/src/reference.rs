@@ -76,10 +76,11 @@ impl Mlp {
 
 enum Ffn {
     Dense(Mlp),
-    /// Router `[experts, hidden]` and the experts.
+    /// Router `[experts, hidden]`, the experts, and the shared expert with its gate `[hidden]`.
     Moe {
         router: Vec<f32>,
         experts: Vec<Mlp>,
+        shared: Option<(Mlp, Vec<f32>)>,
     },
 }
 
@@ -183,6 +184,14 @@ impl ReferenceModel {
                     experts: (0..m.experts)
                         .map(|e| mlp(&format!("mlp.experts.{e}.")))
                         .collect::<Result<_>>()?,
+                    shared: if m.shared_intermediate > 0 {
+                        Some((
+                            mlp("mlp.shared_expert.")?,
+                            t("mlp.shared_expert_gate.weight")?,
+                        ))
+                    } else {
+                        None
+                    },
                 },
                 _ => Ffn::Dense(mlp("mlp.")?),
             };
@@ -249,7 +258,25 @@ impl ReferenceModel {
             let xn = ops::rmsnorm(&x, &layer.post_norm, h, c.rms_eps);
             let y = match &layer.ffn {
                 Ffn::Dense(m) => m.apply(&xn, rows, h, inter),
-                Ffn::Moe { router, experts } => self.moe(router, experts, &xn, rows),
+                Ffn::Moe {
+                    router,
+                    experts,
+                    shared,
+                } => {
+                    let mut y = self.moe(router, experts, &xn, rows);
+                    if let Some((mlp, gate)) = shared {
+                        let si = c.moe.expect("moe sizes").shared_intermediate;
+                        let s = mlp.apply(&xn, rows, h, si);
+                        let g = ops::matmul_t(&xn, gate, rows, 1, h);
+                        for r in 0..rows {
+                            let sg = 1.0 / (1.0 + (-g[r]).exp());
+                            for (o, v) in y[r * h..][..h].iter_mut().zip(&s[r * h..][..h]) {
+                                *o += sg * v;
+                            }
+                        }
+                    }
+                    y
+                }
             };
             ops::add_in_place(&mut x, &y);
         }

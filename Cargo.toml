@@ -25,15 +25,15 @@ license = "MIT"
 readme = "README.md"
 
 [workspace.dependencies]
-bellows-chat = { path = "crates/bellows-chat", registry = "ennor", version = "0.3.0" }
+bellows-chat = { path = "crates/bellows-chat", registry = "ennor", version = "0.4.0" }
 bellows-core = { path = "crates/bellows-core", registry = "ennor", version = "0.2.0" }
-bellows-engine = { path = "crates/bellows-engine", registry = "ennor", version = "0.3.0" }
+bellows-engine = { path = "crates/bellows-engine", registry = "ennor", version = "0.4.0" }
 bellows-guide = { path = "crates/bellows-guide", registry = "ennor", version = "0.2.0" }
-bellows-kernels = { path = "crates/bellows-kernels", registry = "ennor", version = "0.3.0" }
-bellows-model = { path = "crates/bellows-model", registry = "ennor", version = "0.3.0" }
-bellows-server = { path = "crates/bellows-server", registry = "ennor", version = "0.3.0" }
-bellows-tokenizer = { path = "crates/bellows-tokenizer", registry = "ennor", version = "0.3.0" }
-bellows-vk = { path = "crates/bellows-vk", registry = "ennor", version = "0.3.0" }
+bellows-kernels = { path = "crates/bellows-kernels", registry = "ennor", version = "0.4.0" }
+bellows-model = { path = "crates/bellows-model", registry = "ennor", version = "0.4.0" }
+bellows-server = { path = "crates/bellows-server", registry = "ennor", version = "0.4.0" }
+bellows-tokenizer = { path = "crates/bellows-tokenizer", registry = "ennor", version = "0.4.0" }
+bellows-vk = { path = "crates/bellows-vk", registry = "ennor", version = "0.4.0" }
 quench-args = { registry = "ennor", version = "0.1.5" }
 quench-serde = { registry = "ennor", version = "0.1.10" }
 quench-template = { registry = "ennor", version = "0.1.7" }

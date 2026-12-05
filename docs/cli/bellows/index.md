@@ -8,7 +8,7 @@ permalink: /cli/bellows/
 
 `bellows` is the command line of the engine: `bellows serve` is the OpenAI-compatible server that replaces `vllm serve` (same flags, same startup lines, same routes forge calls), and `generate`, `embed`, `bench` and `devices` are one-off tools for checking a model or a GPU.
 
-* Crate `bellows` (`crates/bellows`), version `0.3.0`, edition 2024, `rust-version = "1.90"`, MIT.
+* Crate `bellows` (`crates/bellows`), version `0.4.0`, edition 2024, `rust-version = "1.90"`, MIT.
 * Argument parsing: `quench-args` (derive). The HTTP server is the [bellows-server](../../crates/bellows-server/index.md) crate on `quench-http` and `tokio`.
 * Runs on one Vulkan GPU, or on the CPU with `--device cpu` (dense Qwen3/Qwen2 decoders and the encoders; see [Deployment](../../guides/deployment.md#on-the-cpu)).
 
@@ -42,7 +42,7 @@ Every command and flag: [Commands](commands.md). Environment variables and model
 
 ## Global options
 
-`bellows --help` (`-h`) and `bellows --version` (`-V`, prints `bellows 0.3.0`). There are no other global options: every flag belongs to a command.
+`bellows --help` (`-h`) and `bellows --version` (`-V`, prints `bellows 0.4.0`). There are no other global options: every flag belongs to a command.
 
 ## The model argument
 

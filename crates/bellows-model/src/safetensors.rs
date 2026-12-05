@@ -1,9 +1,10 @@
 //! `.safetensors` checkpoints, single file or sharded with `model.safetensors.index.json`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use bellows_core::{DType, bf16_to_f32, f8e4m3_to_f32};
 use quench_serde::Value;
@@ -284,6 +285,84 @@ pub struct Checkpoint {
     tensors: HashMap<String, TensorInfo>,
     /// `quantization_config.weight_block_size` of `config.json` (FP8 block checkpoints).
     fp8_block: Option<(usize, usize)>,
+    /// Names of the tensors read so far (see [`Checkpoint::unread`]).
+    read: Mutex<HashSet<String>>,
+}
+
+/// `.<digits>.` written as `.N.`: one name per layer- or expert-numbered pattern.
+fn number_pattern(name: &str) -> String {
+    name.split('.')
+        .map(|p| {
+            if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) {
+                "N"
+            } else {
+                p
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+/// Experts stored fused (transformers 5: `<p>.experts.gate_up_proj [E, 2I, H]`, gate rows
+/// first, and `<p>.experts.down_proj [E, H, I]`, unquantized) become the per-expert tensors
+/// the loaders read (`<p>.experts.<e>.gate_proj.weight [I, H]`, `up_proj`, `down_proj`):
+/// byte ranges of the fused ones, no copy. Quantized fused experts stay as they are (and are
+/// refused as unread).
+fn split_fused_experts(tensors: &mut HashMap<String, TensorInfo>) {
+    let fused: Vec<String> = tensors
+        .keys()
+        .filter(|n| n.ends_with(".experts.gate_up_proj") || n.ends_with(".experts.down_proj"))
+        .cloned()
+        .collect();
+    for name in fused {
+        let t = &tensors[&name];
+        let es = match t.dtype {
+            DType::BF16 | DType::F16 => 2u64,
+            DType::F32 => 4,
+            _ => continue,
+        };
+        let [experts, rows, cols] = t.shape[..] else {
+            continue;
+        };
+        // `<p>.experts.`
+        let prefix = &name[..=name
+            .rfind('.')
+            .expect("ends with .gate_up_proj or .down_proj")];
+        let gate_up = name.ends_with("gate_up_proj");
+        if gate_up && !rows.is_multiple_of(2) {
+            continue;
+        }
+        let each = (rows * cols) as u64 * es;
+        if t.end - t.start != each * experts as u64 {
+            continue;
+        }
+        let parts: Vec<(&str, u64, usize)> = if gate_up {
+            let half = rows / 2;
+            vec![
+                ("gate_proj", 0, half),
+                ("up_proj", (half * cols) as u64 * es, half),
+            ]
+        } else {
+            vec![("down_proj", 0, rows)]
+        };
+        let t = tensors.remove(&name).expect("listed above");
+        for e in 0..experts {
+            for &(part, off, n) in &parts {
+                let start = t.start + e as u64 * each + off;
+                tensors.insert(
+                    format!("{prefix}{e}.{part}.weight"),
+                    TensorInfo {
+                        dtype: t.dtype,
+                        shape: vec![n, cols],
+                        file: t.file,
+                        start,
+                        end: start + (n * cols) as u64 * es,
+                        gguf: None,
+                    },
+                );
+            }
+        }
+    }
 }
 
 fn io(path: &Path, e: &std::io::Error) -> Error {
@@ -320,6 +399,7 @@ impl Checkpoint {
         for (fi, path) in files.iter().enumerate() {
             read_header(path, fi, &mut tensors)?;
         }
+        split_fused_experts(&mut tensors);
         let config = std::fs::read_to_string(dir.join("config.json"))
             .ok()
             .and_then(|t| quench_serde::json::parse(&t).ok());
@@ -336,7 +416,28 @@ impl Checkpoint {
             files,
             tensors,
             fp8_block,
+            read: Mutex::default(),
         })
+    }
+
+    /// The tensors not read since the checkpoint was opened, named once per pattern (layer
+    /// and expert numbers as `N`) and sorted; `skip` leaves out names a load did not want
+    /// (an unloaded vision tower, say). A model loader calls this last: a tensor it did not
+    /// read is a part of the model it does not run.
+    pub fn unread(&self, skip: impl Fn(&str) -> bool) -> Vec<String> {
+        let read = self
+            .read
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut left: Vec<String> = self
+            .tensors
+            .keys()
+            .filter(|n| !read.contains(n.as_str()) && !skip(n))
+            .map(|n| number_pattern(n))
+            .collect();
+        left.sort();
+        left.dedup();
+        left
     }
 
     /// Total size of the checkpoint's files (an upper bound on its weights' device memory).
@@ -361,6 +462,9 @@ impl Checkpoint {
                 start += e as u64 * each;
                 end = start + each;
             }
+            if transform == Transform::AsRow && shape.len() == 1 {
+                shape.insert(0, 1);
+            }
             let dtype = if t.ty == GgmlType::BF16 {
                 DType::BF16
             } else {
@@ -382,6 +486,7 @@ impl Checkpoint {
             files: g.files,
             tensors,
             fp8_block: None,
+            read: Mutex::default(),
         })
     }
 
@@ -409,7 +514,7 @@ impl Checkpoint {
         match transform {
             Transform::NegExpToLog => v.iter_mut().for_each(|x| *x = (-*x).ln()),
             Transform::MinusOne => v.iter_mut().for_each(|x| *x -= 1.0),
-            Transform::None | Transform::Rows(_) | Transform::Expert(_) => {}
+            Transform::None | Transform::Rows(_) | Transform::Expert(_) | Transform::AsRow => {}
         }
         Ok(v)
     }
@@ -456,6 +561,10 @@ impl Checkpoint {
             .tensors
             .get(name)
             .ok_or_else(|| Error::Format(format!("checkpoint has no tensor {name}")))?;
+        self.read
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(name.to_string());
         let path = &self.files[t.file];
         let mut f = File::open(path).map_err(|e| io(path, &e))?;
         f.seek(SeekFrom::Start(t.start)).map_err(|e| io(path, &e))?;

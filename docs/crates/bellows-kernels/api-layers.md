@@ -146,7 +146,22 @@ pub fn gate_mul<'a>(
 ) -> Result<()>
 ```
 
-`x[r, i] *= sigmoid(g[r * gstride + goff + i])` for `i < width`: an output gate read from columns of a wider row (Qwen3.5's gated attention). Errors: `x` under `rows * width`, `g` under `(rows - 1) * gstride + goff + width`. Push (16 bytes): `rows, width, gstride, goff`.
+`x[r, i] *= sigmoid(g[r * gstride + goff + i])` for `i < width`: an output gate read from columns of a wider row (Qwen3.5's gated attention). Errors: `x` under `rows * width`, `g` under `(rows - 1) * gstride + goff + width`. Push (20 bytes): `rows, width, gstride, goff, 1`.
+
+## `Kernels::row_gate_mul`
+
+```rust
+pub fn row_gate_mul<'a>(
+    &'a self,
+    rec: &mut Recorder<'a>,
+    x: BufferSlice<'a>,
+    g: BufferSlice<'a>,
+    rows: u32,
+    width: u32,
+) -> Result<()>
+```
+
+`x[r, i] *= sigmoid(g[r])` for `i < width`: one gate per row (Qwen3.5-MoE's shared expert). The `gate_mul` shader with element stride 0. Errors: `x` under `rows * width`, `g` under `rows`. Push: `rows, width, 1, 0, 0`.
 
 ## `Kernels::gather_rows`
 

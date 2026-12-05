@@ -620,7 +620,7 @@ impl Kernels {
                 36,
                 &[DELTA_HEAD_DIM, DELTA_SPLIT],
             )?,
-            gate_mul: ctx.kernel("gate_mul", GATE_MUL, 2, 16, &[])?,
+            gate_mul: ctx.kernel("gate_mul", GATE_MUL, 2, 20, &[])?,
             moe_matvec: {
                 let rows = |f: &str, spirv: &[u8]| -> Result<Vec<Kernel>> {
                     MOE_ROWS
@@ -1162,7 +1162,27 @@ impl Kernels {
             "g",
             "gate_mul",
         )?;
-        let push = Push::default().u(rows).u(width).u(gstride).u(goff);
+        let push = Push::default().u(rows).u(width).u(gstride).u(goff).u(1);
+        rec.dispatch(
+            &self.gate_mul,
+            &[x, g],
+            &push.0,
+            [width.div_ceil(256), rows, 1],
+        )
+    }
+
+    /// `x[r, i] *= sigmoid(g[r])` for `i < width`: one gate per row (the shared expert's).
+    pub fn row_gate_mul<'a>(
+        &'a self,
+        rec: &mut Recorder<'a>,
+        x: BufferSlice<'a>,
+        g: BufferSlice<'a>,
+        rows: u32,
+        width: u32,
+    ) -> Result<()> {
+        fits(&x, u64::from(rows) * u64::from(width), "x", "row_gate_mul")?;
+        fits(&g, u64::from(rows), "g", "row_gate_mul")?;
+        let push = Push::default().u(rows).u(width).u(1).u(0).u(0);
         rec.dispatch(
             &self.gate_mul,
             &[x, g],
