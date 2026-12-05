@@ -367,7 +367,17 @@ Errors:
 | fp8/int4 without scales; scales too small | `moe_matmul: quantized weight without scales`; `moe_matmul: scales has B bytes, needs N` |
 | GGUF type not prepared with `moe = true` | `gguf tables: ...` or `moe_matmul: GGUF type {ty} not prepared (Kernels::prepare_gguf)` |
 
-Zero block sizes are refused like the other bad formats (`moe_matmul: fp8 blocks 0 x 8 cut experts of N rows`, `moe_matmul: bad int4 group 0`). `lists`, `counts` and `top_k <= experts` are not checked here. Push (44 bytes): the 36 matmul bytes (`m = pairs`, `has_bias = 0`, `ystride = n`) plus `cap, xdiv`. Grid `[ceil(n / 4), experts, ceil(rows / NR)]`; blocks past an expert's count exit.
+Zero block sizes are refused like the other bad formats (`moe_matmul: fp8 blocks 0 x 8 cut experts of N rows`, `moe_matmul: bad int4 group 0`). `lists`, `counts` and `top_k <= experts` are not checked here. Push (44 bytes): the 36 matmul bytes (`m = pairs`, `has_bias = 0`, `ystride = n`) plus `cap, xdiv`.
+
+Which kernel runs: from 1.5 pairs per expert on average (`2 * rows * top_k >= 3 * experts`), on a device with cooperative matrices and with `k % 32 == 0`, the GEMM (`moe_coop_*`, 128 x 128 tiles, f16 inputs and f32 accumulation as in [`matmul_coop`](api-matmul.md)); grid `[x, y, experts]` with `x * y >= ceil(rows / 128) * ceil(n / 128)` (split by the device's x limit), tiles past an expert's count exit. Otherwise the matvec: grid `[ceil(n / 4), experts, ceil(rows / NR)]`, `NR` 8 when `pairs > 2 * experts`, else 1; blocks past an expert's count exit. `BELLOWS_MOE_GEMM=0` keeps the matvec. Measured on lorien (7900 XTX) with Qwen3-30B-A3B int4 (128 experts, top 8): the GEMM ties the matvec at 1 pair per expert, decodes 18% faster at 1.5 (batch 24) and 41% at 2 (batch 32), and prefills 2.9x (512-token prompts) to 4.6x (batch 8) faster; the narrower 64 x 32 tile was slower than the block at every size from 32 pairs per expert.
+
+## `Kernels::moe_uses_gemm`
+
+```rust
+pub fn moe_uses_gemm(&self, w: &WeightRef<'_>, pairs: u32, experts: u32, k: u32) -> bool
+```
+
+Whether `moe_matmul` with this weight, `pairs = rows * top_k`, `experts` and input width `k` runs on the GEMM (rule above, `BELLOWS_MOE_GEMM` included). For tests and profiling.
 
 ## `Kernels::moe_combine`
 

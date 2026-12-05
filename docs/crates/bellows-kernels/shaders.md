@@ -95,6 +95,13 @@ The experts' matmuls: weights of all experts stacked as `[E * N, K]`; expert `e`
 * Push: the 9 matmul fields plus `cap, xdiv` (44 bytes). Spec: 0 `NR` (1 or 8); GGUF: 1 `GGML_TYPE`.
 * Grid: x = `ceil(N / 4)`, y = `E`, z = `ceil(rows / NR)` (blocks past an expert's count exit). Output row index is `pair * n` (no stride).
 
+### `moe_coop_bf16`, `moe_coop_fp8`, `moe_coop_int4`, `moe_coop_gguf` (body `matmul_coop.glsl` with `MOE`)
+
+The experts' matmuls on the matrix units (prefill and batched decode; the launcher picks it from 1.5 pairs per expert). The cooperative-matrix GEMM with three changes under `MOE`: grid z is the expert `e`; the x grid covers `ceil(cap / BM)` row tiles times the column tiles and tiles past `ceil(counts[e] / BM)` row tiles exit (row tiles vary fastest, so workgroups in flight share the expert's weight tiles); each workgroup first copies its rows' pair ids from `lists` to shared memory (`pair_of[BM]`, the last pair repeated past the count), gathers x row `pair / xdiv` for each, reads weight row `e * N + n`, and scatters every output tile through the shared staging tile to `y[pair * N + n]` (no direct `coopMatStore`, as the rows are not contiguous). FP8 weights always decode in `stage` (no late scale: the column scales would be the expert's). No bias.
+
+* Bindings: as `moe_matvec` (0 `x`, 1 `W`, 2 `y`, 3 scales / tables, 4 unused, 5 `lists`, 6 `counts`).
+* Push: the 9 matmul fields plus `cap, xdiv` (44 bytes). Spec: the five layout constants (built in the block shape only: 128 x 128 tiles, `BK` 32); GGUF: 5 `GGML_TYPE`.
+
 ### `moe_combine`
 
 `h[r, i] += sum_s weights[r, s] * y[r * K + s, i]`. Bindings: 0 `h` (in/out), 1 `y`, 2 `weights`. Push: `rows, dim, k`. Workgroup 256. Grid `[ceil(dim / 256), rows, 1]`.

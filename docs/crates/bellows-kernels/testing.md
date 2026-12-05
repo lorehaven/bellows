@@ -15,7 +15,7 @@ cargo test --release -p bellows-kernels
 
 * Every GPU test opens `Context::new(None)` and `Kernels::new`. With `BELLOWS_SKIP_GPU` set (any value) they return immediately and pass; without a usable device they panic in `Context::new(None).unwrap()`.
 * Inputs are deterministic pseudo-random values in [-1, 1) (xorshift); weights are rounded through bf16 (or fp8/int4) first, so the reference sees exactly the weights the GPU sees.
-* On the dev box (Radeon 7900 XTX) all 16 tests pass in about 65 s in release mode (the float8 test skips there); `paged_attention_and_kv_store_match_reference` takes most of it. On ossiriand's R9700 (RDNA4) all 15 then present ran in about 35 s; `argmax_matches_reference` has not run there yet.
+* On the dev box (Radeon 7900 XTX) all 18 tests pass (2026-12-05) in about 65 s in release mode (the float8 test skips there); `paged_attention_and_kv_store_match_reference` takes most of it. On ossiriand's R9700 (RDNA4) all 15 then present ran in about 35 s; `argmax_matches_reference` has not run there yet.
 
 | Test | What it checks |
 |---|---|
@@ -25,6 +25,8 @@ cargo test --release -p bellows-kernels
 | `fp8_matmul_matches_reference` | fp8 weights with per-tensor, per-channel and 128 x 128 block scales through `Matvec`, `Auto`, `Coop` |
 | `fp8_act_matmul_matches_reference` | the float8 path (skipped without e4m3 cooperative matrices, so it runs only on RDNA4): `quant_fp8` gives each row the scale `max / 448`, every byte the nearest e4m3 to `x / scale` or its neighbour (the rounding goes through f16), zero padding rows with scale 0; then `matmul_fp8_act` matches, to `1e-4` per row, a reference built from the GPU's own bytes and scales. Rows spanning 10^-3 to 10^3 and an all-zero row; 1 to 300 rows, `n` 64 to 512 (272 for an edge tile); per-channel and per-tensor scales, with bias and with accumulation |
 | `int4_matmul_matches_reference` | int4 weights with groups, scale and zero, same kinds |
+| `moe_matmul_matches_reference` | `moe_matmul` with bf16, fp8 (per-row scale) and int4 (groups of 32) experts: 8 experts of 96 x 256, top 2, 3, 100 and 600 rows routed by `moe_route`, both inputs (`xdiv = top_k` and 1); each pair's output against the CPU (relative `< 2e-3`), from a sentinel-filled `y` so an unwritten pair fails; asserts the matvec ran for 3 rows and the GEMM for 100 and 600 where the device has cooperative matrices |
+| `moe_matmul_fp8_block_scales_match_reference` | FP8 experts with 128 x 128 block scales (a different scale per block), 8 experts of 256 x 256, top 2, for 3, 21 and 100 rows, as above; the GEMM from 21 rows |
 | `matmul_bias_matches_reference` | a bias is added once per output, with and without accumulation, by every build |
 | `embed_rmsnorm_silu_match_reference` | `embed`, `rmsnorm` and `silu_mul` |
 | `argmax_matches_reference` | `argmax` on six rows of 248,321 values (random, a tie, a NaN before the maximum, a peaked row, all NaN): the index equals `ops::argmax`, the probability is the f64 softmax maximum within `1e-4` relative |
@@ -45,9 +47,10 @@ Kernels not tested in this crate, and the [bellows-model](../bellows-model/testi
 | `conv1d`, `conv_state`, `gated_delta`, `gate_mul`, `rmsnorm_offset`, `qkv_rope_store_with` with `rot < dim` | `tests/qwen35.rs` `gpu_hybrid_matches_reference` (Qwen/Qwen3.5-0.8B) |
 | `conv_state` and `gated_delta` snapshots (speculative passes) | `tests/qwen35.rs` `draft_rows_roll_back_to_the_accepted_state` (bellows-model) |
 | `moe_route`, `moe_matmul`, `moe_combine` (bf16) | `tests/moe.rs` `gpu_moe_matches_reference` (yujiepan/qwen3-moe-tiny-random) |
+| `moe_coop_gguf` and `moe_matvec_gguf` for every GGUF type | `tests/gguf.rs` `gpu_moe_matmul_every_type`: 4 experts of 40 rows (8 blocks per row from the fixture), top 2, 1, 100 and 600 rows routed by `moe_route`, each pair's output against the CPU dequantization (relative `< 2e-3`, every output written); asserts the GEMM ran for 100 and 600 rows where the device has cooperative matrices (no model needed) |
 | `gelu_tanh` | `tests/vision.rs` `vision_matches_transformers` (Qwen/Qwen3.5-0.8B's vision tower) |
 
-The MoE matvec for FP8, int4 and GGUF experts, both row variants, and the `DeltaNet` kernels' tiled value-head order are covered by bellows-model's `tests/tiny.rs` (`moe_experts_in_every_format_match_the_reference`, `moe_gguf_experts_match_their_twin`, `tiled_value_heads_are_a_permutation`). That test shows tiled order is the HF order with the value heads permuted; that llama.cpp writes Qwen3.5 GGUF files in this order rests on the 9B and 27B GGUF files giving llama.cpp's greedy output.
+The MoE matvec (and, for whole prompts, the MoE GEMM) for FP8, int4 and GGUF experts, both row variants, and the `DeltaNet` kernels' tiled value-head order are covered by bellows-model's `tests/tiny.rs` (`moe_experts_in_every_format_match_the_reference`, `moe_gguf_experts_match_their_twin`, `tiled_value_heads_are_a_permutation`). That test shows tiled order is the HF order with the value heads permuted; that llama.cpp writes Qwen3.5 GGUF files in this order rests on the 9B and 27B GGUF files giving llama.cpp's greedy output.
 
 Not covered by any automated test: grids above the device's y/z workgroup limit.
 

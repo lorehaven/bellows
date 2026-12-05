@@ -46,6 +46,10 @@ const MOE_COMBINE: &[u8] = include_bytes!("../spv/moe_combine.spv");
 const MATVEC_GGUF: &[u8] = include_bytes!("../spv/matvec_gguf.spv");
 const MATMUL_COOP_GGUF: &[u8] = include_bytes!("../spv/matmul_coop_gguf.spv");
 const MOE_MATVEC_GGUF: &[u8] = include_bytes!("../spv/moe_matvec_gguf.spv");
+const MOE_COOP_BF16: &[u8] = include_bytes!("../spv/moe_coop_bf16.spv");
+const MOE_COOP_FP8: &[u8] = include_bytes!("../spv/moe_coop_fp8.spv");
+const MOE_COOP_INT4: &[u8] = include_bytes!("../spv/moe_coop_int4.spv");
+const MOE_COOP_GGUF: &[u8] = include_bytes!("../spv/moe_coop_gguf.spv");
 const MATVEC_GGUF_Q8: &[u8] = include_bytes!("../spv/matvec_gguf_q8.spv");
 const QUANT_Q8: &[u8] = include_bytes!("../spv/quant_q8.spv");
 
@@ -87,6 +91,10 @@ pub const SPIRV: &[(&str, &[u8])] = &[
     ("matvec_gguf", MATVEC_GGUF),
     ("matmul_coop_gguf", MATMUL_COOP_GGUF),
     ("moe_matvec_gguf", MOE_MATVEC_GGUF),
+    ("moe_coop_bf16", MOE_COOP_BF16),
+    ("moe_coop_fp8", MOE_COOP_FP8),
+    ("moe_coop_int4", MOE_COOP_INT4),
+    ("moe_coop_gguf", MOE_COOP_GGUF),
     ("matvec_gguf_q8", MATVEC_GGUF_Q8),
     ("quant_q8", QUANT_Q8),
     ("silu_mul", SILU_MUL),
@@ -160,6 +168,29 @@ impl Coop {
         shape: CoopShape,
         extra: &[u32],
     ) -> Result<Self> {
+        Self::build(ctx, name, spirv, shape, extra, false)
+    }
+
+    /// The mixture-of-experts builds (`moe_coop_*.comp`): expert lists and counts at bindings 5 and 6, and
+    /// two more push constants.
+    fn moe(
+        ctx: &Context,
+        name: &str,
+        spirv: &[u8],
+        shape: CoopShape,
+        extra: &[u32],
+    ) -> Result<Self> {
+        Self::build(ctx, name, spirv, shape, extra, true)
+    }
+
+    fn build(
+        ctx: &Context,
+        name: &str,
+        spirv: &[u8],
+        shape: CoopShape,
+        extra: &[u32],
+        moe: bool,
+    ) -> Result<Self> {
         let subgroups = (COOP_THREADS / ctx.info().subgroup_size.max(1)).clamp(2, 16);
         let (wm, wn, sgm, sgn, bk) = match shape {
             CoopShape::Strip => (1, 1, 1, subgroups, 128),
@@ -175,7 +206,11 @@ impl Coop {
             .into_iter()
             .chain(extra.iter().copied())
             .collect();
-        let kernel = ctx.kernel(name, spirv, 5, MATMUL_PUSH, &spec)?;
+        let kernel = if moe {
+            ctx.kernel(name, spirv, 7, MATMUL_PUSH + 8, &spec)?
+        } else {
+            ctx.kernel(name, spirv, 5, MATMUL_PUSH, &spec)?
+        };
         Ok(Self {
             kernel,
             max_rows,
@@ -370,6 +405,8 @@ struct GgufKernels {
     matvec: HashMap<u32, Vec<Kernel>>,
     coop: HashMap<u32, Vec<Coop>>,
     moe: HashMap<u32, Vec<Kernel>>,
+    /// The mixture-of-experts GEMM per type, on devices with cooperative matrices.
+    moe_coop: HashMap<u32, Coop>,
     /// The int8-activation `IQ3_XXS` matvec (per row count), `quant_q8` and its scratch, on
     /// devices with accelerated packed int8 dot products.
     q8: Option<Q8Kernels>,
@@ -424,6 +461,9 @@ pub struct Kernels {
     gate_mul: Kernel,
     /// Per weight format, builds of [`MOE_ROWS`] pairs per workgroup.
     moe_matvec: [Vec<Kernel>; 3],
+    /// Per weight format, the mixture-of-experts GEMM (the 128 x 128 block build), on devices with cooperative
+    /// matrices.
+    moe_coop: Option<[Coop; 3]>,
     moe_route: Kernel,
     moe_combine: Kernel,
 }
@@ -601,6 +641,18 @@ impl Kernels {
                     rows("fp8", MOE_MATVEC_FP8)?,
                     rows("int4", MOE_MATVEC_INT4)?,
                 ]
+            },
+            moe_coop: if ctx.info().float16 && ctx.info().coop_f16.contains(&[16, 16, 16]) {
+                let build = |f: &str, spirv: &[u8]| {
+                    Coop::moe(ctx, &format!("moe_coop_{f}"), spirv, CoopShape::Block, &[])
+                };
+                Some([
+                    build("bf16", MOE_COOP_BF16)?,
+                    build("fp8", MOE_COOP_FP8)?,
+                    build("int4", MOE_COOP_INT4)?,
+                ])
+            } else {
+                None
             },
             moe_route: ctx.kernel("moe_route", MOE_ROUTE, 4, 20, &[])?,
             moe_combine: ctx.kernel("moe_combine", MOE_COMBINE, 3, 12, &[])?,
@@ -906,7 +958,8 @@ impl Kernels {
     /// The experts' matmuls after [`moe_route`](Self::moe_route): `w` stacks every expert's
     /// `[n, k]` weight (`[E * n, k]`); for each pair, `y[pair, :] (+)= W_e . x[pair / xdiv, :]`
     /// (`xdiv = top_k` reads the token rows, 1 the pairs' own rows). `y` has `rows * top_k` rows.
-    #[allow(clippy::too_many_arguments)]
+    /// From 1.5 pairs per expert it runs on the GEMM (see [`moe_uses_gemm`](Self::moe_uses_gemm)).
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)] // checks, then one dispatch
     pub fn moe_matmul<'a>(
         &'a self,
         rec: &mut Recorder<'a>,
@@ -1003,6 +1056,16 @@ impl Kernels {
             .u(n)
             .u(cap)
             .u(xdiv);
+        // From 1.5 pairs per expert (prefill, batched decode): the GEMM on the matrix units.
+        if let Some(c) = self.moe_coop_build(&w, pairs, experts, k) {
+            let [gx, gy] = spread(&self.ctx, cap.div_ceil(c.bm) * n.div_ceil(c.bn));
+            return rec.dispatch(
+                &c.kernel,
+                &[x, w.data, y, scales, y, lists, counts],
+                &push.0,
+                [gx, gy, experts],
+            );
+        }
         // Few pairs per expert (decode): one per workgroup; else 8 sharing each weight load.
         let i = usize::from(pairs > 2 * experts);
         let nr = MOE_ROWS[i];
@@ -1020,6 +1083,30 @@ impl Kernels {
             &push.0,
             [n.div_ceil(MATVEC_COLS), experts, rows.div_ceil(nr)],
         )
+    }
+
+    /// Whether [`moe_matmul`](Self::moe_matmul) of weight `w` over `pairs` (rows times top k)
+    /// spread over `experts`, with input width `k`, runs on the GEMM (the matrix units) rather
+    /// than the matvec.
+    pub fn moe_uses_gemm(&self, w: &WeightRef<'_>, pairs: u32, experts: u32, k: u32) -> bool {
+        self.moe_coop_build(w, pairs, experts, k).is_some()
+    }
+
+    /// The mixture-of-experts GEMM, if it is used for `pairs` spread over `experts`: on devices with
+    /// cooperative matrices, from 1.5 pairs per expert on average (measured on a 7900 XTX with
+    /// Qwen3-30B-A3B int4: it ties the matvec at 1, is 18% faster at 1.5 and more than twice
+    /// as fast from 4 on), unless `BELLOWS_MOE_GEMM=0`.
+    fn moe_coop_build(&self, w: &WeightRef<'_>, pairs: u32, experts: u32, k: u32) -> Option<&Coop> {
+        if 2 * u64::from(pairs) < 3 * u64::from(experts)
+            || std::env::var("BELLOWS_MOE_GEMM").is_ok_and(|v| v == "0")
+        {
+            return None;
+        }
+        let c = match w.format {
+            WeightFormat::Gguf { ty } => self.gguf.moe_coop.get(&ty)?,
+            f => &self.moe_coop.as_ref()?[f.index()],
+        };
+        k.is_multiple_of(c.bk).then_some(c)
     }
 
     /// `h[r, :] += sum_s weights[r, s] * y[r * top_k + s, :]`.
@@ -1419,6 +1506,16 @@ impl Kernels {
                     })
                     .collect::<Result<Vec<_>>>()?;
                 self.gguf.moe.insert(ty, k);
+            }
+            if moe && self.moe_coop.is_some() && !self.gguf.moe_coop.contains_key(&ty) {
+                let c = Coop::moe(
+                    &ctx,
+                    &format!("moe_coop_gguf{ty}"),
+                    MOE_COOP_GGUF,
+                    CoopShape::Block,
+                    &[ty],
+                )?;
+                self.gguf.moe_coop.insert(ty, c);
             }
         }
         Ok(())

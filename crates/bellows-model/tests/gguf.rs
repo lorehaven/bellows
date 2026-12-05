@@ -172,3 +172,139 @@ fn q8_round(x: &[f32]) -> Vec<f32> {
         })
         .collect()
 }
+
+/// The mixture-of-experts matmul with GGUF experts, every type: decode-sized batches (matvec) and
+/// prefill-sized ones (the GEMM where the device has cooperative matrices), each pair's output
+/// against the dequantized weights on the CPU.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn gpu_moe_matmul_every_type() {
+    use bellows_core::ops;
+    use bellows_kernels::{Kernels, MoeShape, WeightFormat, WeightRef};
+    use bellows_vk::{Context, MemoryKind};
+    if std::env::var_os("BELLOWS_SKIP_GPU").is_some() {
+        return;
+    }
+    let text = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/data/gguf_blocks.json"
+    ))
+    .unwrap();
+    let cases = quench_serde::json::parse(&text).unwrap();
+    let ctx = Context::new(None).unwrap();
+    let mut kernels = Kernels::new(&ctx).unwrap();
+    let f32b = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+    let u32s = |b: Vec<u8>| -> Vec<u32> {
+        b.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect()
+    };
+    let f32s = |b: Vec<u8>| -> Vec<f32> {
+        b.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect()
+    };
+    let (experts, n, top_k, per_row) = (4usize, 40usize, 2usize, 8usize);
+    for (name, case) in cases.as_object().unwrap() {
+        let t = ty(name);
+        let raw = hex(case.get("raw").and_then(Value::as_str).unwrap());
+        let blocks: Vec<&[u8]> = raw.chunks_exact(t.block_bytes()).collect();
+        let mut wrows = Vec::new();
+        for r in 0..experts * n {
+            for b in 0..per_row {
+                wrows.extend_from_slice(blocks[(r + b) % 3]);
+            }
+        }
+        let wf = t.dequantize(&wrows).unwrap();
+        let k = per_row * t.block_elems();
+        kernels.prepare_gguf(&[t.id()], true).unwrap();
+        let bw = ctx.buffer_from(&t.to_slots(&wrows)).unwrap();
+        let w = WeightRef {
+            data: bw.all(),
+            scales: None,
+            format: WeightFormat::Gguf { ty: t.id() },
+            bias: None,
+        };
+        // One row: 2 pairs over 4 experts (matvec); then the GEMM.
+        for rows in [1usize, 100, 600] {
+            let pairs = rows * top_k;
+            let shape = MoeShape {
+                rows: rows as u32,
+                experts: experts as u32,
+                top_k: top_k as u32,
+                cap: rows as u32,
+            };
+            let logits: Vec<f32> = (0..rows * experts)
+                .map(|i| ((i * 53 % 97) as f32 / 40.0) - 1.2)
+                .collect();
+            let bl = ctx.buffer_from(&f32b(&logits)).unwrap();
+            let weights = ctx.buffer((pairs * 4) as u64, MemoryKind::Device).unwrap();
+            let lists = ctx
+                .buffer((experts * rows * 4) as u64, MemoryKind::Device)
+                .unwrap();
+            let counts = ctx
+                .buffer((experts * 4) as u64, MemoryKind::Device)
+                .unwrap();
+            let x: Vec<f32> = (0..rows * k)
+                .map(|i| ((i * 37 % 101) as f32 / 50.0) - 1.0)
+                .collect();
+            let bx = ctx.buffer_from(&f32b(&x)).unwrap();
+            let by = ctx.buffer_from(&f32b(&vec![1e30; pairs * n])).unwrap();
+            let mut rec = ctx.record().unwrap();
+            kernels
+                .moe_route(
+                    &mut rec,
+                    bl.all(),
+                    weights.all(),
+                    lists.all(),
+                    counts.all(),
+                    shape,
+                    true,
+                )
+                .unwrap();
+            kernels
+                .moe_matmul(
+                    &mut rec,
+                    bx.all(),
+                    w,
+                    by.all(),
+                    [lists.all(), counts.all()],
+                    shape,
+                    n as u32,
+                    k as u32,
+                    top_k as u32,
+                    false,
+                )
+                .unwrap();
+            rec.submit().unwrap();
+            let counts_v = u32s(ctx.download(&counts, 0, (experts * 4) as u64).unwrap());
+            let lists_v = u32s(
+                ctx.download(&lists, 0, (experts * rows * 4) as u64)
+                    .unwrap(),
+            );
+            let got = f32s(ctx.download(&by, 0, (pairs * n * 4) as u64).unwrap());
+            let mut want = vec![0f32; pairs * n];
+            for e in 0..experts {
+                let we = &wf[e * n * k..(e + 1) * n * k];
+                for &pair in &lists_v[e * rows..e * rows + counts_v[e] as usize] {
+                    let r = pair as usize / top_k;
+                    let y = ops::matmul_t(&x[r * k..(r + 1) * k], we, 1, n, k);
+                    want[pair as usize * n..(pair as usize + 1) * n].copy_from_slice(&y);
+                }
+            }
+            let scale = want.iter().fold(0f32, |a, v| a.max(v.abs())).max(1e-6);
+            let diff = ops::max_abs_diff(&got, &want) / scale;
+            assert!(diff < 2e-3, "{name} rows {rows}: relative {diff}");
+            let gemm = kernels.moe_uses_gemm(&w, pairs as u32, experts as u32, k as u32);
+            assert_eq!(
+                gemm,
+                kernels.has_coop() && rows >= 100,
+                "{name} rows {rows}"
+            );
+        }
+    }
+}

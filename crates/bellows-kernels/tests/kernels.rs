@@ -1639,3 +1639,244 @@ fn argmax_matches_reference() {
         );
     }
 }
+
+/// Routes `rows` random tokens over `experts` (top `top_k`), runs `moe_matmul` with weight `w`
+/// (dequantized: `wf`, `[experts * n, k]`) and checks every pair's output row against the CPU,
+/// for both inputs (`xdiv` = `top_k`: the token rows; 1: the pairs' own rows). Returns whether
+/// the GEMM ran.
+#[allow(clippy::too_many_arguments)]
+fn moe_case(
+    g: &Gpu,
+    w: WeightRef<'_>,
+    wf: &[f32],
+    experts: usize,
+    n: usize,
+    k: usize,
+    rows: usize,
+    top_k: usize,
+) -> bool {
+    use bellows_kernels::MoeShape;
+    let pairs = rows * top_k;
+    let shape = MoeShape {
+        rows: rows as u32,
+        experts: experts as u32,
+        top_k: top_k as u32,
+        cap: rows as u32,
+    };
+    let logits = g
+        .ctx
+        .buffer_from(&f32_bytes(&values(rows * experts, 11)))
+        .unwrap();
+    let weights = g
+        .ctx
+        .buffer((pairs * 4) as u64, MemoryKind::Device)
+        .unwrap();
+    let lists = g
+        .ctx
+        .buffer((experts * rows * 4) as u64, MemoryKind::Device)
+        .unwrap();
+    let counts = g
+        .ctx
+        .buffer((experts * 4) as u64, MemoryKind::Device)
+        .unwrap();
+    let mut rec = g.ctx.record().unwrap();
+    g.k.moe_route(
+        &mut rec,
+        logits.all(),
+        weights.all(),
+        lists.all(),
+        counts.all(),
+        shape,
+        true,
+    )
+    .unwrap();
+    rec.submit().unwrap();
+    let counts_v: Vec<u32> = g
+        .ctx
+        .download(&counts, 0, (experts * 4) as u64)
+        .unwrap()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| u32::from_le_bytes(*c))
+        .collect();
+    let lists_v: Vec<u32> = g
+        .ctx
+        .download(&lists, 0, (experts * rows * 4) as u64)
+        .unwrap()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| u32::from_le_bytes(*c))
+        .collect();
+    assert_eq!(counts_v.iter().sum::<u32>() as usize, pairs);
+    for xdiv in [top_k, 1] {
+        let x_rows = if xdiv == 1 { pairs } else { rows };
+        let x = values(x_rows * k, 13);
+        let bx = g.ctx.buffer_from(&f32_bytes(&x)).unwrap();
+        // A sentinel in every output: each pair must be written.
+        let by = g
+            .ctx
+            .buffer_from(&f32_bytes(&vec![1e30; pairs * n]))
+            .unwrap();
+        let mut rec = g.ctx.record().unwrap();
+        g.k.moe_matmul(
+            &mut rec,
+            bx.all(),
+            w,
+            by.all(),
+            [lists.all(), counts.all()],
+            shape,
+            n as u32,
+            k as u32,
+            xdiv as u32,
+            false,
+        )
+        .unwrap();
+        rec.submit().unwrap();
+        let got = read(g, &by, pairs * n);
+        let mut want = vec![0f32; pairs * n];
+        for e in 0..experts {
+            let we = &wf[e * n * k..(e + 1) * n * k];
+            for &pair in &lists_v[e * rows..e * rows + counts_v[e] as usize] {
+                let r = pair as usize / xdiv;
+                let y = ops::matmul_t(&x[r * k..(r + 1) * k], we, 1, n, k);
+                want[pair as usize * n..(pair as usize + 1) * n].copy_from_slice(&y);
+            }
+        }
+        let scale = want.iter().fold(0f32, |a, v| a.max(v.abs()));
+        let diff = ops::max_abs_diff(&got, &want) / scale;
+        assert!(
+            diff < 2e-3,
+            "{:?} rows {rows} xdiv {xdiv}: relative {diff}",
+            w.format
+        );
+    }
+    g.k.moe_uses_gemm(&w, pairs as u32, experts as u32, k as u32)
+}
+
+/// The mixture-of-experts matmul on decode-sized batches (matvec) and prefill-sized ones (the GEMM,
+/// where the device has cooperative matrices), bf16, fp8 and int4 experts.
+#[test]
+fn moe_matmul_matches_reference() {
+    let Some(g) = gpu() else { return };
+    let (experts, n, k, top_k) = (8usize, 96usize, 256usize, 2usize);
+    let wv = values(experts * n * k, 3);
+    // bf16
+    let (wb, wf_bf16) = bf16(&wv);
+    let bw_bf16 = g.ctx.buffer_from(&wb).unwrap();
+    // fp8, one scale per output row (bn 1, bk k).
+    let s = 0.01f32;
+    let q8: Vec<u8> = wv.iter().map(|v| f32_to_f8e4m3(v / s)).collect();
+    let wf_fp8: Vec<f32> = q8.iter().map(|&b| f8e4m3_to_f32(b) * s).collect();
+    let bw_fp8 = g.ctx.buffer_from(&q8).unwrap();
+    let bs_fp8 = g
+        .ctx
+        .buffer_from(&f32_bytes(&vec![s; experts * n]))
+        .unwrap();
+    // int4, groups of 32 with scale 0.01 and zero 8.
+    let q4: Vec<u32> = wv
+        .iter()
+        .map(|v| ((v * 8.0 + 8.0) as u32).min(15))
+        .collect();
+    let packed: Vec<u32> = q4
+        .chunks(8)
+        .map(|c| {
+            c.iter()
+                .enumerate()
+                .fold(0u32, |a, (i, v)| a | (v << (4 * i)))
+        })
+        .collect();
+    let sz = f16_to_f32(f32_to_f16(0.01));
+    let wf_int4: Vec<f32> = q4.iter().map(|&q| (q as f32 - 8.0) * sz).collect();
+    let bw_int4 = g.ctx.buffer_from(&u32_bytes(&packed)).unwrap();
+    let word = u32::from(f32_to_f16(0.01)) | (u32::from(f32_to_f16(8.0)) << 16);
+    let bs_int4 = g
+        .ctx
+        .buffer_from(&u32_bytes(&vec![word; experts * n * k / 32]))
+        .unwrap();
+    let cases = [
+        (
+            WeightRef {
+                data: bw_bf16.all(),
+                scales: None,
+                format: WeightFormat::Bf16,
+                bias: None,
+            },
+            &wf_bf16,
+        ),
+        (
+            WeightRef {
+                data: bw_fp8.all(),
+                scales: Some(bs_fp8.all()),
+                format: WeightFormat::Fp8 {
+                    bn: 1,
+                    bk: k as u32,
+                },
+                bias: None,
+            },
+            &wf_fp8,
+        ),
+        (
+            WeightRef {
+                data: bw_int4.all(),
+                scales: Some(bs_int4.all()),
+                format: WeightFormat::Int4 { group: 32 },
+                bias: None,
+            },
+            &wf_int4,
+        ),
+    ];
+    for (w, wf) in cases {
+        // Decode (one pair per expert or so), a few dozen pairs per expert, a few hundred.
+        for rows in [3usize, 100, 600] {
+            let gemm = moe_case(&g, w, wf, experts, n, k, rows, top_k);
+            assert_eq!(
+                gemm,
+                g.k.has_coop() && rows >= 100,
+                "{:?} rows {rows}",
+                w.format
+            );
+        }
+    }
+}
+
+/// FP8 experts with 128 x 128 block scales (each block its own scale), through the matvec and
+/// the GEMM.
+#[test]
+fn moe_matmul_fp8_block_scales_match_reference() {
+    let Some(g) = gpu() else { return };
+    let (experts, n, k, top_k) = (8usize, 256usize, 256usize, 2usize);
+    let wv = values(experts * n * k, 5);
+    let (bn, bk) = (128usize, 128usize);
+    let kb = k / bk;
+    let scales: Vec<f32> = (0..experts * n / bn * kb)
+        .map(|i| 0.002 + 0.001 * (i % 7) as f32)
+        .collect();
+    let scale = |i: usize| scales[(i / k / bn) * kb + (i % k) / bk];
+    let q8: Vec<u8> = wv
+        .iter()
+        .enumerate()
+        .map(|(i, v)| f32_to_f8e4m3(v / scale(i)))
+        .collect();
+    let wf: Vec<f32> = q8
+        .iter()
+        .enumerate()
+        .map(|(i, &b)| f8e4m3_to_f32(b) * scale(i))
+        .collect();
+    let bw = g.ctx.buffer_from(&q8).unwrap();
+    let bs = g.ctx.buffer_from(&f32_bytes(&scales)).unwrap();
+    let w = WeightRef {
+        data: bw.all(),
+        scales: Some(bs.all()),
+        format: WeightFormat::Fp8 {
+            bn: bn as u32,
+            bk: bk as u32,
+        },
+        bias: None,
+    };
+    for rows in [3usize, 21, 100] {
+        let gemm = moe_case(&g, w, &wf, experts, n, k, rows, top_k);
+        assert_eq!(gemm, g.k.has_coop() && rows >= 21, "rows {rows}");
+    }
+}

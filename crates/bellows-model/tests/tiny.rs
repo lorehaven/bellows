@@ -1089,8 +1089,11 @@ fn build_moe(name: &str, formats: &[[Format; 2]]) -> (PathBuf, HashMap<String, V
 /// experts) match the CPU reference.
 ///
 /// A router near-tie (two experts within the GPU's rounding of each other) flips the choice
-/// and moves the logits by ~1e-2 whatever the format: one in 30 prompts of these models has
-/// one. So one prompt of the 8 may be off; a format or kernel bug shows in all of them.
+/// and moves the logits by ~1e-2 whatever the format, by ~0.3 when the flip is on the last
+/// token (the one compared). The whole-prompt pass runs on the f16-input expert GEMM, whose
+/// rounding differs from the f32 matvec's: in `tiny_moe_3_2`, seed 7 flips there (0.33; the
+/// matvec gives the same 0.35 with an fp8 KV cache instead), beside seed 4's tie. So two prompts
+/// of the 8 may be off; a format or kernel bug shows in all of them (the others stay near 1e-3).
 #[test]
 fn moe_experts_in_every_format_match_the_reference() {
     use Format::*;
@@ -1125,7 +1128,7 @@ fn moe_experts_in_every_format_match_the_reference() {
                 }
             }
             assert!(
-                off.len() <= 1,
+                off.len() <= 2,
                 "{name}, chunks of {chunk}: prompts off (seed, relative difference) {off:?}"
             );
         }

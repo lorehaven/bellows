@@ -1,0 +1,6 @@
+#version 450
+// Mixture-of-experts cooperative-matrix GEMM (prefill) with bf16 weights (body in
+// matmul_coop.glsl, MOE).
+#define W_BF16
+#define MOE
+#include "matmul_coop.glsl"

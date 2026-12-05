@@ -346,8 +346,8 @@ waits for M6.
 RedHatAI/Qwen3-30B-A3B-quantized.w4a16 (int4 compressed-tensors, 48 layers, 128 experts, top 8)
 loads in 7.8 s, 20.17 GiB on lorien. Greedy output equals HF transformers (weights dequantized to
 bf16 independently, CPU) for 40 tokens of a chat prompt. Speed: decode 70 tok/s (batch 1), 190
-(batch 8); prefill 1136 / 1421 tok/s, much slower than dense models: speeding up MoE prefill is
-open. Also: a MoE layer whose expert tensors differ in type (GGUF) is now refused at load
+(batch 8); prefill 1136 / 1421 tok/s, much slower than dense models. Done 2026-12-05: the MoE
+GEMM (`moe_coop_*`) prefills 3228 / 6524 tok/s and decodes 311 tok/s at batch 32 (219). Also: a MoE layer whose expert tensors differ in type (GGUF) is now refused at load
 instead of being read as one weight.
 
 ### GGUF (2026-12-04)
@@ -412,7 +412,7 @@ and the vLLM comparison against this build. Details on [Performance](guides/perf
 5. ~~M3~~ (see M3 progress); its exit check waits for M5 (Qwen3.5) and ossiriand.
 6. ~~M4 features~~ (see M4 progress); its exit check (Sage eval) waits for M6.
 7. M5: ~~biases (Bielik), XLM-RoBERTa + `/rerank`, Qwen3.5 hybrid, Qwen3-MoE, vision
-   encoder, GGUF, Qwen3.5-9B-FP8 check~~ (see M5 progress, GGUF); ~~a 30B-A3B real-size check~~ (done, see 30B-A3B MoE check); MoE prefill speed is open.
+   encoder, GGUF, Qwen3.5-9B-FP8 check~~ (see M5 progress, GGUF); ~~a 30B-A3B real-size check~~ (done, see 30B-A3B MoE check); ~~MoE prefill speed~~ (done: the MoE GEMM).
 8. Release prep (done, not released): metadata inherited from the workspace (MIT, readme),
    path deps carry `registry = "ennor"`, `.anvil.toml` lists the 10 crates for `anvil release`
    and installs the `bellows` CLI (`.anvil.secret.toml` is the user's, as in quench);

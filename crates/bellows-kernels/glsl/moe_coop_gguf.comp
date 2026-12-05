@@ -1,0 +1,7 @@
+#version 450
+// Mixture-of-experts cooperative-matrix GEMM (prefill) with GGUF block weights, the ggml type in
+// specialization constant 5 (body in matmul_coop.glsl, MOE).
+#define W_GGUF
+#define GGML_TYPE_ID 5
+#define MOE
+#include "matmul_coop.glsl"
