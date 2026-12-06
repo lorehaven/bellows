@@ -39,7 +39,7 @@ Kernels whose block count can exceed the x limit (matmul column blocks, norm row
 `weights.glsl` lets one kernel body (matvec, GEMM, MoE matvec) run on every weight format. The including file defines one of `W_BF16`, `W_FP8`, `W_INT4`, `W_GGUF` and gets:
 
 * the weight buffer at binding 1 (`uvec4 w[]` for bf16, `uvec2` for fp8, `uint` for int4 and GGUF), the scales or tables at binding 3, `y` at binding 2, `bias` at binding 4;
-* the shared push-constant block `m, n, k, accumulate, bn, bk, kblocks, has_bias, ystride` (36 bytes; the MoE kernels add `cap, xdiv`, 44 bytes);
+* the shared push-constant block `m, n, k, accumulate, bn, bk, kblocks, has_bias, ystride` (36 bytes; the MoE kernels add `cap, xdiv, experts`, 48 bytes);
 * `W_RAW wload(n, j)`: the raw load of the 8 weights `k = 8j .. 8j + 7` of row `n` (one `uvec4` of bf16, one `uvec2` of fp8, one `uint` of int4; for GGUF the 4 words `gguf_load` needs);
 * `wdecode(raw, n, j, out lo, out hi)`: the 8 weights as two `vec4`s, scaled;
 * for fp8 only, `fp8_late_scale()`: whether the scale is constant along `k` (`bk >= k` and `bn == 1` or `bn >= n`), and `fp8_column_scale(n)` = 256 x the scale of output `n`. The matvec then takes `fp8x4_raw` (no scale, no 2^8) and scales each output once, and the f16 GEMM stages the e4m3 bits moved into f16 bits (`fp8x4_half` in `common.glsl`, exact: the value x 2^-8) and scales in the epilogue. Scaling every weight, with two integer divisions per 8 weights to find its scale, held the GEMM to about a third of the bandwidth at decode batch sizes. 128 x 128 block scales keep `wdecode`;

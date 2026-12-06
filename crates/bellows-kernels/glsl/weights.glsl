@@ -43,7 +43,7 @@ float iq4nl_value(uint i) { return uintBitsToFloat(gtab_at(768u + i)); }
 
 layout(std430, binding = 2) buffer Y { float y[]; };
 
-// Push constants shared by the matmul kernels (MoE kernels add two); with `has_bias`, y[m, n] += bias[n]
+// Push constants shared by the matmul kernels (MoE kernels add three); with `has_bias`, y[m, n] += bias[n]
 // (binding 4). Rows of y are `ystride` floats apart (n, or wider when y is a column range of a
 // larger output).
 layout(push_constant) uniform P {
@@ -51,8 +51,8 @@ layout(push_constant) uniform P {
     uint bn; uint bk; uint kblocks; uint has_bias;
     uint ystride;
 #if defined(MOE)
-    // Expert lists hold `cap` pair ids each; x row of a pair = pair / xdiv.
-    uint cap; uint xdiv;
+    // Expert lists hold `cap` pair ids each; x row of a pair = pair / xdiv; `experts` lists.
+    uint cap; uint xdiv; uint experts;
 #endif
 } p;
 layout(std430, binding = 4) readonly buffer B { float bias[]; };

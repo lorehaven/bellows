@@ -302,7 +302,9 @@ fn gpu_moe_matmul_every_type() {
             let gemm = kernels.moe_uses_gemm(&w, pairs as u32, experts as u32, k as u32);
             assert_eq!(
                 gemm,
-                kernels.has_coop() && rows >= 100,
+                kernels.has_coop()
+                    && rows >= 100
+                    && std::env::var("BELLOWS_MOE_GEMM").map_or(true, |v| v != "0"),
                 "{name} rows {rows}"
             );
         }

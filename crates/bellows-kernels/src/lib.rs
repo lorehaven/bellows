@@ -207,7 +207,7 @@ impl Coop {
             .chain(extra.iter().copied())
             .collect();
         let kernel = if moe {
-            ctx.kernel(name, spirv, 7, MATMUL_PUSH + 8, &spec)?
+            ctx.kernel(name, spirv, 7, MATMUL_PUSH + 12, &spec)?
         } else {
             ctx.kernel(name, spirv, 5, MATMUL_PUSH, &spec)?
         };
@@ -630,7 +630,7 @@ impl Kernels {
                                 &format!("moe_matvec_{f}x{nr}"),
                                 spirv,
                                 7,
-                                MATMUL_PUSH + 8,
+                                MATMUL_PUSH + 12,
                                 &[nr],
                             )
                         })
@@ -1055,7 +1055,8 @@ impl Kernels {
             .u(0)
             .u(n)
             .u(cap)
-            .u(xdiv);
+            .u(xdiv)
+            .u(experts);
         // From 1.5 pairs per expert (prefill, batched decode): the GEMM on the matrix units.
         if let Some(c) = self.moe_coop_build(&w, pairs, experts, k) {
             let [gx, gy] = spread(&self.ctx, cap.div_ceil(c.bm) * n.div_ceil(c.bn));
@@ -1069,6 +1070,11 @@ impl Kernels {
         // Few pairs per expert (decode): one per workgroup; else 8 sharing each weight load.
         let i = usize::from(pairs > 2 * experts);
         let nr = MOE_ROWS[i];
+        // A workgroup per tile (an expert's next nr pairs) and column block: at most `used`
+        // experts have pairs, each with one partly filled tile at most.
+        let used = experts.min(pairs);
+        let tiles = (pairs + used * (nr - 1)).div_ceil(nr);
+        let gy = tiles.min(65_535);
         let kernel = match w.format {
             WeightFormat::Gguf { ty } => &self
                 .gguf
@@ -1081,7 +1087,7 @@ impl Kernels {
             kernel,
             &[x, w.data, y, scales, y, lists, counts],
             &push.0,
-            [n.div_ceil(MATVEC_COLS), experts, rows.div_ceil(nr)],
+            [n.div_ceil(MATVEC_COLS), gy, tiles.div_ceil(gy)],
         )
     }
 
@@ -1093,9 +1099,11 @@ impl Kernels {
     }
 
     /// The mixture-of-experts GEMM, if it is used for `pairs` spread over `experts`: on devices with
-    /// cooperative matrices, from 1.5 pairs per expert on average (measured on a 7900 XTX with
-    /// Qwen3-30B-A3B int4: it ties the matvec at 1, is 18% faster at 1.5 and more than twice
-    /// as fast from 4 on), unless `BELLOWS_MOE_GEMM=0`.
+    /// cooperative matrices, from 1.5 pairs per expert on average, unless `BELLOWS_MOE_GEMM=0`.
+    /// Measured with 256 experts of Qwen3.5-35B-A3B's shapes (`examples/moe_bench.rs`, `Q4_K`
+    /// gate|up and `Q6_K` down): on an R9700 the GEMM is ahead from 1.5 (gate|up and down
+    /// together, 2.1 against 2.7 ms at 48 rows); on a 7900 XTX the tiled matvec stays ahead up
+    /// to about 8 pairs per expert. The server (R9700) sets the threshold.
     fn moe_coop_build(&self, w: &WeightRef<'_>, pairs: u32, experts: u32, k: u32) -> Option<&Coop> {
         if 2 * u64::from(pairs) < 3 * u64::from(experts)
             || std::env::var("BELLOWS_MOE_GEMM").is_ok_and(|v| v == "0")
@@ -1520,7 +1528,7 @@ impl Kernels {
                             &format!("moe_matvec_gguf{ty}x{nr}"),
                             MOE_MATVEC_GGUF,
                             7,
-                            MATMUL_PUSH + 8,
+                            MATMUL_PUSH + 12,
                             &[nr, ty],
                         )
                     })

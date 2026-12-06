@@ -1686,6 +1686,12 @@ fn argmax_matches_reference() {
     }
 }
 
+/// Whether the mixture-of-experts GEMM can run: cooperative matrices, and not turned off
+/// (`BELLOWS_MOE_GEMM=0` runs these tests on the matvec alone).
+fn moe_gemm_on(g: &Gpu) -> bool {
+    g.k.has_coop() && std::env::var("BELLOWS_MOE_GEMM").map_or(true, |v| v != "0")
+}
+
 /// Routes `rows` random tokens over `experts` (top `top_k`), runs `moe_matmul` with weight `w`
 /// (dequantized: `wf`, `[experts * n, k]`) and checks every pair's output row against the CPU,
 /// for both inputs (`xdiv` = `top_k`: the token rows; 1: the pairs' own rows). Returns whether
@@ -1879,7 +1885,7 @@ fn moe_matmul_matches_reference() {
             let gemm = moe_case(&g, w, wf, experts, n, k, rows, top_k);
             assert_eq!(
                 gemm,
-                g.k.has_coop() && rows >= 100,
+                moe_gemm_on(&g) && rows >= 100,
                 "{:?} rows {rows}",
                 w.format
             );
@@ -1923,6 +1929,6 @@ fn moe_matmul_fp8_block_scales_match_reference() {
     };
     for rows in [3usize, 21, 100] {
         let gemm = moe_case(&g, w, &wf, experts, n, k, rows, top_k);
-        assert_eq!(gemm, g.k.has_coop() && rows >= 21, "rows {rows}");
+        assert_eq!(gemm, moe_gemm_on(&g) && rows >= 21, "rows {rows}");
     }
 }
