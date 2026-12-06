@@ -284,7 +284,7 @@ Builds the GGUF pipelines of the given ggml types; types already built are skipp
 * matvec builds for 1-6 and 8 rows (`matvec_gguf{ty}x{nr}`, spec `[nr, ty, cpt]`, `cpt` 4 from 2 rows up);
 * for IQ3_XXS (18) on a device with `DeviceInfo::integer_dot`, once: the int8-activation builds `matvec_gguf_q8_18x{nr}` (same rows and spec), `quant_q8`, and its scratch (2 MiB of int8 x, 256 KiB of scales, device-local);
 * when `has_coop()`, the three GEMM builds (`matmul_coop_gguf{ty}_0`, `_1`, `_2` = strip, stack, block; spec `[wm, wn, sgm, sgn, bk, ty]`);
-* with `moe`, the MoE matvec builds for 1 and 8 pairs (`moe_matvec_gguf{ty}x{nr}`, spec `[nr, ty]`) and, when `has_coop()`, the MoE GEMM (`moe_coop_gguf{ty}`, block shape, spec `[wm, wn, sgm, sgn, bk, ty]`). A type prepared earlier without `moe` gets its MoE builds on a later call with `moe = true`.
+* with `moe`, the MoE matvec builds for 1, 2, 4 and 8 pairs (`moe_matvec_gguf{ty}x{nr}`, spec `[nr, ty]`) and, when `has_coop()`, the MoE GEMM (`moe_coop_gguf{ty}`, block shape, spec `[wm, wn, sgm, sgn, bk, ty]`). A type prepared earlier without `moe` gets its MoE builds on a later call with `moe = true`.
 
 On the first call with a non-empty `types`, uploads the i-quant tables buffer (784 u32 words, 3136 bytes) with `Context::buffer_from`.
 

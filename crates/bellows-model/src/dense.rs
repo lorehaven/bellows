@@ -889,7 +889,11 @@ impl DenseModel {
             router: dev(rows * c.moe.map_or(1, |m| m.experts) as u64)?,
             moe_weights: dev(rows * c.moe.map_or(1, |m| m.top_k) as u64)?,
             moe_lists: dev(rows * c.moe.map_or(1, |m| m.experts) as u64)?,
-            moe_counts: dev(c.moe.map_or(1, |m| m.experts) as u64)?,
+            // The experts' counts, then the matvec's tile table (one tile per pair, one more per expert).
+            moe_counts: dev(c
+                .moe
+                .map_or(1, |m| 2 * m.experts + rows as usize * m.top_k + 8)
+                as u64)?,
             moe_gate_up: dev(rows * c.moe.map_or(1, |m| m.top_k * 2 * m.intermediate) as u64)?,
             moe_act: dev(rows * c.moe.map_or(1, |m| m.top_k * m.intermediate) as u64)?,
             moe_y: dev(rows * c.moe.map_or(1, |m| m.top_k * c.hidden) as u64)?,
@@ -1942,7 +1946,7 @@ impl DenseModel {
                     let logits = w.router.slice(0, b(rows * ne))?;
                     let weights = w.moe_weights.slice(0, b(rows * tk))?;
                     let lists = w.moe_lists.slice(0, b(rows * ne))?;
-                    let counts = w.moe_counts.slice(0, b(ne))?;
+                    let counts = w.moe_counts.slice(0, b(2 * ne + rows * tk + 8))?;
                     let pairs = rows * tk;
                     let mgu = w.moe_gate_up.slice(0, b(pairs * 2 * mi))?;
                     let mact = w.moe_act.slice(0, b(pairs * mi))?;

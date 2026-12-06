@@ -1,0 +1,36 @@
+#version 450
+// The tile table of the MoE matvec (moe_matvec.glsl), built once per layer after moe_route so
+// that each of its many workgroups finds its tile with one read instead of a prefix sum.
+// c = counts [E], then the table: tile t is an expert's next `nr` pairs, entry = expert << 20 |
+// first pair index in that expert's list; the experts' tiles in order, then 0xffffffff up to
+// `bound` (the grid's tile count). One workgroup: a prefix sum of the tile counts over runs of
+// experts, then each thread writes its run's entries.
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) buffer C { uint c[]; };
+layout(push_constant) uniform P { uint experts; uint nr; uint bound; } p;
+
+shared uint sums[256];
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint per = (p.experts + 255u) / 256u;
+    uint e0 = min(t * per, p.experts);
+    uint e1 = min(e0 + per, p.experts);
+    uint mine = 0;
+    for (uint e = e0; e < e1; e++) mine += (c[e] + p.nr - 1u) / p.nr;
+    sums[t] = mine;
+    barrier();
+    for (uint d = 1; d < 256u; d <<= 1) {
+        uint v = t >= d ? sums[t - d] : 0u;
+        barrier();
+        sums[t] += v;
+        barrier();
+    }
+    uint at = sums[t] - mine;
+    uint total = sums[255];
+    for (uint e = e0; e < e1; e++) {
+        uint n = c[e];
+        for (uint m0 = 0; m0 < n; m0 += p.nr) c[p.experts + at++] = (e << 20) | m0;
+    }
+    for (uint i = total + t; i < p.bound; i += 256u) c[p.experts + i] = 0xffffffffu;
+}

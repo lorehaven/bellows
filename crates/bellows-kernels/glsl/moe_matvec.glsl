@@ -6,9 +6,9 @@
 // m = pairs (y rows). As matvec.glsl otherwise: COLS columns of 64 threads, NR pairs per
 // workgroup sharing each weight load. No bias.
 // Work is cut into tiles: an expert's pairs NR at a time, the experts in order. Workgroup
-// (x, t) is columns x * COLS.. of tile t, found from the counts (a prefix sum over the
-// experts' tile counts); tiles past the last exit. So only tiles that can exist are launched,
-// not E times the row count (a decode batch leaves most experts empty).
+// (x, t) is columns x * COLS.. of tile t, looked up in the table of moe_tiles; entries past the
+// last tile are 0xffffffff and exit. So only tiles that can exist are launched, not E times the
+// row count (a decode batch leaves most experts empty).
 // Grid: x = ceil(N / COLS), t = y + z * (grid y) < an upper bound of the tile count.
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_basic : require
@@ -21,51 +21,19 @@ layout(std430, binding = 0) readonly buffer X { vec4 x[]; };
 layout(std430, binding = 5) readonly buffer Lists { uint lists[]; };
 layout(std430, binding = 6) readonly buffer Counts { uint counts[]; };
 shared float part[COLS][8][NR];
-shared uint tile_sum[64 * COLS];
-shared uint tile_e;
-shared uint tile_m0;
 
 void main() {
     uint lane = gl_LocalInvocationID.x;
     uint col = gl_LocalInvocationID.y;
-    uint n = gl_WorkGroupID.x * COLS + col;
     uint tile = gl_WorkGroupID.y + gl_WorkGroupID.z * gl_NumWorkGroups.y;
-    // This workgroup's tile: each thread counts the tiles of a run of experts, then an
-    // inclusive prefix sum over the threads (Hillis-Steele) gives every run's first tile.
-    const uint T = 64 * COLS;
-    uint lid = gl_LocalInvocationIndex;
-    uint per = (p.experts + T - 1) / T;
-    uint e0 = min(lid * per, p.experts);
-    uint e1 = min(e0 + per, p.experts);
-    uint mine = 0;
-    for (uint e = e0; e < e1; e++) mine += (counts[e] + NR - 1) / NR;
-    tile_sum[lid] = mine;
-    if (lid == 0) tile_e = 0xffffffffu;
-    barrier();
-    for (uint d = 1; d < T; d <<= 1) {
-        uint v = lid >= d ? tile_sum[lid - d] : 0u;
-        barrier();
-        tile_sum[lid] += v;
-        barrier();
-    }
-    uint start = tile_sum[lid] - mine;
-    if (tile >= start && tile < start + mine) {
-        uint t = tile - start;
-        for (uint e = e0; e < e1; e++) {
-            uint c = (counts[e] + NR - 1) / NR;
-            if (t < c) {
-                tile_e = e;
-                tile_m0 = t * NR;
-                break;
-            }
-            t -= c;
-        }
-    }
-    barrier();
-    uint e = tile_e;
-    if (e == 0xffffffffu) return;
+    // This workgroup's tile, from the table moe_tiles built after the routing (in `counts`,
+    // behind the E counts): expert and the index of the tile's first pair in the expert's list.
+    uint entry = counts[p.experts + tile];
+    if (entry == 0xffffffffu) return;
+    uint e = entry >> 20;
     uint count = counts[e];
-    uint m0 = tile_m0;
+    uint m0 = entry & 0xfffffu;
+    uint n = gl_WorkGroupID.x * COLS + col;
     uint nn = e * p.n + n;
     float acc[NR];
     for (uint i = 0; i < NR; i++) acc[i] = 0.0;

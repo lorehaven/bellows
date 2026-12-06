@@ -246,8 +246,9 @@ fn gpu_moe_matmul_every_type() {
             let lists = ctx
                 .buffer((experts * rows * 4) as u64, MemoryKind::Device)
                 .unwrap();
+            // The experts' counts, then the tile table.
             let counts = ctx
-                .buffer((experts * 4) as u64, MemoryKind::Device)
+                .buffer(((2 * experts + pairs + 8) * 4) as u64, MemoryKind::Device)
                 .unwrap();
             let x: Vec<f32> = (0..rows * k)
                 .map(|i| ((i * 37 % 101) as f32 / 50.0) - 1.0)

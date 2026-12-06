@@ -176,7 +176,7 @@ kernels.moe_matmul(&mut rec, act.all(), down, y.all(), [lists.all(), counts.all(
 kernels.moe_combine(&mut rec, h.all(), y.all(), weights.all(), rows, dim, top_k)?;
 ```
 
-`moe_route` zeroes `counts` itself. Pitfalls: `cap >= rows`; `experts <= 1024`, `top_k <= min(16, experts)`; `moe_matmul` takes no bias; for GGUF experts call `prepare_gguf(types, true)` first.
+`moe_route` zeroes `counts` itself, and `counts` needs `2 * experts + rows * top_k + 8` words (the experts' counts, then the matvec's tile table). Pitfalls: `cap >= rows`; `experts <= 1024`, `top_k <= min(16, experts)`; `moe_matmul` takes no bias; for GGUF experts call `prepare_gguf(types, true)` first.
 
 ## 9. Gated DeltaNet (Qwen3.5 linear attention)
 

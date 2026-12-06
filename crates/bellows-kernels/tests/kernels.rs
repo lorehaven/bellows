@@ -1727,9 +1727,10 @@ fn moe_case(
         .ctx
         .buffer((experts * rows * 4) as u64, MemoryKind::Device)
         .unwrap();
+    // The experts' counts, then the tile table (at most one tile per pair, plus one per expert).
     let counts = g
         .ctx
-        .buffer((experts * 4) as u64, MemoryKind::Device)
+        .buffer(((2 * experts + pairs + 8) * 4) as u64, MemoryKind::Device)
         .unwrap();
     let mut rec = g.ctx.record().unwrap();
     g.k.moe_route(
@@ -1929,6 +1930,10 @@ fn moe_matmul_fp8_block_scales_match_reference() {
     };
     for rows in [3usize, 21, 100] {
         let gemm = moe_case(&g, w, &wf, experts, n, k, rows, top_k);
-        assert_eq!(gemm, moe_gemm_on(&g) && rows >= 21, "rows {rows}");
+        assert_eq!(
+            gemm,
+            moe_gemm_on(&g) && rows * top_k >= 6 * experts,
+            "rows {rows}"
+        );
     }
 }

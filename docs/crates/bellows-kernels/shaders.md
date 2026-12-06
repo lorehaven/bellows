@@ -81,23 +81,31 @@ The first, simple kernel (`MatmulKind::Basic`): bf16 weights only, no bias, no s
 
 ### `moe_route`
 
-Routing, one thread per token row: softmax of `logits [rows, E]` (max-subtracted), top `k` by repeated arg-max over the logits (ties to the lower index; a 1024-bit `taken` mask), weights `exp(logit - max) / sum`, renormalised by their sum when `renorm`. Appends `row * k + slot` to `lists[expert * cap + atomicAdd(counts[expert], 1)]`.
+Routing, one workgroup (64 threads) per token row: the row's logits go to shared memory (strided loads), the max and the sum of `exp(logit - max)` are parallel reductions, then `k` rounds each take the arg-max over the experts not yet taken (larger logit wins, ties to the lower index; a 1024-bit `taken` mask in shared memory) with a parallel reduction; weights `exp(logit - max) / sum`, renormalised by their sum when `renorm`. Appends `row * k + slot` to `lists[expert * cap + atomicAdd(counts[expert], 1)]`. It replaced a thread per row looping over all experts `k + 2` times with dependent loads, which took about 230 us per layer in a Qwen3.5-35B-A3B decode step (256 experts, one token), half of the step; the profile charged it to the neighbouring commands. Batch-1 decode on the R9700 went from 52 to about 105 tok/s.
 
-* Bindings: 0 `logits`, 1 `weights [rows, k]`, 2 `lists [E, cap]`, 3 `counts [E]` (zeroed by the launcher with a fill).
-* Push: `rows, experts, k, cap, renorm` (20 bytes). Workgroup 64. Grid `[ceil(rows / 64), 1, 1]`.
-* Limits: 1024 experts (`taken[32]`), top 16 (`chosen[16]`, `w[16]`).
+* Bindings: 0 `logits`, 1 `weights [rows, k]`, 2 `lists [E, cap]`, 3 `counts` (the first `E` words are zeroed by the launcher with `zero_u32`; the words behind them are `moe_tiles`' table).
+* Push: `rows, experts, k, cap, renorm` (20 bytes). Workgroup 64. Grid `[rows, 1, 1]`.
+* Limits: 1024 experts (`lg[1024]`, `taken[32]`), top 16 (`chosen[16]`, `wsel[16]`).
+
+### `zero_u32`
+
+`x[i] = 0` for `i < n`. The launcher clears `counts` with it before `moe_route` (instead of `vkCmdFillBuffer`: a transfer command between compute dispatches). Binding 0 `x`, push `n` (4 bytes), workgroup 256, grid `[ceil(n / 256), 1, 1]`.
+
+### `moe_tiles`
+
+The tile table of the MoE matvec, built after `moe_route` in one workgroup of 256 threads: each thread sums `ceil(counts[e] / nr)` over a run of experts, an inclusive prefix sum over the threads gives each run's first tile, and each thread writes its experts' tiles to `c[experts + tile] = expert << 20 | first pair index in the list`; slots from the tile count up to `bound` get `0xffffffff`. Binding 0 `c` (the `counts` buffer: `E` counts, then the table), push `experts, nr, bound` (12 bytes), grid `[1, 1, 1]`.
 
 ### `moe_matvec_bf16`, `moe_matvec_fp8`, `moe_matvec_int4`, `moe_matvec_gguf` (body `moe_matvec.glsl`)
 
 The experts' matmuls: weights of all experts stacked as `[E * N, K]`; expert `e` processes the pair ids `lists[e * cap ..][.. counts[e]]`; `y[pair, :] (+)= W_e . x[pair / xdiv, :]`. As `matvec.glsl` otherwise (4 columns of 64 threads, `NR` pairs per workgroup sharing each weight load). No bias.
 
 * Bindings: 0 `x`, 1 `W`, 2 `y`, 3 scales / tables, 4 (unused; the launcher binds `y`), 5 `lists`, 6 `counts`.
-* Push: the 9 matmul fields plus `cap, xdiv, experts` (48 bytes). Spec: 0 `NR` (1 or 8); GGUF: 1 `GGML_TYPE`.
-* Grid: x = `ceil(N / 4)`; tile `t = y + z * (grid y)`. A tile is an expert's next `NR` pairs, the experts in order: each workgroup finds its own from `counts` (each of its 256 threads sums `ceil(count / NR)` over a run of `ceil(E / 256)` experts, an inclusive prefix sum over the threads in shared memory, and the thread whose run holds `t` writes the expert and first pair), and tiles past the last exit. The launcher sizes the grid to an upper bound of the tile count, not `E` times the row count: in a decode batch most experts have no pairs, and the old grid `[ceil(N / 4), E, ceil(rows / NR)]` launched mostly empty workgroups (Qwen3.5-35B-A3B, 256 experts, 32 rows: 97% empty; 3.5 ms per layer before, 1.16 ms after on lorien). Output row index is `pair * n` (no stride).
+* Push: the 9 matmul fields plus `cap, xdiv, experts` (48 bytes). Spec: 0 `NR` (1, 2, 4 or 8); GGUF: 1 `GGML_TYPE`.
+* Grid: x = `ceil(N / 4)`; tile `t = y + z * (grid y)`. A tile is an expert's next `NR` pairs, the experts in order: each workgroup reads its tile (expert and first pair) from the table `moe_tiles` built in `counts` behind the `E` counts (a first version found it in every workgroup with a 256-thread prefix sum over `counts`: 605 us against 535 us per call at 32 rows once the table replaced it), and tiles past the last exit (`0xffffffff`). The launcher sizes the grid to an upper bound of the tile count, not `E` times the row count: in a decode batch most experts have no pairs, and the old grid `[ceil(N / 4), E, ceil(rows / NR)]` launched mostly empty workgroups (Qwen3.5-35B-A3B, 256 experts, 32 rows: 97% empty; 3.5 ms per layer before, 1.16 ms after on lorien). Output row index is `pair * n` (no stride).
 
 ### `moe_coop_bf16`, `moe_coop_fp8`, `moe_coop_int4`, `moe_coop_gguf` (body `matmul_coop.glsl` with `MOE`)
 
-The experts' matmuls on the matrix units (prefill and batched decode; the launcher picks it from 1.5 pairs per expert). The cooperative-matrix GEMM with three changes under `MOE`: grid z is the expert `e`; the x grid covers `ceil(cap / BM)` row tiles times the column tiles and tiles past `ceil(counts[e] / BM)` row tiles exit (row tiles vary fastest, so workgroups in flight share the expert's weight tiles); each workgroup first copies its rows' pair ids from `lists` to shared memory (`pair_of[BM]`, the last pair repeated past the count), gathers x row `pair / xdiv` for each, reads weight row `e * N + n`, and scatters every output tile through the shared staging tile to `y[pair * N + n]` (no direct `coopMatStore`, as the rows are not contiguous). FP8 weights always decode in `stage` (no late scale: the column scales would be the expert's). No bias.
+The experts' matmuls on the matrix units (prefill and batched decode; the launcher picks it from 6 pairs per expert). The cooperative-matrix GEMM with three changes under `MOE`: grid z is the expert `e`; the x grid covers `ceil(cap / BM)` row tiles times the column tiles and tiles past `ceil(counts[e] / BM)` row tiles exit (row tiles vary fastest, so workgroups in flight share the expert's weight tiles); each workgroup first copies its rows' pair ids from `lists` to shared memory (`pair_of[BM]`, the last pair repeated past the count), gathers x row `pair / xdiv` for each, reads weight row `e * N + n`, and scatters every output tile through the shared staging tile to `y[pair * N + n]` (no direct `coopMatStore`, as the rows are not contiguous). FP8 weights always decode in `stage` (no late scale: the column scales would be the expert's). No bias.
 
 * Bindings: as `moe_matvec` (0 `x`, 1 `W`, 2 `y`, 3 scales / tables, 4 unused, 5 `lists`, 6 `counts`).
 * Push: the 9 matmul fields plus `cap, xdiv, experts` (48 bytes; `experts` unused). Spec: the five layout constants (built in the block shape only: 128 x 128 tiles, `BK` 32); GGUF: 5 `GGML_TYPE`.

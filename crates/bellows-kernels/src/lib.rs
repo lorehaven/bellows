@@ -42,6 +42,8 @@ const MOE_MATVEC_BF16: &[u8] = include_bytes!("../spv/moe_matvec_bf16.spv");
 const MOE_MATVEC_FP8: &[u8] = include_bytes!("../spv/moe_matvec_fp8.spv");
 const MOE_MATVEC_INT4: &[u8] = include_bytes!("../spv/moe_matvec_int4.spv");
 const MOE_ROUTE: &[u8] = include_bytes!("../spv/moe_route.spv");
+const ZERO_U32: &[u8] = include_bytes!("../spv/zero_u32.spv");
+const MOE_TILES: &[u8] = include_bytes!("../spv/moe_tiles.spv");
 const MOE_COMBINE: &[u8] = include_bytes!("../spv/moe_combine.spv");
 const MATVEC_GGUF: &[u8] = include_bytes!("../spv/matvec_gguf.spv");
 const MATMUL_COOP_GGUF: &[u8] = include_bytes!("../spv/matmul_coop_gguf.spv");
@@ -87,6 +89,8 @@ pub const SPIRV: &[(&str, &[u8])] = &[
     ("moe_matvec_fp8", MOE_MATVEC_FP8),
     ("moe_matvec_int4", MOE_MATVEC_INT4),
     ("moe_route", MOE_ROUTE),
+    ("zero_u32", ZERO_U32),
+    ("moe_tiles", MOE_TILES),
     ("moe_combine", MOE_COMBINE),
     ("matvec_gguf", MATVEC_GGUF),
     ("matmul_coop_gguf", MATMUL_COOP_GGUF),
@@ -465,7 +469,34 @@ pub struct Kernels {
     /// matrices.
     moe_coop: Option<[Coop; 3]>,
     moe_route: Kernel,
+    zero_u32: Kernel,
+    moe_tiles: Kernel,
     moe_combine: Kernel,
+}
+
+/// How the mixture-of-experts matvec cuts `pairs` spread over `experts` into tiles (an expert's next `nr`
+/// pairs): the kernel variant index, `nr`, the tile count upper bound (at most `min(experts,
+/// pairs)` experts have pairs, each with one partly filled tile at most) and the grid's `y`
+/// and total tile slots (`y` times its `z`; the slots past the bound hold no tile).
+fn moe_tile_grid(pairs: u32, experts: u32) -> (usize, u32, u32, u32, u32) {
+    // Measured on the R9700 with Qwen3.5-35B-A3B's shapes (examples/moe_bench.rs): one pair
+    // per workgroup is fastest up to 16 rows of top 8 (128 pairs), then two share each weight
+    // load up to 48 rows, four beyond; eight only pays where the GEMM would take over (which
+    // may be unavailable).
+    let i = if u64::from(pairs) * 2 <= u64::from(experts) {
+        0
+    } else if u64::from(pairs) <= u64::from(experts) * 3 / 2 {
+        1
+    } else if u64::from(pairs) < u64::from(experts) * MOE_GEMM_PAIRS_PER_EXPERT {
+        2
+    } else {
+        3
+    };
+    let nr = MOE_ROWS[i];
+    let used = experts.min(pairs);
+    let tiles = (pairs + used * (nr - 1)).div_ceil(nr);
+    let gy = tiles.min(65_535);
+    (i, nr, tiles, gy, gy * tiles.div_ceil(gy))
 }
 
 impl Kernels {
@@ -655,6 +686,8 @@ impl Kernels {
                 None
             },
             moe_route: ctx.kernel("moe_route", MOE_ROUTE, 4, 20, &[])?,
+            zero_u32: ctx.kernel("zero_u32", ZERO_U32, 1, 4, &[])?,
+            moe_tiles: ctx.kernel("moe_tiles", MOE_TILES, 1, 12, &[])?,
             moe_combine: ctx.kernel("moe_combine", MOE_COMBINE, 3, 12, &[])?,
         })
     }
@@ -939,8 +972,20 @@ impl Kernels {
             "lists",
             "moe_route",
         )?;
-        fits(&counts, u64::from(experts), "counts", "moe_route")?;
-        rec.fill(counts.prefix(u64::from(experts) * 4)?, 0)?;
+        let (_, nr, _, _, slots) = moe_tile_grid(rows * top_k, experts);
+        fits(
+            &counts,
+            u64::from(experts) + u64::from(slots),
+            "counts (the experts' counts and the tile table)",
+            "moe_route",
+        )?;
+        // A compute dispatch, not `rec.fill`: a transfer command between compute ones is slower.
+        rec.dispatch(
+            &self.zero_u32,
+            &[counts],
+            &Push::default().u(experts).0,
+            [experts.div_ceil(256), 1, 1],
+        )?;
         let push = Push::default()
             .u(rows)
             .u(experts)
@@ -951,14 +996,20 @@ impl Kernels {
             &self.moe_route,
             &[logits, weights, lists, counts],
             &push.0,
-            [rows.div_ceil(64), 1, 1],
+            [rows, 1, 1],
+        )?;
+        rec.dispatch(
+            &self.moe_tiles,
+            &[counts],
+            &Push::default().u(experts).u(nr).u(slots).0,
+            [1, 1, 1],
         )
     }
 
     /// The experts' matmuls after [`moe_route`](Self::moe_route): `w` stacks every expert's
     /// `[n, k]` weight (`[E * n, k]`); for each pair, `y[pair, :] (+)= W_e . x[pair / xdiv, :]`
     /// (`xdiv = top_k` reads the token rows, 1 the pairs' own rows). `y` has `rows * top_k` rows.
-    /// From 1.5 pairs per expert it runs on the GEMM (see [`moe_uses_gemm`](Self::moe_uses_gemm)).
+    /// From 6 pairs per expert it runs on the GEMM (see [`moe_uses_gemm`](Self::moe_uses_gemm)).
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)] // checks, then one dispatch
     pub fn moe_matmul<'a>(
         &'a self,
@@ -996,7 +1047,13 @@ impl Kernels {
             "lists",
             "moe_matmul",
         )?;
-        fits(&counts, u64::from(experts), "counts", "moe_matmul")?;
+        let (i, _, tiles, gy, slots) = moe_tile_grid(pairs, experts);
+        fits(
+            &counts,
+            u64::from(experts) + u64::from(slots),
+            "counts (the experts' counts and the tile table)",
+            "moe_matmul",
+        )?;
         let x_rows = if xdiv == 1 { pairs } else { rows };
         fits(&x, u64::from(x_rows) * u64::from(k), "x", "moe_matmul")?;
         fits(&y, u64::from(pairs) * u64::from(n), "y", "moe_matmul")?;
@@ -1057,7 +1114,7 @@ impl Kernels {
             .u(cap)
             .u(xdiv)
             .u(experts);
-        // From 1.5 pairs per expert (prefill, batched decode): the GEMM on the matrix units.
+        // From 6 pairs per expert (prefill): the GEMM on the matrix units.
         if let Some(c) = self.moe_coop_build(&w, pairs, experts, k) {
             let [gx, gy] = spread(&self.ctx, cap.div_ceil(c.bm) * n.div_ceil(c.bn));
             return rec.dispatch(
@@ -1067,14 +1124,6 @@ impl Kernels {
                 [gx, gy, experts],
             );
         }
-        // Few pairs per expert (decode): one per workgroup; else 8 sharing each weight load.
-        let i = usize::from(pairs > 2 * experts);
-        let nr = MOE_ROWS[i];
-        // A workgroup per tile (an expert's next nr pairs) and column block: at most `used`
-        // experts have pairs, each with one partly filled tile at most.
-        let used = experts.min(pairs);
-        let tiles = (pairs + used * (nr - 1)).div_ceil(nr);
-        let gy = tiles.min(65_535);
         let kernel = match w.format {
             WeightFormat::Gguf { ty } => &self
                 .gguf
@@ -1099,13 +1148,13 @@ impl Kernels {
     }
 
     /// The mixture-of-experts GEMM, if it is used for `pairs` spread over `experts`: on devices with
-    /// cooperative matrices, from 1.5 pairs per expert on average, unless `BELLOWS_MOE_GEMM=0`.
+    /// cooperative matrices, from 6 pairs per expert on average, unless `BELLOWS_MOE_GEMM=0`.
     /// Measured with 256 experts of Qwen3.5-35B-A3B's shapes (`examples/moe_bench.rs`, `Q4_K`
-    /// gate|up and `Q6_K` down): on an R9700 the GEMM is ahead from 1.5 (gate|up and down
-    /// together, 2.1 against 2.7 ms at 48 rows); on a 7900 XTX the tiled matvec stays ahead up
-    /// to about 8 pairs per expert. The server (R9700) sets the threshold.
+    /// gate|up and `Q6_K` down, tile table matvec): on an R9700 the matvec (4 pairs per
+    /// workgroup) stays ahead up to 128 rows (2.1 against 2.5 ms) and the GEMM wins from about
+    /// 192 to 256 (2.6 against 3.5 ms at 256); the 7900 XTX crosses at about 8.
     fn moe_coop_build(&self, w: &WeightRef<'_>, pairs: u32, experts: u32, k: u32) -> Option<&Coop> {
-        if 2 * u64::from(pairs) < 3 * u64::from(experts)
+        if u64::from(pairs) < MOE_GEMM_PAIRS_PER_EXPERT * u64::from(experts)
             || std::env::var("BELLOWS_MOE_GEMM").is_ok_and(|v| v == "0")
         {
             return None;
@@ -2353,8 +2402,10 @@ impl Kernels {
     }
 }
 
-/// Pairs per workgroup of the mixture-of-experts matmul builds.
-const MOE_ROWS: [u32; 2] = [1, 8];
+/// Pairs per workgroup of the mixture-of-experts matvec builds.
+const MOE_ROWS: [u32; 4] = [1, 2, 4, 8];
+/// From this many pairs per expert the mixture of experts runs on the GEMM (see `Kernels::moe_coop_build`).
+const MOE_GEMM_PAIRS_PER_EXPERT: u64 = 6;
 
 /// Most experts the routing kernel takes.
 pub const MOE_MAX_EXPERTS: u32 = 1024;

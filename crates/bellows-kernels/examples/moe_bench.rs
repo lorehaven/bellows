@@ -74,7 +74,7 @@ fn routes(ctx: &Context, k: &Kernels, shape: MoeShape, seed: &mut u64) -> Vec<(B
             let (w, lists, counts) = (
                 dev(rows * TOP_K * 4),
                 dev(EXPERTS * rows * 4),
-                dev(EXPERTS * 4),
+                dev((2 * EXPERTS + rows * TOP_K + 8) * 4),
             );
             let mut rec = ctx.record().unwrap();
             k.moe_route(

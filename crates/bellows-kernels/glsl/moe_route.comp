@@ -1,8 +1,11 @@
 #version 450
-// Mixture-of-experts routing, one thread per row: softmax over the router logits [rows, E],
+// Mixture-of-experts routing, one workgroup per row: softmax over the router logits [rows, E],
 // the top k (ties to the lower expert, as torch.topk), optionally renormalised to sum to 1.
 // Writes weights [rows, K] and appends pair id row * K + slot to its expert's list
 // (lists [E, cap], counts [E] zeroed before; order within a list is arbitrary).
+// The 64 threads each read a strided share of the E logits into shared memory, and every one of
+// the k rounds is a parallel arg-max over them. (One thread per row, looping over all E experts k
+// times with dependent loads, took ~230 us per layer at decode: half of a decode step.)
 layout(local_size_x = 64) in;
 layout(std430, binding = 0) readonly buffer L { float logits[]; };
 layout(std430, binding = 1) writeonly buffer Wt { float weights[]; };
@@ -10,37 +13,79 @@ layout(std430, binding = 2) writeonly buffer Lists { uint lists[]; };
 layout(std430, binding = 3) buffer Counts { uint counts[]; };
 layout(push_constant) uniform P { uint rows; uint experts; uint k; uint cap; uint renorm; } p;
 
+shared float lg[1024];
+shared uint taken[32];
+shared float red_v[64];
+shared uint red_i[64];
+shared float red_s[64];
+shared uint chosen[16];
+shared float wsel[16];
+
 void main() {
-    uint r = gl_GlobalInvocationID.x;
+    uint r = gl_WorkGroupID.x;
+    uint t = gl_LocalInvocationID.x;
     if (r >= p.rows) return;
     uint base = r * p.experts;
     float mx = -1.0 / 0.0;
-    for (uint e = 0; e < p.experts; e++) mx = max(mx, logits[base + e]);
-    float sum = 0.0;
-    for (uint e = 0; e < p.experts; e++) sum += exp(logits[base + e] - mx);
-    // Chosen experts so far (at most 1024 experts).
-    uint taken[32];
-    for (uint i = 0; i < 32; i++) taken[i] = 0u;
-    uint chosen[16];
-    float w[16];
-    float wsum = 0.0;
-    for (uint s = 0; s < p.k; s++) {
-        uint best = 0;
-        float bv = -1.0 / 0.0;
-        bool found = false;
-        for (uint e = 0; e < p.experts; e++) {
-            if ((taken[e >> 5] & (1u << (e & 31u))) != 0u) continue;
-            float v = logits[base + e];
-            if (!found || v > bv) { bv = v; best = e; found = true; }
-        }
-        taken[best >> 5] |= 1u << (best & 31u);
-        chosen[s] = best;
-        w[s] = exp(bv - mx) / sum;
-        wsum += w[s];
+    for (uint e = t; e < p.experts; e += 64u) {
+        float v = logits[base + e];
+        lg[e] = v;
+        mx = max(mx, v);
     }
+    if (t < 32u) taken[t] = 0u;
+    red_v[t] = mx;
+    barrier();
+    for (uint w = 32u; w > 0u; w >>= 1) {
+        if (t < w) red_v[t] = max(red_v[t], red_v[t + w]);
+        barrier();
+    }
+    mx = red_v[0];
+    barrier();
+    float sum = 0.0;
+    for (uint e = t; e < p.experts; e += 64u) sum += exp(lg[e] - mx);
+    red_s[t] = sum;
+    barrier();
+    for (uint w = 32u; w > 0u; w >>= 1) {
+        if (t < w) red_s[t] += red_s[t + w];
+        barrier();
+    }
+    sum = red_s[0];
+    barrier();
     for (uint s = 0; s < p.k; s++) {
-        weights[r * p.k + s] = p.renorm != 0u ? w[s] / wsum : w[s];
-        uint at = atomicAdd(counts[chosen[s]], 1u);
-        lists[chosen[s] * p.cap + at] = r * p.k + s;
+        float bv = -1.0 / 0.0;
+        uint bi = 0xffffffffu;
+        for (uint e = t; e < p.experts; e += 64u) {
+            if ((taken[e >> 5] & (1u << (e & 31u))) != 0u) continue;
+            float v = lg[e];
+            // Larger value wins; for equal values the lower expert (e only grows in this loop).
+            if (bi == 0xffffffffu || v > bv) { bv = v; bi = e; }
+        }
+        red_v[t] = bv;
+        red_i[t] = bi;
+        barrier();
+        for (uint w = 32u; w > 0u; w >>= 1) {
+            if (t < w) {
+                float ov = red_v[t + w];
+                uint oi = red_i[t + w];
+                uint mi = red_i[t];
+                bool other = mi == 0xffffffffu || (oi != 0xffffffffu && (ov > red_v[t] || (ov == red_v[t] && oi < mi)));
+                if (other) { red_v[t] = ov; red_i[t] = oi; }
+            }
+            barrier();
+        }
+        if (t == 0u) {
+            uint best = red_i[0];
+            taken[best >> 5] |= 1u << (best & 31u);
+            chosen[s] = best;
+            wsel[s] = exp(red_v[0] - mx) / sum;
+        }
+        barrier();
+    }
+    if (t < p.k) {
+        float wsum = 0.0;
+        for (uint s = 0; s < p.k; s++) wsum += wsel[s];
+        weights[r * p.k + t] = p.renorm != 0u ? wsel[t] / wsum : wsel[t];
+        uint at = atomicAdd(counts[chosen[t]], 1u);
+        lists[chosen[t] * p.cap + at] = r * p.k + t;
     }
 }

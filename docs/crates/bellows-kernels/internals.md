@@ -9,7 +9,7 @@ Design notes that matter to callers: how the SPIR-V is produced, how push consta
 
 ## SPIR-V build
 
-* Sources: `crates/bellows-kernels/glsl/`. 38 entry files `*.comp` (one per pipeline family) and 8 includes: `common.glsl` (bf16, fp8 and KV-word helpers), `weights.glsl` (the weight-format abstraction), `matvec.glsl`, `matmul_coop.glsl`, `moe_matvec.glsl`, `paged_attention.glsl`, `flash_attention.glsl`, `qkv_rope_store.glsl`. Variants are thin `.comp` files that `#define` a format (`W_BF16`, `W_FP8`, `W_INT4`, `W_GGUF`, `KV_FP8`) and include a body.
+* Sources: `crates/bellows-kernels/glsl/`. 40 entry files `*.comp` (one per pipeline family) and 8 includes: `common.glsl` (bf16, fp8 and KV-word helpers), `weights.glsl` (the weight-format abstraction), `matvec.glsl`, `matmul_coop.glsl`, `moe_matvec.glsl`, `paged_attention.glsl`, `flash_attention.glsl`, `qkv_rope_store.glsl`. Variants are thin `.comp` files that `#define` a format (`W_BF16`, `W_FP8`, `W_INT4`, `W_GGUF`, `KV_FP8`) and include a body.
 * `scripts/shaders.sh` compiles every `glsl/*.comp` into `crates/bellows-kernels/spv/<name>.spv`:
 
   ```bash
